@@ -8,8 +8,8 @@ Leave recordings, transcripts, and personal settings out of the report unless th
 
 ## What the checks cover
 
-[Blood Security](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml) runs [blood-scanner](https://github.com/hashgraph-online/blood-scanner) on the checkout. Its public registry profile checks for committed secrets, hidden text, and unpinned dependencies. An incomplete scan fails. The workflow summary shows changes in package and dependency permissions when a base commit is available.
+[Blood Security](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml) runs [blood-scanner](https://github.com/hashgraph-online/blood-scanner) on the checkout. It looks for committed secrets, hidden text, and unpinned dependencies, and it lists new permissions in the workflow summary.
 
-The check fails on critical and high severity findings with two high severity exceptions. Murmur uses native calls and unsafe code for Wayland, PipeWire, and the GPU driver. The report keeps `FFI_SELF` and `UNSAFE_CODE` visible for review. Review changes to these calls even when the badge is green.
+The check fails on every high or critical finding except `FFI_SELF` and `UNSAFE_CODE`. Murmur needs native calls and unsafe code for Wayland, PipeWire, and the GPU driver. Review changes to them even when the badge is green.
 
 Blood is pre-alpha. Its [security policy](https://github.com/anomalyco/blood/blob/dev/.github/SECURITY.md) describes the limits of its ownership checks and cryptography. Murmur checks each model download against a pinned SHA-256 digest.

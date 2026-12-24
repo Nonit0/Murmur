@@ -1,4 +1,4 @@
-/// Global hold-to-speak shortcuts over `org.freedesktop.portal.GlobalShortcuts` (Sway, Niri, KDE, GNOME).
+/// Global hold-to-speak shortcuts over `org.freedesktop.portal.GlobalShortcuts` (KDE, GNOME, Niri).
 namespace murmur
 
 priv const PORTAL_DEST: str = "org.freedesktop.portal.Desktop"

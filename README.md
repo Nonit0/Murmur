@@ -16,105 +16,75 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 
 ## Requirements
 
-- Linux with Wayland and PipeWire 1.2 or later (native global shortcuts on Hyprland, or `org.freedesktop.portal.GlobalShortcuts` on KDE, GNOME, Sway, and Niri)
-- An NVIDIA GPU driver (compute capability 7.5 or newer) for GPU acceleration, or CPU fallback. No CUDA toolkit is needed.
-- [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer, to build from source
+- Linux with Wayland and PipeWire 1.2 or later
+- Hyprland for the hold key, or a desktop portal that supports `org.freedesktop.portal.GlobalShortcuts`, as on KDE, GNOME, and Niri
+- An NVIDIA driver and a GPU with compute capability 7.5 or newer for the fastest results. Murmur runs on the CPU without them.
 
-## Install
+## Install on Omarchy or Arch Linux
 
-Download the Linux archive from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest). Extract it and run the enclosed `murmur` binary. It links only `libc.so.6`.
+	sudo pacman -S --needed base-devel
+	mkdir murmur-pkg && cd murmur-pkg
+	curl -LO https://github.com/mattmartinez/Murmur/releases/latest/download/PKGBUILD
+	makepkg -si
 
-### Omarchy and Arch Linux
+`makepkg` checks the release archive against its hash before it installs anything. If you already run Murmur another way, quit it and remove its autostart entry first.
 
-The following steps use the 0.3 source tree. Install the build tools and Blood first.
-
-	sudo pacman -S --needed base-devel clang pipewire
-	export PATH="$HOME/.blood/bin:$PATH"
-	blood pkg fetch
-	tools/package-arch.sh
-	sudo pacman -U dist/arch/murmur-dictation-bin-0.3.0-1-x86_64.pkg.tar.zst
-
-The package installs Murmur, an application launcher, a systemd user service, and three Omarchy commands. Quit any manually started copy and remove its old autostart entry before switching.
-
-On Omarchy, select Murmur from the terminal.
+On Omarchy, select Murmur.
 
 	omarchy default dictation murmur
 
-This enables the user service for future logins. Hold **Right Ctrl** to speak, or pick another key under **Hold to speak** in Settings. Omarchy adds its own dictation keys, so **Right Alt** also works as a hold key and **Alt+Space** toggles. Use `murmur status` to check the first download.
+On other Arch desktops, start the service.
 
-To switch back, select your previous backend with `omarchy default dictation` followed by its name. To remove the package and keep your models, settings, and history, run `omarchy-remove-dictation-murmur`.
+	systemctl --user enable --now murmur.service
 
-On other Arch desktops, start the packaged service with `systemctl --user enable --now murmur.service` in a Wayland session.
+Both start Murmur now and at every login. On Omarchy, **Right Alt** also works as a hold key and **Alt+Space** toggles dictation.
 
-## Build a standalone binary
+To remove Murmur from Omarchy and keep your models, settings, and history, run `omarchy-remove-dictation-murmur`.
 
-	export PATH="$HOME/.blood/bin:$PATH"
-	blood pkg fetch
-	blood test
-	blood build --release -o ./murmur
+## Install on other distributions
 
-## Run
+Download the archive from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest), extract it, and run `murmur`. It links only `libc.so.6`.
 
-	./murmur
-
-On a new setup Murmur reuses an installed model when possible. For a fresh download it chooses Whisper large-v3 when a supported NVIDIA card has enough free memory, or Parakeet otherwise. Murmur verifies the download and remembers the choice. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
-
-For a standalone Hyprland build, start Murmur with your session by adding this line to `~/.config/hypr/hyprland.lua`. Use the full path to your build.
+To start it with Hyprland, add this line to `~/.config/hypr/hyprland.lua` with the full path to your copy.
 
 	hl.on("hyprland.start", function() hl.exec_cmd("/path/to/murmur") end)
 
 ## Use
 
 1. Hold Right Ctrl and speak.
-2. Release the key. Murmur inserts the text into the focused app.
-3. Press Escape or the capsule's close button to cancel.
+2. Release the key. Murmur types the text into the focused app.
+3. Press Escape to cancel.
 
-**Preserve clipboard** is on by default. Murmur types through the Wayland virtual keyboard and leaves copied text, images, and files alone. Turn it off for the old Shift+Insert paste behavior. Some terminals bind Shift+Insert to the last mouse selection.
+The first run downloads a speech model. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
 
-If Hyprland reports a focus change after release, Murmur stops insertion. Text already typed stays in place. Use `murmur copy-last` to copy the full result before you start another recording, clear history, or quit. This also works when the desktop lacks a virtual keyboard.
-
-A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Pick another key in Settings if you hold Right Ctrl for other things. On desktops that use the `org.freedesktop.portal.GlobalShortcuts` portal, clicking **Hold to speak** opens the desktop shortcut dialog when the portal supports it.
-
-Choose your input device under **Microphone** in Settings. **Automatic** follows the default PipeWire microphone. Setting `MURMUR_SOURCE` in the environment overrides the saved choice.
+A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. You can pick another key under **Hold to speak** in Settings.
 
 Click the tray drop to open the window. In Dictionary, pair what Murmur hears with what you want it to write.
-
-Turn off **Show recording bar** in Settings to hide the recorder when you use the shortcut or a command. Escape still cancels dictation. **Try dictation** always shows the bar so you can finish or cancel with a click.
 
 | Dictionary | Settings |
 |---|---|
 | ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, shortcut, cleanup, history, clipboard, and recording bar](docs/settings.png) |
 
-The same binary controls a running Murmur.
+- **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
+- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it.
+- **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU when the card is missing or too full.
+- **Show recording bar** hides the recorder when it is off. Escape still cancels.
 
-	murmur open
-	murmur toggle
-	murmur copy-last
-	murmur cancel
-	murmur show
-	murmur status
-	murmur clear
-	murmur quit
+If you switch windows on Hyprland after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation.
 
-Run `murmur help` for the full list. On compositors without Hyprland or the `org.freedesktop.portal.GlobalShortcuts` portal, bind a key to `murmur toggle`.
+Run `murmur status` to see the loaded model and device, and `murmur help` for every command. If your desktop has no global shortcuts, bind a key to `murmur toggle`.
 
 ## Models
 
-| Model | Download | Notes |
+A new setup downloads Whisper large-v3 when an NVIDIA card has enough free memory, and Parakeet otherwise. Change it under **Model** in Settings.
+
+| Model | Download | 6 second clip on an RTX 2080 Ti |
 |---|---|---|
-| Whisper large-v3 | 1.08 GB | Default download on supported GPUs with enough free memory. |
-| Parakeet | 669 MB | Default download on CPU. Also runs on NVIDIA GPUs. |
-| Whisper small | 190 MB | For modest hardware. |
+| Whisper large-v3 | 1.08 GB | 325 ms |
+| Parakeet | 669 MB | 55 ms |
+| Whisper small | 190 MB | 70 ms |
 
-On an RTX 2080 Ti, a 6 second clip takes about 325 ms in Whisper large-v3, 70 ms in Whisper small, and 55 ms in Parakeet. Insertion time depends on the length of the transcript. Murmur frees the model after 10 idle minutes.
-
-Murmur downloads models with Blood's built-in HTTP and TLS 1.3 client. That client uses IPv4 only, ignores `HTTPS_PROXY`, and relies on early pre-alpha TLS. Every download is verified against its pinned SHA-256 hash before Murmur installs it.
-
-### GPU selection
-
-Choose a graphics card or the CPU under **GPU** in **Settings**. **Automatic** picks the card with the most free memory. If your chosen card is missing or lacks room for the model, Murmur uses the CPU.
-
-Murmur remembers your choice and reloads the model without restarting. If you change devices during dictation, Murmur finishes that dictation first. Hover over the tray drop or run `murmur status` to check which device has the model loaded.
+Murmur checks every download against a pinned SHA-256 hash. It frees the model after 10 idle minutes.
 
 ## Files
 
@@ -131,17 +101,23 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 ## Limits
 
-- Wayland does not tell Murmur where the text cursor is, so the capsule cannot move out of its way.
-- The window's text fields do not support input methods.
-- The capsule and Hyprland shortcuts are tested on Hyprland 0.57. Desktop portal shortcuts are verified against `org.freedesktop.portal.GlobalShortcuts` protocol tests.
+- The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is.
+- The text fields in the Murmur window do not support input methods.
+- Model downloads use IPv4 only and ignore `HTTPS_PROXY`.
+- Murmur is tested on Hyprland 0.57. Protocol tests cover the desktop portal, but nobody has confirmed it on a real desktop.
 
-## How it is built
+## Build from source
 
-Murmur is pure Blood from top to bottom and links only `libc.so.6`. Blood handles state, drawing, layout, text cleanup, settings, HTTPS downloads, SHA-256 checks, the control socket, D-Bus tray and `org.freedesktop.portal.GlobalShortcuts`, Wayland surfaces and clipboard, virtual keyboard typing, XKB keymaps, WOFF2 and TrueType font rasterization, PipeWire audio capture and microphone discovery, Hyprland shortcuts, and Whisper plus Parakeet speech inference. On NVIDIA GPUs, Murmur emits PTX kernels directly from Blood and loads them at runtime through the regular NVIDIA driver (`libcuda.so.1`) with no CUDA toolkit or C libraries.
+Murmur is pure Blood, from the PipeWire and Wayland clients to speech recognition. On NVIDIA GPUs it generates its own kernels and loads them through the driver, so you do not need the CUDA toolkit.
 
-Render any view to a file to check a design change.
+Install [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer.
 
-	./murmur render history history.png
+	export PATH="$HOME/.blood/bin:$PATH"
+	blood pkg fetch
+	blood test
+	blood build --release -o ./murmur
+
+Run `tools/package-arch.sh` to build the release archive and the Arch package.
 
 ## Contributing
 

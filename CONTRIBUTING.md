@@ -40,6 +40,6 @@ Turn on the pre-push hook once per clone.
 
 	git config core.hooksPath .githooks
 
-The hook runs `tools/check.sh`, and CI runs the same script on every pull request. It needs `jq`. It runs `blood check`, `blood test`, and `blood lint`, then uses [Bandage](https://github.com/anveld-dev/bandage) to find dead code, repeated code, and overly complex functions. Bandage fails only on problems your change adds. The first run downloads and builds Bandage.
+The hook runs `tools/check.sh`, and CI runs the same script on every pull request. It needs `jq`. [Bandage](https://github.com/anveld-dev/bandage) finds dead code, repeated code, and overly complex functions, and fails only on problems your change adds. The first run downloads and builds it.
 
 Before you push a feature or doc change, also run a fresh review against `git diff main` to remove unnecessary comments and prune duplicate prose.
