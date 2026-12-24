@@ -28,6 +28,7 @@ Download the Linux build from the [latest release](https://github.com/mattmartin
 ## Build
 
 	export PATH="$HOME/.blood/bin:$PATH"
+	blood pkg fetch
 	blood test
 	blood build --release -o ./murmur
 
