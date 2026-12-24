@@ -39,6 +39,14 @@ test "finished text is one line" {
     assert finish_text(" um open the\nblood line demo \n", false, "en", words) == "um open the Bloodline demo"
 }
 
+test "cleanup takes words that end in any letter" {
+    assert finish_text("I went to a café. um, voilà!", true, "en", []) == "I went to a café. Voilà!"
+    assert finish_text("я пришёл в кафе, привет.", true, "ru", []) == "Я пришёл в кафе, привет."
+    assert finish_text("これは日本語です。", true, "ja", []) == "これは日本語です。"
+    assert finish_text("مرحبا بكم في المقهى", true, "ar", []) == "مرحبا بكم في المقهى"
+    assert finish_text("é", true, "", []) == "É"
+}
+
 test "um stays a word outside English" {
     assert tidy("Wir treffen uns um acht, uh, vor dem Haus.", "de") == "Wir treffen uns um acht, vor dem Haus."
     assert tidy("um carro", "") == "Um carro"
@@ -71,6 +79,8 @@ test "a correction that is not a spelling teaches nothing" {
     assert learned("open blood line", "open Bloodline") == ""
     assert learned("we could maybe look at this one tomorrow", "it can wait") == ""
     assert learned("", "words") == ""
+    // The comma would keep this phrase from matching.
+    assert learned("use cube, control now", "use kubectl now") == ""
 }
 
 test "a learned phrase fixes the next dictation" {

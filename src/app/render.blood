@@ -83,7 +83,7 @@ pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error,
         v.draft.text = "Can you check the payments pod? It’s been restarting since the last rollout."
         v.draft.end()
         v.focus = .Draft
-        v.offers = [WordOffer { entry: 0, word: Word { hear: "lease notes", write: "release notes" }, added: false }, WordOffer { entry: 3, word: Word { hear: "hyper land", write: "Hyprland" }, added: true }]
+        v.offers = [WordOffer { entry: 0, heard: "", word: Word { hear: "lease notes", write: "release notes" }, added: false }, WordOffer { entry: 3, heard: "", word: Word { hear: "hyper land", write: "Hyprland" }, added: true }]
     }
     v.draw(mut k, mut c, s, sample_settings(), sample_history(), job.at)
     write_png(job.path, c)?

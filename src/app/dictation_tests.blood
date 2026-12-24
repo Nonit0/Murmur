@@ -124,6 +124,19 @@ priv fn loss_story(root: str) needs { DictationTest } fails { std.sys.IoError } 
     assert r.a.command("clear") == "ok\n"
     assert r.a.command("retry") == "error: nothing to retry\n"
 
+    // A model that fails while the user speaks leaves the microphone on, and the run after it loads the model again.
+    r.a.phase = .Listening
+    r.a.on_speech_event(.LoadFailed { request: r.a.load_request })
+    assert r.a.phase is .Listening
+    r.dictate(0.1)
+    r.a.on_speech_event(.LoadFailed { request: r.a.load_request })
+    assert r.a.capsule.retry
+    assert r.a.command("retry") == "ok\n"
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "kept" })
+    r.a.cancel()
+    assert r.a.pcm.is_empty()
+    assert r.a.failed.is_empty()
+
     // Audio cut off early still reaches the engine at the length Whisper needs.
     r.dictate(0.1)
     r.a.phase = .Listening
@@ -171,7 +184,7 @@ priv fn paste_story(root: str) needs { DictationTest } fails { std.sys.IoError }
     r.dictate(0.0001)
     assert r.a.last_text() == "Hello"
 
-    // Text waits for the keys of a toggle such as Alt+Space, but not after the hold key comes up.
+    // Text waits for the keys of a toggle such as Alt+Space, and for a hold key that is down again.
     for held in [true, false] {
         r.dictate(0.1)
         r.a.held = held
@@ -179,7 +192,7 @@ priv fn paste_story(root: str) needs { DictationTest } fails { std.sys.IoError }
         r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
         r.a.hypr = .None
         assert r.a.phase is .Typing
-        assert (r.a.keys_deadline == 0.0) == held
+        assert r.a.keys_deadline > 0.0
         r.a.cancel()
     }
 
@@ -197,6 +210,14 @@ priv fn paste_story(root: str) needs { DictationTest } fails { std.sys.IoError }
         r.a.step_typing()
         std.tasks.Task.join_ok(move hyprland)
     }
+    // Hyprland without a Lua configuration cannot say, and that must not stop the text.
+    let old = scope {
+        let hyprland = fork { answer_once(listener, "eval is only supported with the lua config manager") }
+        let held = keys_held(root)
+        std.tasks.Task.join_ok(move hyprland)
+        held
+    }
+    assert !old
     std.sys.Net.close(move listener) ?? ()
     r.a.hypr = .None
     assert queries == 3
@@ -222,6 +243,15 @@ priv fn answer_key_queries(listener: std.os.Fd) -> u64 needs { std.sys.Unix, std
         std.sys.Net.close(move fd) ?? ()
     }
     seen
+}
+
+priv fn answer_once(listener: std.os.Fd, reply: str) needs { std.sys.Unix, std.sys.Net } {
+    let conn = try std.sys.Unix.accept(listener)
+    let .Ok(fd) = move conn else { return }
+    let got = std.bytes.Bytes.new()
+    while ((try std.sys.Net.recv_upto(fd, mut got, 65536)).ok() ?? 0) > 0 {}
+    std.sys.Net.send(fd, std.bytes.of_str(reply)) ?? ()
+    std.sys.Net.close(move fd) ?? ()
 }
 
 /// Presses the hold key `gap` ms after the last tap and lets it go again.
@@ -334,11 +364,56 @@ priv fn correction_story(root: str) needs { DictationTest } fails { std.sys.IoEr
     r.click(.Skip(1))
     assert r.a.win.offers.len() == 1
 
+    // A second correction still offers what the first one taught, and Escape leaves the offers alone.
+    r.a.history = [Entry { at: 2, text: "post gress and jason" }, Entry { at: 1, text: std.text.repeat("word ", 60).trim().clone() }]
+    r.a.said = "post gress and jason"
+    r.a.win.offers.clear()
+    r.a.win.revision += 1
+    r.click(.Edit(0))
+    r.a.win.draft.text = "Postgres and jason"
+    r.a.on_key(enter, false)
+    r.click(.Edit(0))
+    r.a.on_key(escape, false)
+    assert r.a.win.offers.len() == 1
+    r.click(.Edit(0))
+    r.a.win.draft.text = "Postgres and JSON"
+    // The place of a click counts from before the offers above it push the row down.
+    let at = r.find(.Edit(1))
+    r.a.on_button(SURF_WINDOW, true, at.0, at.1)
+    r.a.on_button(SURF_WINDOW, false, at.0, at.1)
+    assert r.a.win.offers.len() == 2
+    assert r.a.win.offers[0].word == Word { hear: "post gress", write: "Postgres" }
+    assert r.a.win.edit == .Some(1)
+    assert r.a.win.draft.caret > 0
+    assert r.a.win.draft.caret < r.a.win.draft.text.len()
+    r.a.on_key(escape, false)
+
+    // A correction that a new recording closes still reaches paste-last.
+    r.click(.Edit(0))
+    r.a.win.draft.text = "Postgres and YAML"
+    r.a.phase = .Listening
+    r.a.win_open = true
+    r.a.hide_window()
+    r.a.cancel()
+    assert r.a.last_text() == "Postgres and YAML"
+
+    // Arabic wraps in reading order, and the caret starts at its right edge.
+    let arabic = std.text.repeat("مرحبا بكم في المقهى ", 12).trim().clone()
+    let body = Type { face: FACE_SANS, size: 18.0 }
+    let lines = r.a.kit.fonts.wrap_at(body, arabic, 400.0)
+    assert lines.len() > 2
+    for l in lines { assert r.a.kit.fonts.width(body, arabic[l.0..l.1]) <= 440.0 }
+    let first = arabic[lines[0].0..lines[0].1].clone()
+    let wide = r.a.kit.fonts.width(body, first)
+    assert r.a.kit.fonts.caret(body, first, 0) == wide
+    assert r.a.kit.fonts.nearest(body, first, wide - 0.5) == 0
+    assert r.a.kit.fonts.nearest(body, first, 0.5) == first.len()
+
     // An empty draft changes nothing, and clear leaves no text behind.
     r.click(.Edit(0))
     r.a.win.draft.clear()
     r.a.on_key(enter, false)
-    assert r.a.history[0].text == "Newest"
+    assert r.a.history[0].text == "Postgres and YAML"
     r.click(.Edit(0))
     assert r.a.command("clear") == "ok\n"
     assert r.a.win.edit.is_none()

@@ -56,7 +56,8 @@ pub struct Kit {
 }
 
 /// A corrected phrase of a history entry that could join the dictionary.
-pub struct WordOffer { pub entry: u64, pub word: Word, pub added: bool }
+/// `heard` is the text of that entry before its first correction.
+pub struct WordOffer { pub entry: u64, pub heard: str, pub word: Word, pub added: bool }
 
 /// A history entry laid out at the current width. `y` is relative to the top of the list.
 priv struct Row { entry: u64, y: f64, h: f64, lines: Vec<str> }
@@ -86,12 +87,13 @@ pub struct Window {
     pub scroll_max: f64 = 0.0
     pub copied: Option<u64> = .None
     pub hits: Vec<Hit> = []
+    /// Where the text of each visible history entry is.
+    areas: Vec<(u64, Rect)> = []
     /// The history entry being corrected, and its text so far.
     pub edit: Option<u64> = .None
     pub draft: Field = Field { max: 20000 }
     draft_lines: Vec<(u64, u64)> = []
-    /// Where the pointer wants the caret, in logical pixels, and how many lines the arrow keys want to move it.
-    pub point: Option<(f64, f64)> = .None
+    /// How many lines the arrow keys want to move the caret.
     pub step: i64 = 0
     /// The entry to scroll into view.
     pub reveal: Option<u64> = .None
@@ -249,6 +251,7 @@ pub fn Window.draw(mut v: Window, mut k: Kit, mut c: Canvas, s: Scene, st: Setti
     let m = metrics(v)
     v.prepare(mut k.art, m)
     v.hits.clear()
+    v.areas.clear()
     if bloom >= 1.0 {
         c = Canvas { w: v.rest.w, h: v.rest.h, px: v.rest.px.clone(), clip: v.rest.clip }
     } else {
@@ -359,7 +362,7 @@ priv fn Window.draw_field(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, 
     let room = r.w - m.px * 2.0 - m.e * 1.56
     let on = v.focus == what
     let shift = 0.0
-    let caret = k.fonts.width(mono(m.e), field.text[..field.caret])
+    let caret = k.fonts.caret(mono(m.e), field.text, field.caret)
     if on && caret > room { shift = caret - room }
     c.clip_to(Rect { x, y: std.f64.max(r.y, view.y), w: room + m.px * 2.0, h: std.f64.min(r.bottom(), view.bottom()) - std.f64.max(r.y, view.y) })
     if field.text.is_empty() {
@@ -444,30 +447,34 @@ priv fn Window.caret_line(v: Window) -> u64 {
 }
 
 priv fn Window.caret_x(v: Window, mut k: Kit, m: Metrics) -> f64 needs { FontHost } {
-    k.fonts.width(body_type(m), v.draft.text[v.draft_lines[v.caret_line()].0..v.draft.caret])
+    let (from, to) = v.draft_lines[v.caret_line()]
+    k.fonts.caret(body_type(m), v.draft.text[from..to], v.draft.caret - from)
 }
 
-/// Wraps the draft and moves the caret where the pointer or the arrow keys want it. `top` is where the list starts.
-priv fn Window.settle_draft(mut v: Window, mut k: Kit, m: Metrics, lane: Lane, top: f64) needs { FontHost } {
-    let .Some(entry) = v.edit else { return }
+/// The place in the text of an entry under a point in logical pixels, as the last frame showed it.
+pub fn Window.offset_at(v: Window, mut k: Kit, entry_text: str, at: (f64, f64)) -> u64 needs { FontHost } {
+    let m = metrics(v)
+    let x = at.0 * v.scale
+    let y = at.1 * v.scale
+    for a in v.areas {
+        if !a.1.grow(m.e * 0.35).has(x, y) { continue }
+        let lines = k.fonts.wrap_at(body_type(m), entry_text, a.1.w)
+        let line = std.f64.floor((y - a.1.y) / line_height(m)).to_i64()
+        let (from, to) = lines[std.num.clamp(line, 0, lines.len().to_i64() - 1).to_u64()]
+        return from + k.fonts.nearest(body_type(m), entry_text[from..to], x - a.1.x)
+    }
+    entry_text.len()
+}
+
+/// Wraps the draft and moves the caret as many lines as the arrow keys asked for.
+priv fn Window.settle_draft(mut v: Window, mut k: Kit, m: Metrics, lane: Lane) needs { FontHost } {
+    if v.edit.is_none() { return }
     v.draft_lines = k.fonts.wrap_at(body_type(m), v.draft.text, lane.room)
-    let last = v.draft_lines.len().to_i64() - 1
-    let goal: Option<(i64, f64)> = .None
-    if v.point is .Some(p) {
-        for i in 0..v.rows.len() {
-            if v.rows[i].entry != entry { continue }
-            let area = text_area(m, lane, top + v.row_top(m, i), v.draft_lines.len())
-            goal = .Some((std.f64.floor((p.1 * v.scale - area.y) / line_height(m)).to_i64(), p.0 * v.scale - area.x))
-        }
-    } else if v.step != 0 {
-        goal = .Some((v.caret_line().to_i64() + v.step, v.caret_x(mut k, m)))
-    }
-    v.point = .None
+    if v.step == 0 { return }
+    let x = v.caret_x(mut k, m)
+    let (from, to) = v.draft_lines[std.num.clamp(v.caret_line().to_i64() + v.step, 0, v.draft_lines.len().to_i64() - 1).to_u64()]
+    v.draft.caret = from + k.fonts.nearest(body_type(m), v.draft.text[from..to], x)
     v.step = 0
-    if goal is .Some(g) {
-        let span = v.draft_lines[std.num.clamp(g.0, 0, last).to_u64()]
-        v.draft.caret = span.0 + k.fonts.nearest(body_type(m), v.draft.text[span.0..span.1], g.1)
-    }
 }
 
 /// Scrolls to the caret, or to the end of an entry with new offers. `head` is the height above the list.
@@ -501,7 +508,7 @@ priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics
     let field_h = m.e * 2.5 + m.px * 2.0
     let head = if v.search { m.e + field_h } else { 0.0 }
     v.layout_rows(mut k, m, history, lane.room)
-    v.settle_draft(mut k, m, lane, view.y - v.scroll + head)
+    v.settle_draft(mut k, m, lane)
     v.show_reveal(m, lane, view, head)
     let top = view.y - v.scroll
     if v.search {
@@ -541,6 +548,7 @@ priv fn Window.draw_entry(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, 
     let editing = v.edit == .Some(entry)
     let count = if editing { v.draft_lines.len() } else { v.rows[i].lines.len() }
     let area = text_area(m, lane, y, count)
+    v.areas.push((entry, area))
     let meta = mono(m.e * 0.86)
     let h = row_height(m, count)
     let cy = y + (h - m.px) * 0.5

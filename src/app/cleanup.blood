@@ -13,7 +13,7 @@ priv fn is_filler(token: str, lang: str) -> bool {
 
 priv fn trim_marks(s: str) -> str {
     let end = s.len()
-    while end > 0 && ",.!?;".contains(s[end - 1..end]) { end -= 1 }
+    while end > 0 && s.byte(end - 1) is ',' | '.' | '!' | '?' | ';' { end -= 1 }
     s[..end].clone()
 }
 
@@ -197,7 +197,7 @@ priv fn changed_runs(a: [str], b: [str]) -> Vec<(u64, u64, u64, u64)> {
 }
 
 /// Whether a corrected phrase is worth a dictionary entry.
-priv fn teaches(w: Word, starts: bool, words: [Word]) -> bool {
+priv fn teaches(w: Word, before: str, starts: bool, words: [Word]) -> bool {
     if w.hear.is_empty() || w.write.is_empty() || w.hear == w.write { return false }
     if std.text.char_count(w.hear) > LEARN_CHARS || std.text.char_count(w.write) > LEARN_CHARS { return false }
     if std.text.ascii_lower_str(w.hear) == std.text.ascii_lower_str(w.write) {
@@ -207,7 +207,8 @@ priv fn teaches(w: Word, starts: bool, words: [Word]) -> bool {
         // Replacing "to" or "an" everywhere would do harm.
         return false
     }
-    replace_words(w.hear, words) != w.write
+    // Marks inside a phrase, as in "cube, control", keep it from ever matching.
+    replace_words(w.hear, words) != w.write && replace_words(before, [w.clone()]) != before
 }
 
 /// The phrases that a correction changed, as pairs for the dictionary.
@@ -232,7 +233,7 @@ pub fn learn_words(before: str, after: str, words: [Word]) -> Vec<Word> {
             }
         }
         let w = Word { hear: bare(hear), write: bare(write) }
-        if teaches(w, starts[r.2], words) && !out.contains(w) { out.push(move w) }
+        if teaches(w, before, starts[r.2], words) && !out.contains(w) { out.push(move w) }
     }
     out
 }
