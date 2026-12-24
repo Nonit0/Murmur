@@ -290,7 +290,7 @@ test "live: dictation keeps the clipboard until an explicit copy" {
             assert a.paste_text() == "Hello world"
             assert a.history.is_empty()
             a.phase = .Transcribing
-            a.focus_moved()
+            a.focus_moved("another window")
             a.insert_transcript("keep this")
             assert a.phase is .Idle
             assert a.paste_text() == "Hello world"

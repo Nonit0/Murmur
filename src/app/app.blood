@@ -85,6 +85,8 @@ pub linear struct App {
     fetch_seen: u64
     fetch_checking: bool
     said: str
+    /// The window that had focus last, as Hyprland names it.
+    active: str
     focus_changed: bool
     /// Focus moves before this time come from closing our own window.
     focus_settled: f64
@@ -192,6 +194,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         fetch_seen: 0,
         fetch_checking: false,
         said: "",
+        active: "",
         focus_changed: false,
         focus_settled: 0.0,
         pasting: false,
@@ -904,7 +907,15 @@ priv fn App.await_keys(mut a: App) needs { Platform } {
     }
 }
 
-pub fn App.focus_moved(mut a: App) needs { Platform } {
+/// Learns which window has focus before the first event names one.
+pub fn App.find_focus(mut a: App) needs { Platform } {
+    if a.hypr is .Some(dir) { a.active = active_window(dir) }
+}
+
+/// Stops the text when another window takes focus. A new title on the same window is not a move.
+pub fn App.focus_moved(mut a: App, window: str) needs { Platform } {
+    if window == a.active { return }
+    a.active = window.clone()
     if now_ms() < a.focus_settled { return }
     if a.phase is .Ending | .Transcribing { a.focus_changed = true }
     if a.phase is .Typing {
@@ -915,6 +926,7 @@ pub fn App.focus_moved(mut a: App) needs { Platform } {
 
 priv fn App.prevent_insertion(mut a: App) needs { Platform } {
     a.settle()
+    log("kept the text back because another window took focus")
     a.notice("Focus changed. Use copy-last")
 }
 

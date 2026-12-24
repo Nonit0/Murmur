@@ -74,6 +74,28 @@ pub fn keys_held(dir: str) -> bool needs { std.sys.Unix, std.sys.Net } {
     reply.contains("held")
 }
 
+/// The windows that Hyprland's events name as active, in order. It names the same window again when its title changes.
+pub fn active_windows(events: str) -> Vec<str> {
+    let head = "activewindowv2>>"
+    let found: Vec<str> = []
+    for line in events.lines() { if line.starts_with(head) { found.push(line[head.len()..].trim().clone()) } }
+    found
+}
+
+/// The address of the window that has focus, as Hyprland's events write it. Empty when there is none.
+pub fn active_window(dir: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    try {
+        let words: Vec<str> = []
+        for word in ask(std.path.join(dir, ".socket.sock"), "activewindow")?.split(" ") { words.push(word.clone()) }
+        if words.len() > 1 && words[0] == "Window" { words[1].clone() } else { "" }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log("cannot ask Hyprland for the active window: ${kind.message()}")
+            ""
+        },
+    }
+}
+
 /// Reloads Hyprland's configuration, which brings back a bind that ours replaced.
 pub fn hypr_reload(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
     let reply = (try ask(std.path.join(dir, ".socket.sock"), "/reload")).ok() ?? "no answer"

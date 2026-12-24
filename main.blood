@@ -129,6 +129,7 @@ priv fn serve(move a: App, watcher: std.sys.SignalWatcher) needs { Platform } fa
         },
     }
     let hypr = hypr_stream(a.paths)
+    a.find_focus()
     let served = scope {
         let (queue, jobs_rx, done_tx) = FetchQueue.open()
         a.set_fetcher(move queue)
@@ -272,7 +273,7 @@ priv fn handle_poll_event(
                 if hypr is .Some(fd) { std.sys.Poll.deregister(mut p, fd.borrow().raw_fd())? }
             } else {
                 let events = text.to_str() ?? ""
-                if events.contains("activewindowv2>>") { a.focus_moved() }
+                for window in active_windows(events) { a.focus_moved(window) }
                 if says_reload(events) { a.bind() }
             }
         },

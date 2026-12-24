@@ -152,11 +152,23 @@ priv fn loss_story(root: str) needs { DictationTest } fails { std.sys.IoError } 
     assert r.a.command("retry") == "ok\n"
     assert r.sent() == [17600]
     assert !r.a.win_open
-    r.a.focus_moved()
+    r.a.focus_moved("5634a1")
     assert !r.a.focus_changed
     r.a.focus_settled = 0.0
-    r.a.focus_moved()
+
+    // Hyprland names the same window again when its title changes.
+    r.a.focus_moved("5634a1")
+    assert !r.a.focus_changed
+    r.a.focus_moved("5634b2")
     assert r.a.focus_changed
+
+    // The same holds while the text goes out.
+    r.a.phase = .Typing
+    r.a.focus_moved("5634b2")
+    assert r.a.phase is .Typing
+    r.a.focus_moved("5634a1")
+    assert r.a.phase is .Idle
+    assert r.a.capsule.notice == "Focus changed. Use copy-last"
     r.close()
 }
 
@@ -218,6 +230,15 @@ priv fn paste_story(root: str) needs { DictationTest } fails { std.sys.IoError }
         held
     }
     assert !old
+    // The window that has focus at the start is known before any event names it.
+    for (reply, window) in [("Window 5634a1 -> notes - editor:\n\tmapped: 1\n", "5634a1"), ("Invalid", "")] {
+        scope {
+            let hyprland = fork { answer_once(listener, reply) }
+            r.a.find_focus()
+            std.tasks.Task.join_ok(move hyprland)
+        }
+        assert r.a.active == window
+    }
     std.sys.Net.close(move listener) ?? ()
     r.a.hypr = .None
     assert queries == 3

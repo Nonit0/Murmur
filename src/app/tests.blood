@@ -530,6 +530,12 @@ test "dictation cannot type control keys from dictionary replacements" {
     assert finish_text("café 日本語", false, "en", []) == "café 日本語"
 }
 
+test "active window events name each window, and nothing else does" {
+    let events = "windowtitlev2>>5634a1,activewindowv2>>no\nactivewindow>>code,notes\nactivewindowv2>>5634a1\nactivewindowv2>>\nactivewindowv2>>5634b2\n"
+    assert active_windows(events) == ["5634a1", "", "5634b2"]
+    assert active_windows("openwindow>>5634a1,1,code,notes\n").is_empty()
+}
+
 test "unbinding the dictation key leaves cancellation available" {
     assert !release_hold_lua().contains("murmur_escape")
     assert unbind_lua().contains("murmur_escape")
