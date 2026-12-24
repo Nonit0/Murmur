@@ -61,7 +61,7 @@ The first run downloads a speech model. The first load on a new GPU can take a m
 
 A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap, and Escape cancels the recording. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
 
-Click the tray drop to open the window. In Dictionary, pair what Murmur hears with what you want it to write.
+Click the tray drop to open the window. Rest the pointer on a setting to see what it does. In Dictionary, pair what Murmur hears with what you want it to write.
 
 To fix a dictation, click its text in History, edit it, and press Enter. Escape keeps the old text. Murmur then lists the phrases you changed, and **Add to dictionary** makes it write them your way from then on. The text you already typed into another app does not change.
 

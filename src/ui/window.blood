@@ -39,6 +39,8 @@ pub enum Target {
     PreserveClipboard,
     KeepHistory,
     ShowRecordingBar,
+    /// The row of a setting around its control. It only shows a tip.
+    Row(u64),
     Choice(u64),
     Hint,
     Record,
@@ -81,6 +83,8 @@ pub struct Window {
     pub hover: Target = .None
     pub down: Target = .None
     pub menu: Target = .None
+    /// Where the pointer rested long enough for a tip, in logical pixels.
+    pub tip: Option<(f64, f64)> = .None
     /// The scrollbar shows only while the pointer is over the window.
     pub inside: bool = false
     pub scroll: f64 = 0.0
@@ -279,6 +283,7 @@ pub fn Window.draw(mut v: Window, mut k: Kit, mut c: Canvas, s: Scene, st: Setti
     c.unclip()
     v.draw_foot(mut k, mut c, m, s)
     v.draw_menu(mut k, mut c, m, s, st)
+    v.draw_tip(mut k, mut c, m)
     if v.outline {
         for h in v.hits.clone() {
             if h.what == v.focus { c.border(h.r.grow(m.px * 4.0), m.e * 0.3, m.px * 1.5, 0xff2946ffu32) }
@@ -678,41 +683,87 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
     y - view.y + v.scroll
 }
 
-priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
-    let x = view.x + m.gutter
-    let w = view.w - m.gutter * 2.0
-    let labels: [str; 10] = ["Model", "GPU", "Microphone", "Language", "Hold to speak", "Paste last", "Clean up speech", "Keep history", "Preserve clipboard", "Show recording bar"]
-    let count = labels.len()
-    let row = std.f64.clamp(view.h / count.to_f64(), m.e * 1.95, m.e * if m.narrow { 4.4 } else { 3.6 })
-    let y = view.y - v.scroll
-    for i in 0..count {
-        let cy = y + (row - m.px) * 0.5
-        let _ = k.fonts.put(mut c, mono(m.e), labels[i], x, cy, 0xfff3ecffu32)
-        match i {
-            0 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.model, s.models, .Model),
-            1 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.gpu, s.gpus, .Gpu),
-            2 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.mic, s.mics, .Mic),
-            3 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.language, s.languages, .Language),
-            4 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.shortcut, s.shortcuts, .Shortcut),
-            5 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.paste_shortcut, s.paste_shortcuts, .PasteShortcut),
-            6 => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, .CleanUp),
-            7 => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, .KeepHistory),
-            8 => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, .PreserveClipboard),
-            _ => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, .ShowRecordingBar),
-        }
-        if i + 1 < count { c.fill(Rect { x, y: y + row - m.px, w, h: m.px }.snap(), 0.0, 0x311c23ffu32) }
-        y += row
+/// The settings from top to bottom.
+priv const SETTINGS: [(str, Target); 10] = [
+    ("Model", .Model), ("GPU", .Gpu), ("Microphone", .Mic), ("Language", .Language), ("Hold to speak", .Shortcut), ("Paste last", .PasteShortcut),
+    ("Clean up speech", .CleanUp), ("Keep history", .KeepHistory), ("Preserve clipboard", .PreserveClipboard), ("Show recording bar", .ShowRecordingBar),
+]
+
+/// What a control does, for the tip that shows when the pointer rests on it. Controls that say it themselves have none.
+pub fn tip_text(what: Target) -> str {
+    match what {
+        .Row(i) => tip_text(SETTINGS[i].1),
+        .Model => "The speech model. Parakeet is the fastest. Whisper knows the most languages.",
+        .Gpu => "The graphics card that runs the model. Automatic picks the one with the most free memory.",
+        .Mic => "Automatic follows the default microphone of your system.",
+        .Language => "The language you speak. Automatic detects it each time you dictate.",
+        .Shortcut => "Hold this key and talk. Tap it twice to talk hands-free.",
+        .PasteShortcut => "Types your last dictation again.",
+        .CleanUp => "Removes filler words like \"uh\" and starts sentences with a capital.",
+        .KeepHistory => "Keeps your last $HISTORY_MAX dictations on this computer.",
+        .PreserveClipboard => "Types the text and leaves your clipboard alone. When off, Murmur pastes the text and it stays on your clipboard.",
+        .ShowRecordingBar => "Shows the recorder at the bottom of the screen while you talk.",
+        .Edit(_) => "Click to fix this text",
+        .Copy(_) => "Copy",
+        .Save => "Save",
+        .Skip(_) => "Dismiss",
+        .Remove(_) => "Remove",
+        .Find => "Search",
+        _ => "",
     }
-    row * count.to_f64()
 }
 
-priv fn Window.draw_select(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, row: f64, right: f64, cy: f64, value: str, options: [str], what: Target) needs { FontHost } {
+/// The value and the options of a select.
+priv fn choices(s: Scene, what: Target) -> (str, Vec<str>) {
+    match what {
+        .Model => (s.model.clone(), s.models.clone()),
+        .Gpu => (s.gpu.clone(), s.gpus.clone()),
+        .Mic => (s.mic.clone(), s.mics.clone()),
+        .Language => (s.language.clone(), s.languages.clone()),
+        .PasteShortcut => (s.paste_shortcut.clone(), s.paste_shortcuts.clone()),
+        _ => (s.shortcut.clone(), s.shortcuts.clone()),
+    }
+}
+
+/// The row and the column of setting `i`, and how many columns there are.
+priv fn settings_cell(m: Metrics, i: u64) -> (u64, u64, u64) {
+    let rows = SETTINGS.len() / 2
+    if m.narrow { (i, 0, 1) } else { (i % rows, i / rows, 2) }
+}
+
+priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
+    let rows: u64 = 0
+    for i in 0..SETTINGS.len() { rows = std.num.max(rows, settings_cell(m, i).0 + 1) }
+    let row = std.f64.clamp(view.h / rows.to_f64(), m.e * 1.95, m.e * if m.narrow { 4.4 } else { 3.6 })
+    let gap = m.e * 2.4
+    for i in 0..SETTINGS.len() {
+        let (label, what) = SETTINGS[i]
+        let (at, column, columns) = settings_cell(m, i)
+        let w = (view.w - m.gutter * 2.0 - gap * (columns - 1).to_f64()) / columns.to_f64()
+        let x = view.x + m.gutter + (w + gap) * column.to_f64()
+        let y = view.y - v.scroll + row * at.to_f64()
+        let cy = y + (row - m.px) * 0.5
+        v.hit_in(Rect { x, y, w, h: row }, view, .Row(i))
+        let used = k.fonts.put(mut c, mono(m.e), label, x, cy, 0xfff3ecffu32)
+        match what {
+            .CleanUp => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, what),
+            .KeepHistory => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, what),
+            .PreserveClipboard => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, what),
+            .ShowRecordingBar => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, what),
+            _ => v.draw_select(mut k, mut c, m, view, row, x + w, cy, w - used - m.e, s, what),
+        }
+        if at + 1 < rows { c.fill(Rect { x, y: y + row - m.px, w, h: m.px }.snap(), 0.0, 0x311c23ffu32) }
+    }
+    row * rows.to_f64()
+}
+
+/// A select as wide as its value. The open list is as wide as its longest option.
+priv fn Window.draw_select(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, row: f64, right: f64, cy: f64, room: f64, s: Scene, what: Target) needs { FontHost } {
     let t = mono(m.e * 0.94)
+    let (value, options) = choices(s, what)
     let has_menu = !options.is_empty()
-    let widest = k.fonts.width(t, value)
-    for o in options { widest = std.f64.max(widest, k.fonts.width(t, o)) }
     let pad = if has_menu { m.e * 2.75 } else { m.e * 2.0 }
-    let w = std.f64.min(widest + pad, view.w - 2.0 * m.gutter - m.e * 9.0)
+    let w = std.f64.min(k.fonts.width(t, value) + pad, room)
     let h = std.f64.min(m.e * 2.05, std.f64.max(m.e * 1.65, row - m.e * 0.45))
     let r = mid(right - w, cy, w, h).snap()
     let bg = if !has_menu && v.hover == what { 0x2b121affu32 } else { 0x190d12ffu32 }
@@ -741,30 +792,18 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     let at: Option<Rect> = .None
     for h in v.hits { if h.what == v.menu { at = .Some(h.r) } }
     let .Some(r) = at else { return }
-    let options = match v.menu {
-        .Model => s.models.clone(),
-        .Gpu => s.gpus.clone(),
-        .Mic => s.mics.clone(),
-        .Language => s.languages.clone(),
-        .PasteShortcut => s.paste_shortcuts.clone(),
-        _ => s.shortcuts.clone(),
-    }
+    let (value, options) = choices(s, v.menu)
     if options.is_empty() { return }
-    let value = match v.menu {
-        .Model => s.model.clone(),
-        .Gpu => s.gpu.clone(),
-        .Mic => s.mic.clone(),
-        .Language => s.language.clone(),
-        .PasteShortcut => s.paste_shortcut.clone(),
-        _ => s.shortcut.clone(),
-    }
     let t = mono(m.e * 0.94)
     let item = std.f64.min(m.e * 2.2, (m.h - 12.0 * m.px) / options.len().to_f64())
     let h = item * options.len().to_f64() + m.px * 2.0
     let y = r.bottom() + m.px * 4.0
     if y + h > m.h - m.px * 4.0 { y = r.y - m.px * 4.0 - h }
     y = std.f64.max(m.px * 4.0, y)
-    let box = Rect { x: r.x, y, w: r.w, h }.snap()
+    let w = r.w
+    for o in options { w = std.f64.max(w, k.fonts.width(t, o) + m.e * 2.0) }
+    w = std.f64.min(w, m.w - m.gutter * 2.0)
+    let box = Rect { x: std.f64.max(m.gutter, r.right() - w), y, w, h }.snap()
     v.hit(Rect { x: 0.0, y: 0.0, w: m.w, h: m.h }, .None)
     c.shadow(Rect { y: box.y + m.e * 0.6, ..box }, t.size * 0.42, m.e * 2.0, 0x000000aau32)
     c.fill(box, t.size * 0.42, 0x190d12ffu32)
@@ -776,6 +815,29 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
         v.hit(line, .Choice(i))
     }
     c.border(box, t.size * 0.42, m.px, 0x54313affu32)
+}
+
+/// A small note beside the pointer, below it or above it when space is short.
+priv fn Window.draw_tip(v: Window, mut k: Kit, mut c: Canvas, m: Metrics) needs { FontHost } {
+    let .Some(at) = v.tip else { return }
+    let text = tip_text(v.hover)
+    if text.is_empty() { return }
+    let t = mono(m.e * 0.8)
+    let lines = k.fonts.wrap(t, text, std.f64.min(m.e * 20.0, m.w - m.e * 4.0))
+    let w = 0.0
+    for line in lines { w = std.f64.max(w, k.fonts.width(t, line)) }
+    let line_h = t.size * 1.45
+    let edge = m.e * 0.5
+    let r = Rect { x: at.0 * v.scale, y: at.1 * v.scale + m.e * 1.4, w: w + m.e * 1.3, h: lines.len().to_f64() * line_h + m.e * 0.8 }
+    r.x = std.f64.max(edge, std.f64.min(r.x, m.w - r.w - edge))
+    if r.bottom() > m.h - edge { r.y = at.1 * v.scale - r.h - m.e * 0.6 }
+    let box = r.snap()
+    c.shadow(Rect { y: box.y + m.e * 0.3, ..box }, t.size * 0.42, m.e, 0x000000aau32)
+    c.fill(box, t.size * 0.42, 0x2b121affu32)
+    c.border(box, t.size * 0.42, m.px, 0x7c3941ffu32)
+    for i in 0..lines.len() {
+        let _ = k.fonts.put(mut c, t, lines[i], box.x + m.e * 0.65, box.y + m.e * 0.4 + line_h * (i.to_f64() + 0.5), 0xf2d2d6ffu32)
+    }
 }
 
 priv fn Window.draw_foot(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s: Scene) needs { FontHost } {

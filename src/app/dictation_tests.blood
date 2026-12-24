@@ -304,6 +304,46 @@ priv fn Rig.click(mut r: Rig, what: Target) needs { DictationTest } {
     r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, sample_scene(), r.a.settings, r.a.history, 1.0)
 }
 
+priv fn tip_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.win_open = true
+    r.a.win.tab = TAB_SETTINGS
+    let now = now_ms()
+    let row = r.find(.Row(6))
+    r.a.on_motion(SURF_WINDOW, row.0, row.1)
+    r.a.tick(now + 1000.0, 16.0)
+    assert r.a.win.tip.is_none()
+    // The loop wakes for the tip without another event.
+    assert (r.a.patience(now) ?? 1.0e12) <= 2100.0
+    r.a.tick(now + 2500.0, 16.0)
+    assert r.a.win.tip.is_some()
+    assert tip_text(r.a.win.hover) == tip_text(.CleanUp)
+
+    // Small moves keep it, and another control, a press, or a scroll ends it.
+    r.a.on_motion(SURF_WINDOW, row.0 + 1.0, row.1)
+    assert r.a.win.tip.is_some()
+    let other = r.find(.Row(7))
+    r.a.on_motion(SURF_WINDOW, other.0, other.1)
+    assert r.a.win.tip.is_none()
+    r.a.tick(now + 60000.0, 16.0)
+    assert r.a.win.tip.is_some()
+    r.a.on_button(SURF_WINDOW, true, other.0, other.1)
+    assert r.a.win.tip.is_none()
+    r.a.tick(now + 120000.0, 16.0)
+    assert r.a.win.tip.is_none()
+    // Pressing the row itself changes nothing.
+    let before = r.a.settings.keep_history
+    r.a.on_button(SURF_WINDOW, false, other.0, other.1)
+    assert r.a.settings.keep_history == before
+    // Every setting explains itself.
+    for i in 0..10 { assert !tip_text(.Row(i)).is_empty() }
+    r.a.win_open = false
+    r.close()
+}
+
 priv fn correction_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false
@@ -480,6 +520,19 @@ test "a correction in History updates the dictation and offers its words" {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try correction_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a tip shows once the pointer rests on a setting" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try tip_story(dir.path())
                 dir.close()?
                 ran?
             }

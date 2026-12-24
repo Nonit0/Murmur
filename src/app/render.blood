@@ -72,8 +72,12 @@ pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error,
     }
     let v = Window { w: job.w, h: job.h, scale: job.scale }
     if job.view == "dictionary" { v.tab = TAB_DICTIONARY }
-    if job.view == "settings" || job.view == "menu" { v.tab = TAB_SETTINGS }
+    if job.view == "settings" || job.view == "menu" || job.view == "tip" { v.tab = TAB_SETTINGS }
     if job.view == "menu" { v.menu = .Model }
+    if job.view == "tip" {
+        v.hover = .CleanUp
+        v.tip = .Some((job.w * 0.56, job.h * 0.545))
+    }
     if job.view == "search" {
         v.search = true
         v.focus = .Filter

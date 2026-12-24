@@ -34,7 +34,7 @@ priv fn usage() -> str {
 
     Design check:
       murmur render VIEW FILE.png [WIDTH HEIGHT SCALE PROGRESS]
-      VIEW is history, dictionary, settings, menu, search, correction, recorder, thinking or notice.
+      VIEW is history, dictionary, settings, menu, tip, search, correction, recorder, thinking or notice.
 
     Environment:
       MURMUR_SOURCE     PipeWire source to record from, instead of the default microphone

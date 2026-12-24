@@ -2,6 +2,8 @@
 namespace murmur
 
 priv const RATE: u64 = 16000
+/// How long the pointer rests on a control before its tip shows.
+priv const TIP_MS: f64 = 2000.0
 priv const TAP_MS: f64 = 300.0
 /// The longest gap between the two taps that keep the microphone on.
 priv const DOUBLE_TAP_MS: f64 = 300.0
@@ -110,6 +112,9 @@ pub linear struct App {
     win_canvas: Canvas
     win_moved: Canvas
     copied_until: f64
+    /// Where the pointer is over the window, and when resting there shows a tip. 0 is never.
+    pointer: (f64, f64)
+    tip_due: f64
 }
 
 pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ClipOs, WayOs, CudaOs, ParakeetCudaOs, std.Unsafe }
@@ -210,6 +215,8 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         win_canvas: Canvas.new(0, 0),
         win_moved: Canvas.new(0, 0),
         copied_until: 0.0,
+        pointer: (0.0, 0.0),
+        tip_due: 0.0,
     }
 }
 
@@ -1108,6 +1115,7 @@ pub fn App.hide_window(mut a: App) needs { Platform } {
 
 priv fn App.drop_window(mut a: App) needs { Platform } {
     a.save_edit()
+    a.hide_tip()
     a.win.offers.retain(|o| !o.added)
     a.way.win_close()
     debug("window closed")
@@ -1184,6 +1192,11 @@ priv fn App.draw_window(mut a: App, now: f64) needs { Platform } {
     }
     if a.win.copied.is_some() && now >= a.copied_until {
         a.win.copied = .None
+        a.win_dirty = true
+    }
+    if a.tip_due > 0.0 && now >= a.tip_due {
+        a.tip_due = 0.0
+        a.win.tip = .Some(a.pointer)
         a.win_dirty = true
     }
     if !a.win_ready { return }
@@ -1284,7 +1297,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .Hint => a.open_tab(TAB_SETTINGS),
         .Record => { let _ = a.listen(.Button) },
-        .None | .Drag | .Hear | .Write | .Filter | .Draft | .Save => (),
+        .None | .Drag | .Row(_) | .Hear | .Write | .Filter | .Draft | .Save => (),
     }
 }
 
@@ -1397,17 +1410,26 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
     let edge = a.edge_at(x, y)
     let t = if edge != 0 { Target.None } else { a.win.target_at(x, y) }
     if t != a.win.hover || !a.win.inside {
+        a.hide_tip()
         a.win.hover = t
         a.win.inside = true
         a.win_dirty = true
     }
+    a.pointer = (x, y)
+    if a.win.tip.is_none() { a.tip_due = if tip_text(t).is_empty() { 0.0 } else { now_ms() + TIP_MS } }
     a.way.set_cursor(match edge {
         1 | 2 => CUR_NS,
         4 | 8 => CUR_EW,
         5 | 10 => CUR_NWSE,
         6 | 9 => CUR_NESW,
-        _ => if t is .None | .Drag { CUR_DEFAULT } else if t is .Filter | .Hear | .Write | .Edit(_) | .Draft { CUR_TEXT } else { CUR_POINTER },
+        _ => if t is .None | .Drag | .Row(_) { CUR_DEFAULT } else if t is .Filter | .Hear | .Write | .Edit(_) | .Draft { CUR_TEXT } else { CUR_POINTER },
     })
+}
+
+priv fn App.hide_tip(mut a: App) {
+    a.tip_due = 0.0
+    if a.win.tip.is_some() { a.win_dirty = true }
+    a.win.tip = .None
 }
 
 pub fn App.on_leave(mut a: App, surface: i32) {
@@ -1415,6 +1437,7 @@ pub fn App.on_leave(mut a: App, surface: i32) {
         a.capsule.hover = .None
         return
     }
+    a.hide_tip()
     a.win.hover = .None
     a.win.inside = false
     a.win_dirty = true
@@ -1435,6 +1458,7 @@ pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) ne
         return
     }
     let t = a.win.target_at(x, y)
+    a.hide_tip()
     a.win_dirty = true
     if pressed {
         a.win.outline = false
@@ -1467,6 +1491,7 @@ priv fn App.press_at(mut a: App, t: Target, x: f64, y: f64) needs { Platform } {
 
 pub fn App.on_axis(mut a: App, surface: i32, delta: f64) {
     if surface != SURF_WINDOW { return }
+    a.hide_tip()
     a.win.scroll = std.f64.clamp(a.win.scroll + delta * 3.0 * a.win.scale, 0.0, a.win.scroll_max)
     a.win.menu = .None
     a.win_dirty = true
@@ -1529,6 +1554,7 @@ pub fn App.on_text(mut a: App, cp: i32) {
 }
 
 pub fn App.on_key(mut a: App, key: i32, ctrl: bool) needs { Platform } {
+    a.hide_tip()
     a.win_dirty = true
     match key {
         KEY_ESCAPE => {
@@ -1577,7 +1603,7 @@ priv fn App.move_focus(mut a: App, forward: bool) {
     let stops: Vec<Target> = []
     let skip = !(a.win.menu is .None)
     for h in a.win.hits {
-        if h.what is .None | .Drag { continue }
+        if h.what is .None | .Drag | .Row(_) { continue }
         if skip && !(h.what is .Choice(_)) { continue }
         stops.push(h.what)
     }
@@ -1680,6 +1706,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
         let moving = a.win_closing.is_some() || a.win_shown == 0.0 || (!a.still && now - a.win_shown < BLOOM_MS)
         if a.win_ready && (moving || a.win_dirty) { sooner = 0.0 } else if moving { sooner = std.f64.min(sooner, 50.0) }
         if a.win.copied.is_some() { sooner = std.f64.min(sooner, std.f64.max(1.0, a.copied_until - now)) }
+        if a.tip_due > 0.0 { sooner = std.f64.min(sooner, std.f64.max(1.0, a.tip_due - now)) }
     }
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
