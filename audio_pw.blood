@@ -1,0 +1,1072 @@
+/// Microphone capture through PipeWire, spoken over its native socket. The stream exists only while dictating.
+namespace murmur
+
+priv const PW_CORE: u32 = 0
+priv const PW_CLIENT: u32 = 1
+priv const PW_NODE: u32 = 2
+priv const PW_VERSION: i32 = 4
+priv const CLIENT_NODE_VERSION: i32 = 6
+
+priv const CORE_HELLO: u32 = 1
+priv const CORE_PONG: u32 = 3
+priv const CORE_CREATE_OBJECT: u32 = 6
+priv const CLIENT_UPDATE_PROPERTIES: u32 = 2
+priv const NODE_UPDATE: u32 = 2
+priv const NODE_PORT_UPDATE: u32 = 3
+priv const NODE_SET_ACTIVE: u32 = 4
+
+priv const ON_CORE_PING: u32 = 2
+priv const ON_CORE_ERROR: u32 = 3
+priv const ON_CORE_REMOVE_ID: u32 = 4
+priv const ON_CORE_ADD_MEM: u32 = 6
+priv const ON_CORE_REMOVE_MEM: u32 = 7
+priv const ON_NODE_TRANSPORT: u32 = 0
+priv const ON_NODE_SET_PARAM: u32 = 1
+priv const ON_NODE_SET_IO: u32 = 2
+priv const ON_NODE_COMMAND: u32 = 4
+priv const ON_NODE_PORT_SET_PARAM: u32 = 7
+priv const ON_NODE_PORT_USE_BUFFERS: u32 = 8
+priv const ON_NODE_PORT_SET_IO: u32 = 9
+priv const ON_NODE_PORT_SET_MIX_INFO: u32 = 11
+
+priv const COMMAND_SUSPEND: u32 = 0
+priv const COMMAND_PAUSE: u32 = 1
+priv const COMMAND_START: u32 = 2
+
+priv const PARAM_PROPS: u32 = 2
+priv const PARAM_ENUM_FORMAT: u32 = 3
+priv const PARAM_FORMAT: u32 = 4
+priv const PARAM_BUFFERS: u32 = 5
+priv const PARAM_IO: u32 = 7
+priv const PARAM_ENUM_PORT_CONFIG: u32 = 10
+priv const PARAM_PORT_CONFIG: u32 = 11
+priv const OBJ_PROPS: u32 = 0x40002
+priv const OBJ_FORMAT: u32 = 0x40003
+priv const OBJ_BUFFERS: u32 = 0x40004
+priv const OBJ_IO: u32 = 0x40006
+priv const OBJ_PORT_CONFIG: u32 = 0x40008
+
+priv const PROP_VOLUME: u32 = 0x10003
+priv const PROP_MUTE: u32 = 0x10004
+priv const PROP_CHANNEL_VOLUMES: u32 = 0x10008
+priv const PROP_CHANNEL_MAP: u32 = 0x1000b
+priv const PROP_SOFT_MUTE: u32 = 0x1000f
+priv const PROP_SOFT_VOLUMES: u32 = 0x10010
+
+priv const FORMAT_MEDIA_TYPE: u32 = 1
+priv const FORMAT_MEDIA_SUBTYPE: u32 = 2
+priv const FORMAT_SAMPLE: u32 = 0x10001
+priv const FORMAT_RATE: u32 = 0x10003
+priv const FORMAT_CHANNELS: u32 = 0x10004
+priv const FORMAT_POSITION: u32 = 0x10005
+priv const MEDIA_AUDIO: u32 = 1
+priv const SUBTYPE_RAW: u32 = 1
+priv const SUBTYPE_DSP: u32 = 2
+priv const SAMPLE_F32LE: u32 = 283
+priv const SAMPLE_F32P: u32 = 518
+priv const CHANNEL_MONO: u32 = 2
+
+priv const PORT_CONFIG_NONE: u32 = 0
+priv const PORT_CONFIG_PASSTHROUGH: u32 = 1
+priv const PORT_CONFIG_CONVERT: u32 = 2
+priv const PORT_CONFIG_DSP: u32 = 3
+
+priv const PARAM_CHANGED: i32 = 1
+priv const PARAM_READ: i32 = 2
+priv const PARAM_WRITE: i32 = 4
+priv const NODE_REALTIME: i64 = 1
+priv const NODE_IN_PORT_CONFIG: i64 = 8
+priv const NODE_NEEDS_CONFIG: i64 = 32
+priv const PORT_TERMINAL: i64 = 16
+
+priv const DATA_MEM_PTR: u32 = 1
+priv const DATA_MEM_ID: u32 = 4
+priv const CHUNK_SIZE: u64 = 16
+priv const CHUNK_EMPTY: u32 = 2
+priv const MAX_BUFFERS: u64 = 64
+priv const MAX_BUFFER_PARTS: u64 = 64
+
+priv const IO_BUFFERS: u32 = 1
+priv const IO_POSITION: u32 = 7
+priv const IO_ASYNC_BUFFERS: u32 = 10
+priv const IO_BUFFERS_SIZE: u64 = 8
+priv const NEED_DATA: u32 = 1
+priv const HAVE_DATA: u32 = 2
+
+/// Offsets into the activation record PipeWire shares with each node.
+priv const ACTIVATION_SIZE: u64 = 2312
+priv const ACT_STATUS: u64 = 0
+priv const ACT_SYNC_BITS: u64 = 4
+priv const ACT_PROCESS_STATUS: u64 = 8
+priv const ACT_AWAKE_TIME: u64 = 40
+priv const ACT_FINISH_TIME: u64 = 48
+priv const ACT_CLIENT_VERSION: u64 = 540
+priv const ACT_SERVER_VERSION: u64 = 544
+priv const ACT_ACTIVE_DRIVER: u64 = 548
+priv const ACT_FLAGS: u64 = 556
+priv const PENDING_SYNC: u32 = 2
+priv const FLAG_ASYNC: u32 = 2
+priv const ACT_AWAKE: u32 = 2
+priv const ACT_FINISHED: u32 = 3
+priv const ACT_INACTIVE: u32 = 4
+
+/// Offsets into the position record, which starts with the graph clock.
+priv const POSITION_MIN_SIZE: u64 = 160
+priv const CLOCK_ID: u64 = 4
+priv const CLOCK_RATE_DENOM: u64 = 84
+priv const CLOCK_DURATION: u64 = 96
+priv const CLOCK_CYCLE: u64 = 148
+
+priv const PAGE: u64 = 4096
+priv const MAX_BLOCK: u64 = 65536
+priv const MAX_AUDIO_RATE: u32 = 768000
+
+priv const T_AUDIO_SOCKET: u64 = 1
+priv const T_AUDIO_STOP: u64 = 2
+priv const T_AUDIO_SIGNAL: u64 = 3
+
+/// What the worker needs. It cannot read the environment, because that is not safe across threads.
+pub bundle AudioPlatform = { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, ClipOs, WayOs, std.Unsafe }
+
+/// What the app and the audio worker share.
+priv struct Heard {
+    samples: Vec<f32>
+    /// The capture that may add samples. 0 means none.
+    live: u64
+    failed: bool
+}
+
+/// One capture for the worker to run. It ends when the app closes the other end of `stop`.
+pub linear struct AudioJob {
+    sock: std.os.Fd
+    stop: std.os.Fd
+    heard: std.sync.Shared<std.sync.Mutex<Heard>>
+    live: u64
+    source: str
+    verbose: bool
+}
+
+/// The app's side of the microphone.
+pub linear struct AudioCapture {
+    heard: std.sync.Shared<std.sync.Mutex<Heard>>
+    jobs: std.sync.Channel<AudioJob>
+    running: Option<std.os.Fd>
+    captures: u64
+}
+
+/// Opens nothing. The microphone stays closed until `start`.
+pub fn AudioCapture.new() -> AudioCapture {
+    AudioCapture {
+        heard: std.sync.Shared.new_mutex(Heard { samples: [], live: 0, failed: false }),
+        jobs: std.sync.Channel.new<AudioJob>(0),
+        running: .None,
+        captures: 0,
+    }
+}
+
+/// The receiver to fork `run_audio_worker` with. Release it once that task has ended, which `close` makes it do.
+pub fn AudioCapture.jobs(a: AudioCapture) -> std.sync.Receiver<AudioJob> {
+    std.sync.Channel.with_receiver(a.jobs) { r => r.share() }
+}
+
+/// Opens the microphone and forgets earlier samples. Answers false when PipeWire cannot be reached.
+pub fn AudioCapture.start(mut a: AudioCapture) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    a.stop()
+    let .Some(path) = pipewire_socket() else {
+        log("cannot open the microphone: XDG_RUNTIME_DIR is not set")
+        return false
+    }
+    debug("microphone connects to $path")
+    let conn = try std.sys.Unix.connect(path)
+    let sock = match move conn {
+        .Ok(fd) => move fd,
+        .Err(err) => {
+            log("cannot open the microphone: no PipeWire at $path: ${err.kind.message()}")
+            return false
+        },
+    }
+    let pair = try std.sys.Unix.pair()
+    match move pair {
+        .Ok(ends) => {
+            let (hold, stop) = move ends
+            a.hand_over(move sock, move hold, move stop)
+        },
+        .Err(err) => {
+            std.sys.Net.close(move sock) ?? ()
+            log("cannot open the microphone: ${err.kind.message()}")
+            false
+        },
+    }
+}
+
+/// Hands a connected socket to the worker.
+priv fn AudioCapture.hand_over(mut a: AudioCapture, move sock: std.os.Fd, move hold: std.os.Fd, move stop: std.os.Fd) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    a.captures += 1
+    let live = a.captures
+    std.sync.Shared.with_mutex(a.heard) { mut h =>
+        h.samples.clear()
+        h.failed = false
+        h.live = live
+    }
+    let source = std.sys.Env.var_non_empty("MURMUR_SOURCE") ?? ""
+    let verbose = std.sys.Env.var("MURMUR_DEBUG").is_some()
+    match a.jobs.try_send(AudioJob { sock: move sock, stop: move stop, heard: a.heard.share(), live, source, verbose }) {
+        .Ok(_) => {
+            let before = std.mem.replace(mut a.running, .Some(move hold))
+            if move before is .Some(old) { std.sys.Net.close(move old) ?? () }
+            true
+        },
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_audio_job(move item)
+            std.sys.Net.close(move hold) ?? ()
+            log("cannot open the microphone: the audio worker is gone")
+            false
+        },
+    }
+}
+
+/// Closes the microphone. Samples already heard stay until the next `start`.
+pub fn AudioCapture.stop(mut a: AudioCapture) needs { std.sys.Net } {
+    let running = std.mem.replace(mut a.running, .None)
+    if move running is .Some(hold) {
+        std.sync.Shared.with_mutex(a.heard) { mut h => h.live = 0 }
+        std.sys.Net.close(move hold) ?? ()
+    }
+}
+
+/// Moves up to `out.len()` new samples out. Answers how many.
+pub fn AudioCapture.take(mut a: AudioCapture, mut out: [f32]) -> i32 {
+    std.sync.Shared.with_mutex(a.heard) { mut h =>
+        let n = std.num.min(h.samples.len(), out.len())
+        for i in 0..n { out[i] = h.samples[i] }
+        h.samples.drop_front(n)
+        n.to_i32()
+    }
+}
+
+/// True once after the microphone fails on its own.
+pub fn AudioCapture.take_error(mut a: AudioCapture) -> bool {
+    std.sync.Shared.with_mutex(a.heard) { mut h =>
+        let failed = h.failed
+        h.failed = false
+        failed
+    }
+}
+
+/// Stops capture and ends the worker.
+pub fn AudioCapture.close(move a: AudioCapture) needs { std.sys.Net } {
+    a.stop()
+    let AudioCapture { heard, jobs, running, .. } = move a
+    if move running is .Some(hold) { std.sys.Net.close(move hold) ?? () }
+    std.sync.Channel.close_drain(move jobs) { move job => drop_audio_job(move job) }
+    std.sync.Shared.release_mutex(move heard)
+}
+
+priv fn drop_audio_job(move job: AudioJob) needs { std.sys.Net } {
+    let AudioJob { sock, stop, heard, .. } = move job
+    std.sys.Net.close(move sock) ?? ()
+    std.sys.Net.close(move stop) ?? ()
+    std.sync.Shared.release_mutex(move heard)
+}
+
+/// `PIPEWIRE_REMOTE` names another socket, by path or by its name in the runtime directory.
+priv fn pipewire_socket() -> Option<str> needs { std.sys.Env } {
+    let remote = std.sys.Env.var_non_empty("PIPEWIRE_REMOTE") ?? "pipewire-0"
+    if remote.starts_with("/") { return .Some(move remote) }
+    let dir = std.sys.Env.var_non_empty("PIPEWIRE_RUNTIME_DIR") ?? std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")?
+    .Some(std.path.join(dir, remote))
+}
+
+/// Runs one capture at a time until the app closes its side.
+pub fn run_audio_worker(jobs: std.sync.Receiver<AudioJob>) needs { AudioPlatform } {
+    loop {
+        let got = try jobs.recv()
+        match move got {
+            .Ok(job) => run_capture(move job),
+            .Err(_) => break,
+        }
+    }
+}
+
+priv fn run_capture(move job: AudioJob) needs { AudioPlatform } {
+    let AudioJob { sock, stop, heard, live, source, verbose } = move job
+    let s = PwSession.new(move sock, live, verbose)
+    let ran = try s.run(heard, stop, source)
+    if ran is .Err(err) {
+        log("microphone error: ${err.why}")
+        std.sync.Shared.with_mutex(heard) { mut h => if h.live == live { h.failed = true } }
+    }
+    s.trace("microphone closes after ${s.cycles} cycles and ${s.sent} samples")
+    s.close()
+    std.sys.Net.close(move stop) ?? ()
+    std.sync.Shared.release_mutex(move heard)
+}
+
+/// Part of a memory file PipeWire shares, mapped here. `at` is where the asked for offset lands.
+@derive(Copy)
+pub struct PwMap {
+    base: std.ffi.MutPtr<u8>
+    len: u64
+    at: std.ffi.MutPtr<u8>
+}
+
+pub fn PwMap.close(m: PwMap) needs { WayOs } { let _ = WayOs.munmap(m.base, m.len) }
+
+/// Aligned words load and store whole, but the compiler may reorder them. The fences around each cycle prevent that.
+pub fn PwMap.get(m: PwMap, off: u64) -> u32 needs { std.Unsafe } { word_at(m.at, off).read() }
+pub fn PwMap.put(m: PwMap, off: u64, v: u32) needs { std.Unsafe } { word_at(m.at, off).write(v) }
+priv fn PwMap.put_time(m: PwMap, off: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(m.at.raw() + off).write(v)
+}
+
+priv fn word_at(p: std.ffi.MutPtr<u8>, off: u64) -> std.ffi.MutPtr<u32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(p.raw() + off)
+}
+
+@derive(Copy)
+priv struct PwBuffer {
+    data: std.ffi.MutPtr<u8>
+    size: u64
+    chunk: std.ffi.MutPtr<u8>
+}
+
+/// One link into the microphone port. Each has its own buffers and its own place to say which one is ready.
+priv struct PwMix {
+    id: i32
+    buffers: Vec<PwBuffer>
+    maps: Vec<PwMap>
+    io: Option<PwMap>
+    /// The writer fills one slot while this reads the other, picked by the graph cycle.
+    two_slots: bool
+}
+
+priv fn PwMix.drop_buffers(mut m: PwMix) needs { WayOs } {
+    for map in m.maps { map.close() }
+    m.maps.clear()
+    m.buffers.clear()
+}
+
+priv fn PwMix.drop_io(mut m: PwMix) needs { WayOs } {
+    if m.io is .Some(map) { map.close() }
+    m.io = .None
+}
+
+/// Volume and mute, as the desktop's mixer sets them on the stream.
+@derive(Copy)
+priv struct PwVolume {
+    volume: f32 = 1.0f32
+    mute: bool = false
+    channel: f32 = 1.0f32
+    soft: Option<f32> = .None
+    soft_mute: bool = false
+}
+
+/// Soft volumes replace the channel volumes once a session manager sets them.
+priv fn PwVolume.gain(v: PwVolume) -> f32 {
+    match v.soft {
+        .Some(soft) => if v.soft_mute { 0.0f32 } else { v.volume * soft },
+        .None => if v.mute { 0.0f32 } else { v.volume * v.channel },
+    }
+}
+
+priv fn PwVolume.apply(mut v: PwVolume, props: Pod) {
+    if props.prop(PROP_VOLUME) is .Some(.Float(x)) { v.volume = x }
+    if props.prop(PROP_MUTE) is .Some(.Bool(x)) { v.mute = x }
+    if first_volume(props.prop(PROP_CHANNEL_VOLUMES)) is .Some(x) { v.channel = x }
+    if props.prop(PROP_SOFT_MUTE) is .Some(.Bool(x)) { v.soft_mute = x }
+    if first_volume(props.prop(PROP_SOFT_VOLUMES)) is .Some(x) { v.soft = .Some(x) }
+}
+
+priv fn first_volume(found: Option<Pod>) -> Option<f32> {
+    if found is .Some(.Array { items, .. }) && items.len() > 0 && items[0] is .Float(x) { return .Some(x) }
+    .None
+}
+
+/// One connection to PipeWire with one capture node.
+pub linear struct PwSession {
+    sock: std.os.Fd
+    live: u64
+    verbose: bool
+    io_buf: std.ffi.MutPtr<u8>
+    cmsg_buf: std.ffi.MutPtr<u8>
+    iov_buf: std.ffi.MutPtr<u8>
+    rx: std.bytes.Bytes
+    rx_fds: Vec<i32>
+    seq: u32
+    generation: i64
+    told_generation: i64
+    mems: Map<u32, i32>
+    signal: i32
+    activation: Option<PwMap>
+    position: Option<PwMap>
+    running: bool
+    port_config: Option<Pod>
+    raw_port: bool
+    has_format: bool
+    port_shown: bool
+    props_flip: i32
+    config_flip: i32
+    format_flip: i32
+    volume: PwVolume
+    mixes: Vec<PwMix>
+    resampler: Resampler
+    mono: Vec<f32>
+    out: Vec<f32>
+    cycles: u64
+    sent: u64
+}
+
+pub fn PwSession.new(move sock: std.os.Fd, live: u64, verbose: bool) -> PwSession needs { ClipOs } {
+    PwSession {
+        sock: move sock,
+        live,
+        verbose,
+        io_buf: ClipOs.malloc(IO_BUF_CAP),
+        cmsg_buf: ClipOs.malloc(CMSG_BUF_CAP),
+        iov_buf: ClipOs.malloc(16),
+        rx: std.bytes.Bytes.new(),
+        rx_fds: [],
+        seq: 0,
+        generation: 0,
+        told_generation: 0,
+        mems: Map.new<u32, i32>(),
+        signal: -1,
+        activation: .None,
+        position: .None,
+        running: false,
+        port_config: .None,
+        raw_port: false,
+        has_format: false,
+        port_shown: false,
+        props_flip: 0,
+        config_flip: 0,
+        format_flip: 0,
+        volume: PwVolume {},
+        mixes: [],
+        resampler: Resampler.new(SPEECH_RATE),
+        mono: [],
+        out: [],
+        cycles: 0,
+        sent: 0,
+    }
+}
+
+pub fn PwSession.close(move s: PwSession) needs { std.sys.Net, ClipOs, WayOs, std.Unsafe } {
+    s.rest()
+    let PwSession { sock, io_buf, cmsg_buf, iov_buf, rx_fds, mems, signal, activation, position, mixes, .. } = move s
+    for m in mut mixes {
+        m.drop_buffers()
+        m.drop_io()
+    }
+    if position is .Some(map) { map.close() }
+    if activation is .Some(map) { map.close() }
+    if signal >= 0 { let _ = ClipOs.close_fd(signal) }
+    mems.for_each { _, fd => { let _ = ClipOs.close_fd(fd) } }
+    for fd in rx_fds { if fd >= 0 { let _ = ClipOs.close_fd(fd) } }
+    ClipOs.free(io_buf)
+    ClipOs.free(cmsg_buf)
+    ClipOs.free(iov_buf)
+    std.sys.Net.close(move sock) ?? ()
+}
+
+priv fn PwSession.trace(s: PwSession, msg: str) needs { std.sys.Stdio } { if s.verbose { log(msg) } }
+
+/// Tells the graph this node sits cycles out.
+priv fn PwSession.rest(mut s: PwSession) needs { std.Unsafe } {
+    if s.running && s.activation is .Some(act) {
+        act.put(ACT_STATUS, ACT_INACTIVE)
+        std.sync.fence(.SeqCst)
+    }
+    s.running = false
+}
+
+/// Turns an operating system failure into the reason the capture ends.
+priv fn io_fail(what: str, err: std.sys.IoError) -> PwFail { PwFail { why: "$what: ${err.kind.message()}" } }
+
+/// Serves the connection until the app closes `stop`.
+priv fn PwSession.run(
+    mut s: PwSession,
+    heard: std.sync.Shared<std.sync.Mutex<Heard>>,
+    stop: std.os.Fd,
+    source: str,
+) needs { AudioPlatform } fails { PwFail } {
+    if s.io_buf.is_null() || s.cmsg_buf.is_null() || s.iov_buf.is_null() { fail PwFail { why: "no memory for socket buffers" } }
+    let opened = try std.sys.Poll.open()
+    let poll = match move opened {
+        .Ok(p) => p,
+        .Err(err) => fail io_fail("cannot poll", err),
+    }
+    let served = try s.serve(mut poll, heard, stop, source)
+    std.sys.Poll.close(mut poll) ?? ()
+    if move served is .Err(err) { fail err }
+}
+
+priv fn watch_fd(mut poll: std.sys.Poller, fd: i32, token: u64) needs { std.sys.Poll } fails { PwFail } {
+    let done = try std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+    if done is .Err(err) { fail io_fail("cannot watch a file descriptor", err) }
+}
+
+priv fn PwSession.serve(
+    mut s: PwSession,
+    mut poll: std.sys.Poller,
+    heard: std.sync.Shared<std.sync.Mutex<Heard>>,
+    stop: std.os.Fd,
+    source: str,
+) needs { AudioPlatform } fails { PwFail } {
+    let sock = s.sock.borrow().raw_fd()
+    watch_fd(mut poll, sock, T_AUDIO_SOCKET)?
+    watch_fd(mut poll, stop.borrow().raw_fd(), T_AUDIO_STOP)?
+    s.greet(source)?
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        let waited = try std.sys.Poll.wait(mut poll, mut ready, .None)
+        if waited is .Err(err) { fail io_fail("cannot wait for audio", err) }
+        for e in ready { if e.token.raw == T_AUDIO_STOP { return } }
+        for e in ready { if e.token.raw == T_AUDIO_SIGNAL { s.cycle(heard)? } }
+        for e in ready {
+            if e.token.raw != T_AUDIO_SOCKET { continue }
+            let before = s.signal
+            s.receive()?
+            while take_pw_message(mut s.rx)? is .Some(m) { s.handle(m)? }
+            if s.signal != before {
+                if before >= 0 { std.sys.Poll.deregister(mut poll, before) ?? () }
+                if s.signal >= 0 { watch_fd(mut poll, s.signal, T_AUDIO_SIGNAL)? }
+            }
+        }
+    }
+}
+
+priv fn PwSession.send(mut s: PwSession, id: u32, opcode: u32, move args: Vec<Pod>) needs { std.sys.Net } fails { PwFail } {
+    let told: Option<i64> = if s.generation == s.told_generation { .None } else { .Some(s.generation) }
+    let m = PwMessage { id, opcode, seq: s.seq, n_fds: 0, args: move args, generation: told }
+    s.seq = (s.seq + 1) & 0x3fffffff
+    s.told_generation = s.generation
+    let sent = try std.sys.Net.send(s.sock, m.encode())
+    if sent is .Err(err) { fail io_fail("cannot write to PipeWire", err) }
+}
+
+pub fn PwSession.greet(mut s: PwSession, source: str) needs { std.sys.Net } fails { PwFail } {
+    let props: Vec<(str, str)> = [
+        ("application.name", "Murmur"),
+        ("node.name", "murmur"),
+        ("media.name", "Murmur dictation"),
+        ("media.type", "Audio"),
+        ("media.category", "Capture"),
+        ("media.role", "Communication"),
+        ("media.class", "Stream/Input/Audio"),
+        ("node.latency", "256/16000"),
+        ("node.autoconnect", "true"),
+        ("node.want-driver", "true"),
+        // An asynchronous node reads what the previous cycle left, so a late wakeup here never holds up other audio.
+        ("node.async", "true"),
+        ("stream.is-live", "true"),
+        ("stream.capture.sink", "false"),
+    ]
+    if !source.is_empty() { props.push(("target.object", source.clone())) }
+    s.send(PW_CORE, CORE_HELLO, [.Int(PW_VERSION)])?
+    s.send(PW_CLIENT, CLIENT_UPDATE_PROPERTIES, [pod_dict(props[0..5])])?
+    s.send(PW_CORE, CORE_CREATE_OBJECT, [
+        .Text("client-node"),
+        .Text("PipeWire:Interface:ClientNode"),
+        .Int(CLIENT_NODE_VERSION),
+        pod_dict(props),
+        .Int(PW_NODE.to_i32()),
+    ])?
+    s.tell_node()?
+    s.send(PW_NODE, NODE_SET_ACTIVE, [.Bool(true)])?
+}
+
+/// 16 kHz mono 32-bit float, the format both engines expect.
+priv fn speech_format(id: u32) -> Pod {
+    .Object {
+        kind: OBJ_FORMAT,
+        id,
+        props: [
+            pod_prop(FORMAT_MEDIA_TYPE, .Id(MEDIA_AUDIO)),
+            pod_prop(FORMAT_MEDIA_SUBTYPE, .Id(SUBTYPE_RAW)),
+            pod_prop(FORMAT_SAMPLE, .Id(SAMPLE_F32LE)),
+            pod_prop(FORMAT_RATE, .Int(SPEECH_RATE.to_i32())),
+            pod_prop(FORMAT_CHANNELS, .Int(1)),
+            pod_prop(FORMAT_POSITION, .Array { child: POD_ID, items: [.Id(CHANNEL_MONO)] }),
+        ],
+    }
+}
+
+/// One channel of 32-bit float at whatever rate the graph runs.
+priv fn graph_format(id: u32) -> Pod {
+    .Object {
+        kind: OBJ_FORMAT,
+        id,
+        props: [
+            pod_prop(FORMAT_MEDIA_TYPE, .Id(MEDIA_AUDIO)),
+            pod_prop(FORMAT_MEDIA_SUBTYPE, .Id(SUBTYPE_DSP)),
+            pod_prop(FORMAT_SAMPLE, .Id(SAMPLE_F32P)),
+        ],
+    }
+}
+
+pub fn PwSession.port_format(s: PwSession, id: u32) -> Pod { if s.raw_port { speech_format(id) } else { graph_format(id) } }
+
+/// The port layouts a session manager may pick. It runs the port at the graph rate, or with DSP turned off, at 16 kHz.
+priv fn port_config_choices() -> Pod {
+    .Object {
+        kind: OBJ_PORT_CONFIG,
+        id: PARAM_ENUM_PORT_CONFIG,
+        props: [
+            pod_prop(1, .Choice { kind: CHOICE_NONE, items: [.Id(0)] }),
+            pod_prop(2, .Choice { kind: CHOICE_ENUM, items: [.Id(PORT_CONFIG_NONE), .Id(PORT_CONFIG_NONE), .Id(PORT_CONFIG_DSP), .Id(PORT_CONFIG_CONVERT), .Id(PORT_CONFIG_PASSTHROUGH)] }),
+            pod_prop(3, .Bool(false)),
+            pod_prop(4, .Bool(false)),
+        ],
+    }
+}
+
+priv fn port_config(mode: u32, format: Option<Pod>) -> Pod {
+    let props: Vec<PodProp> = [
+        pod_prop(1, .Id(0)),
+        pod_prop(2, .Id(mode)),
+        pod_prop(3, .Bool(false)),
+        pod_prop(4, .Bool(false)),
+    ]
+    if format is .Some(f) { props.push(pod_prop(5, f.clone())) }
+    .Object { kind: OBJ_PORT_CONFIG, id: PARAM_PORT_CONFIG, props: move props }
+}
+
+priv fn PwVolume.props(v: PwVolume) -> Pod {
+    .Object {
+        kind: OBJ_PROPS,
+        id: PARAM_PROPS,
+        props: [
+            pod_prop(PROP_VOLUME, .Float(v.volume)),
+            pod_prop(PROP_MUTE, .Bool(v.mute)),
+            pod_prop(PROP_CHANNEL_VOLUMES, .Array { child: POD_FLOAT, items: [.Float(v.channel)] }),
+            pod_prop(PROP_CHANNEL_MAP, .Array { child: POD_ID, items: [.Id(CHANNEL_MONO)] }),
+            pod_prop(PROP_SOFT_MUTE, .Bool(v.soft_mute)),
+            pod_prop(PROP_SOFT_VOLUMES, .Array { child: POD_FLOAT, items: [.Float(v.soft ?? 1.0f32)] }),
+        ],
+    }
+}
+
+/// Describes the node. PipeWire rereads a parameter when its `PARAM_CHANGED` bit flips.
+priv fn PwSession.tell_node(mut s: PwSession) needs { std.sys.Net } fails { PwFail } {
+    let config = match s.port_config {
+        .Some(c) => c.clone(),
+        .None => port_config(PORT_CONFIG_NONE, .None),
+    }
+    let ready = s.port_config.is_some()
+    let flags = NODE_REALTIME | NODE_IN_PORT_CONFIG | if ready { 0 } else { NODE_NEEDS_CONFIG }
+    s.send(PW_NODE, NODE_UPDATE, [
+        .Int(3),
+        .Int(4),
+        speech_format(PARAM_ENUM_FORMAT),
+        s.volume.props(),
+        port_config_choices(),
+        move config,
+        .Struct([
+            .Int(1), .Int(0),
+            .Long(5), .Long(flags),
+            .Int(0),
+            .Int(4),
+            .Id(PARAM_ENUM_FORMAT), .Int(PARAM_READ),
+            .Id(PARAM_PROPS), .Int(PARAM_READ | PARAM_WRITE | s.props_flip),
+            .Id(PARAM_ENUM_PORT_CONFIG), .Int(PARAM_READ),
+            .Id(PARAM_PORT_CONFIG), .Int(PARAM_READ | PARAM_WRITE | s.config_flip),
+        ]),
+    ])?
+}
+
+priv fn io_param(id: u32, size: u64) -> Pod {
+    .Object { kind: OBJ_IO, id: PARAM_IO, props: [pod_prop(1, .Id(id)), pod_prop(2, .Int(size.to_i32()))] }
+}
+
+/// Describes the one input port. It names its buffers only once a format is set.
+priv fn PwSession.tell_port(mut s: PwSession) needs { std.sys.Net } fails { PwFail } {
+    let params: Vec<Pod> = [
+        s.port_format(PARAM_ENUM_FORMAT),
+        io_param(IO_BUFFERS, IO_BUFFERS_SIZE),
+        io_param(IO_ASYNC_BUFFERS, IO_BUFFERS_SIZE * 2),
+    ]
+    if s.has_format {
+        params.push(s.port_format(PARAM_FORMAT))
+        params.push(.Object {
+            kind: OBJ_BUFFERS,
+            id: PARAM_BUFFERS,
+            props: [
+                pod_prop(1, .Choice { kind: CHOICE_RANGE, items: [.Int(1), .Int(1), .Int(32)] }),
+                pod_prop(2, .Int(1)),
+                pod_prop(3, .Choice { kind: CHOICE_RANGE, items: [.Int(32768), .Int(64), .Int(0x7fffffff)] }),
+                pod_prop(4, .Int(4)),
+            ],
+        })
+    }
+    let args: Vec<Pod> = [.Int(0), .Int(0), .Int(3), .Int(params.len().to_i32())]
+    args.append_move(move params)
+    let format_flags = PARAM_WRITE | s.format_flip | if s.has_format { PARAM_READ } else { 0 }
+    let info: Vec<Pod> = [
+        .Long(15), .Long(PORT_TERMINAL),
+        .Int(0), .Int(1),
+    ]
+    let port_props: Vec<(str, str)> = [("port.name", "input_MONO"), ("port.alias", "murmur:input_MONO"), ("audio.channel", "MONO")]
+    if !s.raw_port { port_props.push(("format.dsp", "32 bit float mono audio")) }
+    let .Struct(dict) = pod_dict(port_props) else { return }
+    info.append_move(move dict)
+    info.append_move([
+        .Int(4),
+        .Id(PARAM_ENUM_FORMAT), .Int(PARAM_READ | if s.raw_port { PARAM_CHANGED } else { 0 }),
+        .Id(PARAM_IO), .Int(PARAM_READ),
+        .Id(PARAM_FORMAT), .Int(format_flags),
+        .Id(PARAM_BUFFERS), .Int(s.format_flip | if s.has_format { PARAM_READ } else { 0 }),
+    ])
+    args.push(.Struct(move info))
+    s.port_shown = true
+    s.send(PW_NODE, NODE_PORT_UPDATE, move args)?
+}
+
+/// Reads whatever has arrived, with its file descriptors.
+priv fn PwSession.receive(mut s: PwSession) needs { ClipOs, std.Unsafe } fails { PwFail } {
+    wl_put_u64_ptr(s.iov_buf, 0, s.io_buf.raw())
+    wl_put_u64_ptr(s.iov_buf, 8, IO_BUF_CAP)
+    let hdr = MsgHdr {
+        name: 0,
+        namelen: 0,
+        _pad0: 0,
+        iov: s.iov_buf.raw(),
+        iovlen: 1,
+        control: s.cmsg_buf.raw(),
+        controllen: CMSG_BUF_CAP,
+        flags: 0,
+        _pad1: 0,
+    }
+    let read = try ClipOs.recvmsg(s.sock.borrow().raw_fd(), mut hdr, MSG_DONTWAIT | MSG_CMSG_CLOEXEC)
+    let got: u64 = match read {
+        .Ok(n) if n > 0 => n.to_u64(),
+        .Ok(_) => fail PwFail { why: "PipeWire closed the connection" },
+        .Err(err) if err.code == std.os.EAGAIN || err.code == std.os.EINTR => return,
+        .Err(err) => fail PwFail { why: "cannot read from PipeWire: error ${err.code}" },
+    }
+    for i in 0..got { s.rx.push_byte(s.io_buf.byte_add(i).read()) }
+    let off: u64 = 0
+    while off + 16 <= hdr.controllen {
+        let len = wl_get_u64_ptr(s.cmsg_buf, off)
+        if len < 16 || off + len > hdr.controllen { break }
+        let level = wl_get_u32_ptr(s.cmsg_buf, off + 8).cast_signed()
+        let kind = wl_get_u32_ptr(s.cmsg_buf, off + 12).cast_signed()
+        if level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let at = off + 16
+            while at + 4 <= off + len {
+                s.rx_fds.push(wl_get_u32_ptr(s.cmsg_buf, at).cast_signed())
+                at += 4
+            }
+        }
+        off += (len + 7) / 8 * 8
+    }
+}
+
+/// Takes over a descriptor of the current message. Those nobody takes close with the message.
+priv fn PwSession.claim_fd(mut s: PwSession, index: i64) -> i32 fails { PwFail } {
+    if index < 0 || index.to_u64() >= s.rx_fds.len() { fail PwFail { why: "file descriptor $index did not arrive" } }
+    let at = index.to_u64()
+    let fd = s.rx_fds[at]
+    s.rx_fds[at] = -1
+    if fd < 0 { fail PwFail { why: "file descriptor $index is used twice" } }
+    fd
+}
+
+pub fn PwSession.handle(mut s: PwSession, m: PwMessage) needs { AudioPlatform } fails { PwFail } {
+    if m.generation is .Some(n) && n > s.generation { s.generation = n }
+    let handled = try s.dispatch(m.id, m.opcode, PodArgs.new(m.args.clone()))
+    let used = std.num.min(m.n_fds, s.rx_fds.len())
+    for i in 0..used { if s.rx_fds[i] >= 0 { let _ = ClipOs.close_fd(s.rx_fds[i]) } }
+    s.rx_fds.drop_front(used)
+    if move handled is .Err(err) { fail PwFail { why: "${err.why} (object ${m.id}, event ${m.opcode})" } }
+}
+
+priv fn PwSession.dispatch(mut s: PwSession, id: u32, opcode: u32, move args: PodArgs) needs { AudioPlatform } fails { PwFail } {
+    if id == PW_CORE {
+        match opcode {
+            ON_CORE_PING => s.send(PW_CORE, CORE_PONG, [args.next()?, args.next()?])?,
+            ON_CORE_ERROR => {
+                let _ = args.int()?
+                let _ = args.int()?
+                let code = args.int()?
+                fail PwFail { why: "PipeWire says ${args.text()?} ($code)" }
+            },
+            ON_CORE_REMOVE_ID => if args.int()?.cast_unsigned() == PW_NODE { fail PwFail { why: "PipeWire removed the stream" } },
+            ON_CORE_ADD_MEM => {
+                let mem = args.int()?.cast_unsigned()
+                let _ = args.id()?
+                let fd = s.claim_fd(args.fd()?)?
+                if s.mems.remove(mem) is .Some(old) { let _ = ClipOs.close_fd(old) }
+                s.mems.insert(mem, fd)
+            },
+            ON_CORE_REMOVE_MEM => if s.mems.remove(args.int()?.cast_unsigned()) is .Some(fd) { let _ = ClipOs.close_fd(fd) },
+            _ => (),
+        }
+        return
+    }
+    if id != PW_NODE { return }
+    match opcode {
+        ON_NODE_TRANSPORT => s.set_transport(move args)?,
+        ON_NODE_SET_PARAM => s.set_param(move args)?,
+        ON_NODE_SET_IO => {
+            let kind = args.id()?
+            if kind == IO_POSITION {
+                let map = s.map_io(mut args, POSITION_MIN_SIZE)?
+                if s.position is .Some(old) { old.close() }
+                s.position = map
+                s.follow_driver()
+            }
+        },
+        ON_NODE_COMMAND => s.command(args.next()?)?,
+        ON_NODE_PORT_SET_PARAM => s.set_port_param(move args)?,
+        ON_NODE_PORT_USE_BUFFERS => s.use_buffers(move args)?,
+        ON_NODE_PORT_SET_IO => s.set_port_io(move args)?,
+        ON_NODE_PORT_SET_MIX_INFO => {
+            let _ = args.int()?
+            let _ = args.int()?
+            let mix = args.int()?
+            if args.int()? == -1 { s.drop_mix(mix) }
+        },
+        _ => (),
+    }
+}
+
+/// Maps `size` bytes of a shared memory file. Offsets need not fall on a page.
+priv fn PwSession.map(s: PwSession, mem: u32, offset: u64, size: u64) -> PwMap needs { WayOs, std.Unsafe } fails { PwFail } {
+    let .Some(fd) = s.mems.lookup(mem) else { fail PwFail { why: "memory $mem never arrived" } }
+    let skip = offset % PAGE
+    let len = size + skip
+    if size == 0 || offset % 4 != 0 { fail PwFail { why: "memory $mem has a bad range at $offset for $size bytes" } }
+    let mapped = try WayOs.mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (offset - skip).to_i64())
+    match mapped {
+        .Ok(addr) => {
+            let base = std.ffi.MutPtr.from_raw<u8>(addr.to_u64())
+            PwMap { base, len, at: base.byte_add(skip) }
+        },
+        .Err(err) => fail PwFail { why: "cannot map memory $mem: error ${err.code}" },
+    }
+}
+
+/// Reads the memory ID, offset, and size every IO area message ends with. A memory ID of -1 takes the area away.
+priv fn PwSession.map_io(s: PwSession, mut args: PodArgs, least: u64) -> Option<PwMap> needs { WayOs, std.Unsafe } fails { PwFail } {
+    let mem = args.int()?
+    let offset = args.int()?
+    let size = args.int()?
+    if mem == -1 { return .None }
+    if offset < 0 || size < 0 || size.to_u64() < least { fail PwFail { why: "an IO area of $size bytes at $offset is too small" } }
+    .Some(s.map(mem.cast_unsigned(), offset.to_u64(), size.to_u64())?)
+}
+
+priv fn PwSession.set_transport(mut s: PwSession, move args: PodArgs) needs { AudioPlatform } fails { PwFail } {
+    let signal = s.claim_fd(args.fd()?)?
+    if s.signal >= 0 { let _ = ClipOs.close_fd(s.signal) }
+    s.signal = signal
+    let _ = args.fd()?
+    let map = s.map_io(mut args, ACTIVATION_SIZE)?
+    if s.activation is .Some(old) { old.close() }
+    s.activation = map
+    if map is .Some(act) { act.put(ACT_CLIENT_VERSION, 1) }
+    s.follow_driver()
+}
+
+/// Says whose clock this node now runs on. A driver only wakes nodes that name it here.
+priv fn PwSession.follow_driver(s: PwSession) needs { std.Unsafe } {
+    let (.Some(act), .Some(pos)) = (s.activation, s.position) else { return }
+    act.put(ACT_ACTIVE_DRIVER, pos.get(CLOCK_ID))
+}
+
+priv fn PwSession.set_param(mut s: PwSession, move args: PodArgs) needs { AudioPlatform } fails { PwFail } {
+    let id = args.id()?
+    let _ = args.int()?
+    let value = args.next()?
+    if id == PARAM_PROPS {
+        s.volume.apply(value)
+        s.props_flip ^= PARAM_CHANGED
+        s.trace("microphone gain is ${s.volume.gain()}")
+        s.tell_node()?
+        return
+    }
+    if id != PARAM_PORT_CONFIG { return }
+    let mode = if value.prop(2) is .Some(.Id(m)) { m } else { PORT_CONFIG_NONE }
+    if mode == PORT_CONFIG_NONE || mode > PORT_CONFIG_DSP { fail PwFail { why: "the session manager wants port mode $mode" } }
+    s.raw_port = mode != PORT_CONFIG_DSP
+    s.has_format = false
+    s.port_config = .Some(port_config(mode, value.prop(5)))
+    s.config_flip ^= PARAM_CHANGED
+    s.trace("microphone port runs at ${if s.raw_port { "16 kHz" } else { "the graph rate" }}")
+    s.tell_node()?
+    s.tell_port()?
+}
+
+priv fn PwSession.set_port_param(mut s: PwSession, move args: PodArgs) needs { std.sys.Net } fails { PwFail } {
+    let _ = args.int()?
+    let _ = args.int()?
+    let id = args.id()?
+    let _ = args.int()?
+    if id != PARAM_FORMAT || !s.port_shown { return }
+    s.has_format = !(args.next()? is .None)
+    s.format_flip ^= PARAM_CHANGED
+    s.tell_port()?
+}
+
+priv fn PwSession.command(mut s: PwSession, move value: Pod) needs { AudioPlatform } fails { PwFail } {
+    let .Object { id, .. } = value else { fail PwFail { why: "a command is not an object" } }
+    s.trace("microphone gets command $id")
+    match id {
+        COMMAND_START => s.begin()?,
+        COMMAND_PAUSE | COMMAND_SUSPEND => s.rest(),
+        _ => (),
+    }
+}
+
+/// Joins the graph. Without the asynchronous flag the graph would wait for this node to wake its neighbors.
+priv fn PwSession.begin(mut s: PwSession) needs { AudioPlatform } fails { PwFail } {
+    if s.running { return }
+    let .Some(act) = s.activation else { fail PwFail { why: "the stream started before its activation record arrived" } }
+    if act.get(ACT_SERVER_VERSION) < 1 || (act.get(ACT_FLAGS) & FLAG_ASYNC) == 0 {
+        fail PwFail { why: "PipeWire 1.2 or later is required" }
+    }
+    let stale: [u8; 8] = [0u8; 8]
+    if (try ClipOs.read_fd(s.signal, mut stale)).is_ok() { s.trace("microphone drops a wakeup from before it started") }
+    act.put(ACT_STATUS, ACT_FINISHED)
+    std.sync.fence(.SeqCst)
+    s.running = true
+}
+
+priv fn PwSession.mix_at(mut s: PwSession, id: i32) -> u64 {
+    for i in 0..s.mixes.len() { if s.mixes[i].id == id { return i } }
+    s.mixes.push(PwMix { id, buffers: [], maps: [], io: .None, two_slots: false })
+    s.mixes.len() - 1
+}
+
+priv fn PwSession.drop_mix(mut s: PwSession, id: i32) needs { WayOs } {
+    let at = s.mix_at(id)
+    s.mixes[at].drop_buffers()
+    s.mixes[at].drop_io()
+    s.mixes.retain(|m| m.id != id)
+}
+
+priv fn PwSession.set_port_io(mut s: PwSession, move args: PodArgs) needs { std.sys.Stdio, WayOs, std.Unsafe } fails { PwFail } {
+    let _ = args.int()?
+    let _ = args.int()?
+    let mix = args.int()?
+    let kind = args.id()?
+    if kind != IO_BUFFERS && kind != IO_ASYNC_BUFFERS { return }
+    let two_slots = kind == IO_ASYNC_BUFFERS
+    let map = s.map_io(mut args, if two_slots { IO_BUFFERS_SIZE * 2 } else { IO_BUFFERS_SIZE })?
+    let at = s.mix_at(mix)
+    s.mixes[at].drop_io()
+    s.mixes[at].io = map
+    s.mixes[at].two_slots = two_slots
+    if map.is_some() { s.trace("microphone link $mix has ${if two_slots { "two IO slots" } else { "one IO slot" }}") }
+}
+
+/// Maps the buffers of one link. Each holds its metadata, then a chunk record for each data block, then the samples.
+priv fn PwSession.use_buffers(mut s: PwSession, move args: PodArgs) needs { WayOs, std.Unsafe } fails { PwFail } {
+    let _ = args.int()?
+    let _ = args.int()?
+    let at = s.mix_at(args.int()?)
+    let _ = args.int()?
+    s.mixes[at].drop_buffers()
+    let count = args.size()?
+    if count > MAX_BUFFERS { fail PwFail { why: "PipeWire offers $count buffers" } }
+    for _ in 0..count {
+        let mem = args.int()?.cast_unsigned()
+        let offset = args.size()?
+        let size = args.size()?
+        let map = s.map(mem, offset, size)?
+        s.mixes[at].maps.push(map)
+        let chunks: u64 = 0
+        let metas = args.size()?
+        if metas > MAX_BUFFER_PARTS { fail PwFail { why: "a buffer has $metas metadata blocks" } }
+        for _ in 0..metas {
+            let _ = args.id()?
+            chunks += (args.size()? + 7) / 8 * 8
+        }
+        let datas = args.size()?
+        if datas == 0 || datas > MAX_BUFFER_PARTS || chunks + datas * CHUNK_SIZE > size { fail PwFail { why: "a buffer has $datas data blocks in $size bytes" } }
+        for i in 0..datas {
+            let kind = args.id()?
+            let place = args.size()?
+            let _ = args.int()?
+            let skip = args.size()?
+            let room = args.size()?
+            if i > 0 { continue }
+            let data = match kind {
+                DATA_MEM_PTR => {
+                    if place % 4 != 0 || place + room > size { fail PwFail { why: "samples lie outside their buffer" } }
+                    map.at.byte_add(place)
+                },
+                DATA_MEM_ID => {
+                    let other = s.map(place.to_u32(), skip, room)?
+                    s.mixes[at].maps.push(other)
+                    other.at
+                },
+                _ => fail PwFail { why: "samples arrive in memory of type $kind" },
+            }
+            s.mixes[at].buffers.push(PwBuffer { data, size: room, chunk: map.at.byte_add(chunks) })
+        }
+    }
+}
+
+/// Runs once per graph cycle. A cycle that starts while the last one still runs only costs this node, never the graph.
+pub fn PwSession.cycle(mut s: PwSession, heard: std.sync.Shared<std.sync.Mutex<Heard>>) needs { AudioPlatform } fails { PwFail } {
+    let count: [u8; 8] = [0u8; 8]
+    let got = try ClipOs.read_fd(s.signal, mut count)
+    if !(got is .Ok(8)) || !s.running { return }
+    let (.Some(act), .Some(pos)) = (s.activation, s.position) else { return }
+    if count[0] > 1u8 { s.trace("microphone woke late for ${count[0]} cycles") }
+    std.sync.fence(.SeqCst)
+    act.put(ACT_STATUS, ACT_AWAKE)
+    act.put_time(ACT_AWAKE_TIME, std.sys.Clock.now())
+    act.put(ACT_SYNC_BITS, act.get(ACT_SYNC_BITS) & (0xffffffffu32 ^ PENDING_SYNC))
+    s.mix_down(pos.get(CLOCK_CYCLE), if s.raw_port { MAX_BLOCK } else { pos.get(CLOCK_DURATION).to_u64() })
+    let rate = if s.raw_port { SPEECH_RATE } else { pos.get(CLOCK_RATE_DENOM) }
+    act.put(ACT_PROCESS_STATUS, NEED_DATA)
+    act.put_time(ACT_FINISH_TIME, std.sys.Clock.now())
+    std.sync.fence(.SeqCst)
+    if act.get(ACT_STATUS) == ACT_AWAKE { act.put(ACT_STATUS, ACT_FINISHED) }
+    s.cycles += 1
+    if s.mono.is_empty() { return }
+    if rate == 0 || rate > MAX_AUDIO_RATE { fail PwFail { why: "the audio graph runs at $rate Hz" } }
+    if s.sent == 0 || s.resampler.rate != rate {
+        s.trace("microphone streams at $rate Hz in blocks of ${s.mono.len()}")
+        s.resampler = Resampler.new(rate)
+    }
+    s.deliver(heard)
+}
+
+/// Adds up the samples of every link, as PipeWire does for several links into one port. A silent source hands over its
+/// whole buffer, so `most` holds a block to the length of the cycle.
+priv fn PwSession.mix_down(mut s: PwSession, cycle: u32, most: u64) needs { std.Unsafe } {
+    s.mono.clear()
+    for m in s.mixes {
+        let .Some(io) = m.io else { continue }
+        let slot = if m.two_slots { (cycle & 1).to_u64() * IO_BUFFERS_SIZE } else { 0 }
+        let which = io.get(slot + 4).to_u64()
+        if io.get(slot) != HAVE_DATA || which >= m.buffers.len() { continue }
+        let b = m.buffers[which]
+        let offset = std.num.min(word_at(b.chunk, 0).read().to_u64(), b.size) / 4
+        let count = std.num.min(word_at(b.chunk, 4).read().to_u64() / 4, b.size / 4 - offset)
+        count = std.num.min(count, most)
+        let silent = (word_at(b.chunk, 12).read() & CHUNK_EMPTY) != 0
+        let samples = std.ffi.MutPtr.from_raw<f32>(b.data.raw())
+        s.mono.reserve(count)
+        while s.mono.len() < count { s.mono.push(0.0f32) }
+        if !silent { for i in 0..count { s.mono[i] += samples.read_at(offset + i) } }
+        // The writer reuses a buffer only once its slot asks for data.
+        std.sync.fence(.SeqCst)
+        io.put(slot, NEED_DATA)
+    }
+}
+
+priv fn PwSession.deliver(mut s: PwSession, heard: std.sync.Shared<std.sync.Mutex<Heard>>) {
+    s.out.clear()
+    s.resampler.push(s.mono, mut s.out)
+    let gain = s.volume.gain()
+    if gain != 1.0f32 { for x in mut s.out { x *= gain } }
+    let fresh = s.out
+    let live = s.live
+    std.sync.Shared.with_mutex(heard) { mut h => if h.live == live { h.samples.append_copy(fresh) } }
+    s.sent += fresh.len()
+}

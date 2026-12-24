@@ -1,0 +1,215 @@
+/// Checks the microphone against a real PipeWire. Run `tools/private_pipewire.sh blood test -k live`. Without that script
+/// the test passes at once, so nothing ever opens a real microphone.
+namespace murmur
+
+priv bundle LiveAudio = { std.sys.Host, std.tasks.Tasks, ClipOs, WayOs, std.Unsafe }
+
+priv const TONE_MIC: str = "murmur-test-mic"
+/// Loudness of the script's tone, a sine that peaks at 1.
+priv const TONE_RMS: f64 = 0.70711
+
+priv fn test_pipewire() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("MURMUR_TEST_PIPEWIRE") }
+
+/// Settings for one test, on top of the private PipeWire. An empty source means the default microphone.
+priv fn live_env(path: str, source: str) -> std.sys.EnvMap needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = [("PIPEWIRE_REMOTE", path.clone())]
+    if !source.is_empty() { pairs.push(("MURMUR_SOURCE", source.clone())) }
+    if std.sys.Env.var("MURMUR_DEBUG") is .Some(on) { pairs.push(("MURMUR_DEBUG", on.clone())) }
+    std.sys.EnvMap.from(pairs) ?? std.sys.EnvMap.empty()
+}
+
+/// Collects `ms` worth of audio, taking it every few milliseconds as the app does.
+priv fn collect(mut mic: AudioCapture, ms: u64) -> Vec<f32> needs { std.sys.Clock } {
+    let all: Vec<f32> = []
+    let chunk = Vec.filled<f32>(65536, 0.0f32)
+    let end = std.sys.Clock.now() + ms * 1000000
+    while std.sys.Clock.now() < end {
+        let n = mic.take(mut chunk).to_u64()
+        for i in 0..n { all.push(chunk[i]) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    all
+}
+
+/// Waits until sound arrives, then throws away the start of the stream.
+priv fn settle_mic(mut mic: AudioCapture) needs { std.sys.Clock } {
+    for _ in 0..60 { if !collect(mut mic, 50).is_empty() { break } }
+    let _ = collect(mut mic, 200)
+}
+
+/// How often the signal rises through zero each second.
+priv fn pitch(xs: [f32]) -> f64 {
+    let first: u64 = 0
+    let last: u64 = 0
+    let rises: u64 = 0
+    for i in 1..xs.len() {
+        if xs[i - 1] < 0.0f32 && xs[i] >= 0.0f32 {
+            if rises == 0 { first = i }
+            last = i
+            rises += 1
+        }
+    }
+    if rises < 2 { 0.0 } else { (rises - 1).to_f64() * 16000.0 / (last - first).to_f64() }
+}
+
+priv fn peak(xs: [f32]) -> f64 {
+    let top = 0.0
+    for x in xs { top = std.f64.max(top, std.f64.abs(x.to_f64())) }
+    top
+}
+
+/// The largest jump between neighbors. A lost or repeated block shows up here before it changes the loudness.
+priv fn worst_step(xs: [f32]) -> f64 {
+    let top = 0.0
+    for i in 1..xs.len() { top = std.f64.max(top, std.f64.abs(xs[i].to_f64() - xs[i - 1].to_f64())) }
+    top
+}
+
+priv fn near(got: f64, want: f64, slack: f64) -> bool { std.f64.abs(got - want) <= slack }
+
+/// Asserts that `xs` is the script's 440 Hz tone, whole and unbroken.
+priv fn assert_tone(xs: [f32], loudness: f64) needs { std.sys.Stdio } {
+    assert xs.len() > 1000
+    log("${xs.len()} samples, rms ${rms_of(xs)}, peak ${peak(xs)}, pitch ${pitch(xs)}, largest step ${worst_step(xs)}")
+    assert near(rms_of(xs), loudness, loudness * 0.01)
+    assert near(peak(xs), loudness * std.f64.sqrt(2.0), loudness * 0.02)
+    assert near(pitch(xs), 440.0, 0.5)
+    assert worst_step(xs) < loudness * std.f64.sqrt(2.0) * 0.18
+}
+
+/// Runs `args` against the private PipeWire and answers with what it prints.
+priv fn tool(args: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    let ran = (try std.sys.run_bytes(cmd, 4194304)).ok()
+    let .Some(out) = ran else { return "" }
+    std.text.from_utf8_slice(out.stdout) ?? ""
+}
+
+priv fn is_capturing() -> bool needs { std.sys.Process } { tool(["pw-link", "-i"]).contains("murmur:input_MONO") }
+
+/// The lowest of several counts, because Blood's task pool opens files under `/proc` and `/sys` for a moment every second.
+priv fn open_fds() -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let least: u64 = 1000000
+    for _ in 0..20 {
+        least = std.num.min(least, (std.sys.Fs.list("/proc/self/fd") ?? []).len())
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    least
+}
+
+/// The tone arrives at 16 kHz, whole, and nothing arrives after `stop`.
+priv fn check_tone(mut mic: AudioCapture) needs { LiveAudio } {
+    let before = open_fds()
+    assert !is_capturing()
+    assert mic.start()
+    settle_mic(mut mic)
+    assert is_capturing()
+    assert open_fds() > before
+    let _ = collect(mut mic, 20)
+    let began = std.sys.Clock.now()
+    let heard = collect(mut mic, 3000)
+    let rate = heard.len().to_f64() * 1000000000.0 / (std.sys.Clock.now() - began).to_f64()
+    log("$rate samples a second")
+    assert near(rate, 16000.0, 400.0)
+    assert_tone(heard, TONE_RMS)
+    mic.stop()
+    let _ = collect(mut mic, 200)
+    assert !is_capturing()
+    assert collect(mut mic, 300).is_empty()
+    assert open_fds() == before
+    assert !mic.take_error()
+}
+
+/// Thirty captures leak nothing. Some end during the handshake and some while sound flows. This runs on the quiet
+/// microphone, because PipeWire's tone generator stops for good when a restart leaves it without a buffer.
+priv fn check_restarts(mut mic: AudioCapture) needs { LiveAudio } {
+    let before = open_fds()
+    for i in 0..30 {
+        assert mic.start()
+        std.sys.Clock.sleep(std.time.millis((i * 13 % 200).to_i64()))
+        mic.stop()
+    }
+    assert mic.start()
+    settle_mic(mut mic)
+    assert near(collect(mut mic, 500).len().to_f64(), 8000.0, 800.0)
+    mic.stop()
+    std.sys.Clock.sleep(std.time.millis(200))
+    log("$before file descriptors before, ${open_fds()} after")
+    assert open_fds() == before
+    assert !mic.take_error()
+}
+
+/// The volume and mute the desktop sets on the stream reach the samples.
+priv fn check_volume(mut mic: AudioCapture) needs { LiveAudio } {
+    assert mic.start()
+    settle_mic(mut mic)
+    let _ = tool(["pw-cli", "s", "murmur", "Props", "{ channelVolumes: [ 0.5 ] }"])
+    let _ = collect(mut mic, 200)
+    assert_tone(collect(mut mic, 500), TONE_RMS / 2.0)
+    let _ = tool(["pw-cli", "s", "murmur", "Props", "{ mute: true }"])
+    let _ = collect(mut mic, 200)
+    assert peak(collect(mut mic, 300)) == 0.0
+    let _ = tool(["pw-cli", "s", "murmur", "Props", "{ mute: false, channelVolumes: [ 1.0 ] }"])
+    let _ = collect(mut mic, 200)
+    assert_tone(collect(mut mic, 500), TONE_RMS)
+    mic.stop()
+    std.sys.Clock.sleep(std.time.millis(200))
+}
+
+/// A stream PipeWire destroys reports one error, and the next capture works.
+priv fn check_loss(mut mic: AudioCapture) needs { LiveAudio } {
+    assert mic.start()
+    settle_mic(mut mic)
+    let _ = tool(["pw-cli", "destroy", "murmur"])
+    let _ = collect(mut mic, 300)
+    assert mic.take_error()
+    assert !mic.take_error()
+    assert mic.start()
+    settle_mic(mut mic)
+    assert_tone(collect(mut mic, 500), TONE_RMS)
+    mic.stop()
+}
+
+/// Without a chosen source the default microphone opens, which plays silence here.
+priv fn check_default(mut mic: AudioCapture) needs { LiveAudio } {
+    assert mic.start()
+    settle_mic(mut mic)
+    assert tool(["pw-link", "-l"]).contains("murmur-quiet-mic:capture_MONO\n  |-> murmur:input_MONO")
+    let heard = collect(mut mic, 1000)
+    assert near(heard.len().to_f64(), 16000.0, 800.0)
+    assert peak(heard) == 0.0
+    mic.stop()
+}
+
+/// Runs the checks with the worker in the background, as `serve` does.
+priv fn with_worker(tone: bool) needs { LiveAudio } {
+    let mic = AudioCapture.new()
+    let jobs = mic.jobs()
+    scope {
+        let task = fork { run_audio_worker(jobs) }
+        if tone {
+            check_tone(mut mic)
+            check_volume(mut mic)
+            check_loss(mut mic)
+        } else {
+            check_default(mut mic)
+            check_restarts(mut mic)
+        }
+        mic.close()
+        std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Receiver.release(move jobs)
+}
+
+// One test, because two captures at once would share the name the checks look for. It first checks its own measurements.
+test "live: the microphone works against a real PipeWire" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        assert_tone(tone(16000.0, 440.0, 16000), TONE_RMS / 2.0)
+        let .Some(path) = test_pipewire() else { return }
+        provide { std.sys.Env.Fixed(live_env(path, TONE_MIC)) } { with_worker(true) }
+        // The quiet microphone has no port to link while DSP is off.
+        if std.sys.Env.var("PW_TEST_DSP") == .Some("false") { return }
+        provide { std.sys.Env.Fixed(live_env(path, "")) } { with_worker(false) }
+    }
+}

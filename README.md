@@ -10,7 +10,7 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 
 ## Requirements
 
-- Linux with Hyprland and PipeWire
+- Linux with Hyprland and PipeWire 1.2 or later
 - [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer, to build from source
 - whisper.cpp and ggml, plus the ggml CUDA backend to use an NVIDIA GPU
 
@@ -111,7 +111,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 ## How it is built
 
-Blood runs the app: state, drawing, layout, text cleanup, settings, downloads, the control socket, the tray, the clipboard, fonts, Wayland, typing, and Hyprland. A thin C layer in `host/` still connects PipeWire and whisper.cpp.
+Blood runs the app: state, drawing, layout, text cleanup, settings, downloads, the control socket, the tray, the clipboard, fonts, Wayland, typing, Hyprland, and the microphone. A thin C layer in `host/` still connects whisper.cpp.
 
 Render any view to a file to check a design change.
 

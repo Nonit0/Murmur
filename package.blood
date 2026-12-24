@@ -7,19 +7,14 @@ Package {
         linux: Link {
             c_sources: [
                 "host/events.c",
-                "host/audio.c",
                 "host/speech.c",
             ]
             include_dirs: ["host"]
             c_flags: [
                 "-O2",
                 "-Wno-c23-extensions",
-                "-I/usr/include/pipewire-0.3",
-                "-I/usr/include/spa-0.2",
-                "-D_REENTRANT",
             ]
             libs: [
-                "pipewire-0.3",
                 "whisper",
                 "parakeet",
                 "ggml",

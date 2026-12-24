@@ -1,0 +1,521 @@
+namespace murmur
+
+/// What libspa 1.6 builds for the same values.
+priv const LIBSPA_FORMAT: str = "a00000000f0000000300040003000000010000000000000004000000030000000100000000000000020000000000000004000000030000000100000000000000010001000000000004000000030000001b0100000000000003000100000000000400000004000000803e00000000000004000100000000000400000004000000010000000000000005000100000000000c0000000d00000004000000030000000200000000000000"
+priv const LIBSPA_MIXED: str = "000100000e000000000000000100000004000000020000000100000000000000040000000300000006020000000000000400000004000000feffffff000000000800000005000000fdffffffffffffff04000000060000000000003f000000000800000007000000000000000000d0bf07000000080000006d75726d7572000003000000090000000102030000000000080000000a00000080020000e0010000080000000b00000000010000803e0000140000000d00000004000000060000000000803f0000003f0000000000000000080000001200000001000000000000001c000000130000000100000000000000040000000400000001000000010000002000000000000000"
+
+priv const ACT_AT: u64 = 0
+priv const POS_AT: u64 = 4096
+priv const IO_AT: u64 = 8192
+priv const BUF_AT: u64 = 12288
+priv const BUF_LEN: u64 = 1024
+priv const BUF_META: u64 = 32
+priv const BUF_DATA: u64 = 64
+priv const SHARED_LEN: u64 = 65536
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s) ?? 0
+    out
+}
+
+priv fn bytes_of(p: Pod) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    p.encode(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_back(raw: [u8]) -> Option<Pod> {
+    let at: u64 = 0
+    (try Pod.decode(raw, mut at)).ok()
+}
+
+priv fn mixed() -> Pod {
+    .Struct([
+        .None,
+        .Bool(true),
+        .Id(518),
+        .Int(-2),
+        .Long(-3),
+        .Float(0.5f32),
+        .Double(-0.25),
+        .Text("murmur"),
+        .Bytes([1u8, 2u8, 3u8]),
+        .Rectangle { width: 640, height: 480 },
+        .Fraction { num: 256, denom: 16000 },
+        .Array { child: POD_FLOAT, items: [.Float(1.0f32), .Float(0.5f32), .Float(0.0f32)] },
+        .Fd(1),
+        .Choice { kind: CHOICE_RANGE, items: [.Int(1), .Int(1), .Int(32)] },
+    ])
+}
+
+test "every value type encodes exactly as libspa does" {
+    assert bytes_of(mixed()) == unhex(LIBSPA_MIXED)
+    assert bytes_of(speech_format(PARAM_ENUM_FORMAT)) == unhex(LIBSPA_FORMAT)
+}
+
+test "every value type survives a round trip" {
+    let .Some(.Struct(items)) = read_back(unhex(LIBSPA_MIXED)) else {
+        assert false
+        return
+    }
+    assert items.len() == 14
+    assert items[0] is .None
+    assert items[1] is .Bool(true)
+    assert items[2] is .Id(518)
+    assert items[3] is .Int(-2)
+    assert items[4] is .Long(-3)
+    assert items[5] is .Float(f) && f == 0.5f32
+    assert items[6] is .Double(d) && d == -0.25
+    assert items[7] is .Text(t) && t == "murmur"
+    assert items[8] is .Bytes(b) && b == [1u8, 2u8, 3u8]
+    assert items[9] is .Rectangle { width: 640, height: 480 }
+    assert items[10] is .Fraction { num: 256, denom: 16000 }
+    assert items[11] is .Array { child: POD_FLOAT, items: list } && list.len() == 3 && first_volume(.Some(items[11].clone())) == .Some(1.0f32)
+    assert items[12] is .Fd(1)
+    assert items[13] is .Choice { kind: CHOICE_RANGE, items: range } && range.len() == 3 && range[2] is .Int(32)
+    assert bytes_of(.Struct(items.clone())) == unhex(LIBSPA_MIXED)
+}
+
+test "the offered format reads back as 16 kHz mono 32-bit float" {
+    let .Some(p) = read_back(unhex(LIBSPA_FORMAT)) else {
+        assert false
+        return
+    }
+    assert p is .Object { kind: OBJ_FORMAT, id: PARAM_ENUM_FORMAT, props: all } && all.len() == 6
+    assert p.prop(FORMAT_MEDIA_TYPE) is .Some(.Id(MEDIA_AUDIO))
+    assert p.prop(FORMAT_MEDIA_SUBTYPE) is .Some(.Id(SUBTYPE_RAW))
+    assert p.prop(FORMAT_SAMPLE) is .Some(.Id(SAMPLE_F32LE))
+    assert p.prop(FORMAT_RATE) is .Some(.Int(16000))
+    assert p.prop(FORMAT_CHANNELS) is .Some(.Int(1))
+    assert p.prop(FORMAT_POSITION) is .Some(.Array { child: POD_ID, items: at }) && at.len() == 1 && at[0] is .Id(CHANNEL_MONO)
+    assert p.prop(99).is_none()
+}
+
+test "empty lists, choices in objects, and padding hold up" {
+    let odd: Pod = .Object {
+        kind: 7,
+        id: 8,
+        props: [
+            PodProp { key: 1, flags: 3, value: .Text("abcdefgh") },
+            pod_prop(2, .Choice { kind: CHOICE_ENUM, items: [.Id(4), .Id(4), .Id(5)] }),
+            pod_prop(3, .Array { child: POD_INT, items: [] }),
+            pod_prop(4, .Struct([])),
+        ],
+    }
+    let raw = bytes_of(odd)
+    assert raw.len() % 8 == 0
+    let .Some(back) = read_back(raw) else {
+        assert false
+        return
+    }
+    assert bytes_of(back) == raw
+    assert back.prop(1) is .Some(.Text(t)) && t == "abcdefgh"
+    assert back.prop(2) is .Some(.Id(4))
+    assert back.prop(3) is .Some(.Array { child: POD_INT, items: none }) && none.is_empty()
+}
+
+test "damaged values are refused or read, never followed out of bounds" {
+    for good in [unhex(LIBSPA_MIXED), unhex(LIBSPA_FORMAT)] {
+        for n in 0..good.len() - 8 { assert read_back(good.view_of()[0..n]).is_none() }
+        for i in 0..good.len() {
+            for v in [0u8, 1u8, 127u8, 255u8] {
+                let bad = good.clone()
+                bad[i] = v
+                let _ = read_back(bad)
+            }
+        }
+    }
+    let deep: Pod = .Struct([])
+    for _ in 0..40 { deep = .Struct([move deep]) }
+    assert read_back(bytes_of(deep)).is_none()
+}
+
+test "messages frame, split, and carry their generation" {
+    let first = PwMessage { id: 2, opcode: 8, seq: 77, n_fds: 2, args: [.Int(5), .Text("hi")], generation: .Some(54) }
+    let second = PwMessage { id: 0, opcode: 1, seq: 78, n_fds: 0, args: [], generation: .None }
+    let wire = first.encode()
+    assert wire.len() % 8 == 0
+    assert le_u32(wire, 0) == 2
+    assert le_u32(wire, 4) == ((8u32 << 24) | (wire.len() - 16).to_u32())
+    wire.push_bytes(second.encode())
+    let rx = std.bytes.Bytes.new()
+    let got: Vec<PwMessage> = []
+    for i in 0..wire.len() {
+        rx.push_byte(wire.view_of()[i])
+        while take_pw_message(mut rx)? is .Some(m) { got.push(m.clone()) }
+    }
+    assert rx.is_empty()
+    assert got.len() == 2
+    assert got[0].id == 2 && got[0].opcode == 8 && got[0].seq == 77 && got[0].n_fds == 2
+    assert got[0].generation == .Some(54)
+    assert got[0].args.len() == 2 && got[0].args[0] is .Int(5)
+    assert got[1].opcode == 1 && got[1].args.is_empty() && got[1].generation.is_none()
+}
+
+test "a message with a broken body is refused" {
+    let rx = PwMessage { id: 2, opcode: 1, seq: 0, n_fds: 0, args: [.Text("hello")], generation: .None }.encode()
+    put_u32_at(mut rx, 16, 4096)
+    assert (try take_pw_message(mut rx)).is_err()
+}
+
+priv fn tone(rate: f64, hz: f64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..n { out.push((0.5 * std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / rate)).to_f32()) }
+    out
+}
+
+/// Loudness past the first 100 samples, where the filter has settled.
+priv fn rms_of(xs: [f32]) -> f64 {
+    let sum = 0.0
+    for i in 100..xs.len() { sum += xs[i].to_f64() * xs[i].to_f64() }
+    std.f64.sqrt(sum / (xs.len() - 100).to_f64())
+}
+
+priv fn convert(rate: u32, input: [f32], block: u64) -> Vec<f32> {
+    let r = Resampler.new(rate)
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let end = std.num.min(at + block, input.len())
+        r.push(input[at..end], mut out)
+        at = end
+    }
+    out
+}
+
+/// The largest gap between `xs` and the tone it should be. The delay of the filter is already gone.
+priv fn worst_error(xs: [f32], hz: f64) -> f64 {
+    let want = tone(16000.0, hz, xs.len())
+    let worst = 0.0
+    for i in 100..xs.len() { worst = std.f64.max(worst, std.f64.abs(xs[i].to_f64() - want[i].to_f64())) }
+    worst
+}
+
+test "speech comes through at 16 kHz from every common graph rate" {
+    for rate in [16000u32, 22050u32, 32000u32, 44100u32, 48000u32, 88200u32, 96000u32, 192000u32, 8000u32] {
+        let out = convert(rate, tone(rate.to_f64(), 440.0, rate.to_u64()), 1024)
+        assert out.len() > 15960 && out.len() <= 16000
+        assert worst_error(out, 440.0) < 0.001
+    }
+}
+
+test "sound above 8 kHz does not fold back into speech" {
+    let out = convert(48000, tone(48000.0, 9500.0, 48000), 512)
+    assert rms_of(out) < 0.0005
+}
+
+test "block size does not change the result" {
+    let input = tone(44100.0, 1000.0, 4410)
+    let whole = convert(44100, input, 4410)
+    assert convert(44100, input, 1) == whole
+    assert convert(44100, input, 37) == whole
+}
+
+/// Plays the server for one session. It writes shared memory from its own mapping and reads what the session sends.
+priv linear struct Bench {
+    s: PwSession
+    peer: std.os.Fd
+    wake: i32
+    mem: PwMap
+    heard: std.sync.Shared<std.sync.Mutex<Heard>>
+}
+
+priv bundle BenchPlatform = { std.sys.Host, ClipOs, WayOs, std.Unsafe }
+
+priv fn Bench.open() -> Bench needs { BenchPlatform } fails { std.sys.IoError, PwFail } {
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    let s = PwSession.new(move near, 1, false)
+    let b = Bench {
+        s: move s,
+        peer: move far,
+        wake: -1,
+        mem: PwMap { base: std.ffi.MutPtr.null<u8>(), len: 0, at: std.ffi.MutPtr.null<u8>() },
+        heard: std.sync.Shared.new_mutex(Heard { samples: [], live: 1, failed: false }),
+    }
+    let built = try b.build()
+    if move built is .Err(err) {
+        b.close()
+        fail err
+    }
+    move b
+}
+
+priv fn Bench.build(mut b: Bench) needs { BenchPlatform } fails { PwFail } {
+    let fd = WayOs.memfd_create(c"murmur-test", MFD_CLOEXEC) ?? -1
+    let _ = WayOs.ftruncate(fd, SHARED_LEN.to_i64()) ?? -1
+    let addr = WayOs.mmap(0, SHARED_LEN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) ?? -1
+    if addr == -1 { fail PwFail { why: "no shared memory" } }
+    let base = std.ffi.MutPtr.from_raw<u8>(addr.to_u64())
+    b.mem = PwMap { base, len: SHARED_LEN, at: base }
+    let ends = PipeFds { r: -1, w: -1 }
+    let _ = ClipOs.pipe2(mut ends, 0x80800) ?? -1
+    b.wake = ends.w
+    b.mem.put(ACT_AT + ACT_SERVER_VERSION, 1)
+    b.mem.put(ACT_AT + ACT_FLAGS, FLAG_ASYNC)
+    b.mem.put(POS_AT + CLOCK_ID, 29)
+    b.mem.put(POS_AT + CLOCK_RATE_DENOM, 16000)
+    b.mem.put(POS_AT + CLOCK_DURATION, 64)
+    b.s.rx_fds.push(fd)
+    b.tell(PW_CORE, ON_CORE_ADD_MEM, 1, [.Int(4), .Id(2), .Fd(0), .Int(3)])
+    b.s.rx_fds.push(ends.r)
+    b.tell(PW_NODE, ON_NODE_TRANSPORT, 1, [.Fd(0), .Fd(-1), .Int(4), .Int(ACT_AT.to_i32()), .Int(2312)])
+    b.tell(PW_NODE, ON_NODE_SET_IO, 0, [.Id(IO_POSITION), .Int(4), .Int(POS_AT.to_i32()), .Int(1688)])
+}
+
+priv fn Bench.send(mut b: Bench, id: u32, opcode: u32, n_fds: u64, move args: Vec<Pod>) -> Option<PwFail> needs { BenchPlatform } {
+    (try b.s.handle(PwMessage { id, opcode, seq: 0, n_fds, args: move args, generation: .None })).err()
+}
+
+priv fn Bench.tell(mut b: Bench, id: u32, opcode: u32, n_fds: u64, move args: Vec<Pod>) needs { BenchPlatform } {
+    if b.send(id, opcode, n_fds, move args) is .Some(err) {
+        log(err.why)
+        assert false
+    }
+}
+
+/// Gives link `mix` two buffers and an IO area. Links sit one after another in shared memory.
+priv fn Bench.link(mut b: Bench, mix: u64, async_io: bool) needs { BenchPlatform } {
+    let args: Vec<Pod> = [.Int(0), .Int(0), .Int(mix.to_i32()), .Int(0), .Int(2)]
+    for i in 0..2 {
+        args.append_move([
+            .Int(4), .Int(Bench.buffer(mix, i).to_i32()), .Int(BUF_LEN.to_i32()),
+            .Int(1), .Id(1), .Int(BUF_META.to_i32()),
+            .Int(1), .Id(DATA_MEM_PTR), .Int(BUF_DATA.to_i32()), .Int(3), .Int(0), .Int((BUF_LEN - BUF_DATA).to_i32()),
+        ])
+    }
+    b.tell(PW_NODE, ON_NODE_PORT_USE_BUFFERS, 0, move args)
+    let kind = if async_io { IO_ASYNC_BUFFERS } else { IO_BUFFERS }
+    b.tell(PW_NODE, ON_NODE_PORT_SET_IO, 0, [
+        .Int(0), .Int(0), .Int(mix.to_i32()), .Id(kind), .Int(4), .Int((IO_AT + mix * 16).to_i32()), .Int(if async_io { 16 } else { 8 }),
+    ])
+}
+
+priv fn Bench.buffer(mix: u64, i: u64) -> u64 { BUF_AT + (mix * 2 + i) * BUF_LEN }
+
+/// Writes `n` equal samples into one buffer and marks it ready in one slot, as an audio source does.
+priv fn Bench.fill(b: Bench, mix: u64, i: u64, slot: u64, value: f32, n: u64, offset: u32, flags: u32) needs { std.Unsafe } {
+    let at = Bench.buffer(mix, i)
+    for k in 0..n { b.mem.put(at + BUF_DATA + offset.to_u64() + k * 4, value.to_bits()) }
+    b.mem.put(at + BUF_META, offset)
+    b.mem.put(at + BUF_META + 4, (n * 4).to_u32())
+    b.mem.put(at + BUF_META + 12, flags)
+    b.mem.put(IO_AT + mix * 16 + slot * 8 + 4, i.to_u32())
+    b.mem.put(IO_AT + mix * 16 + slot * 8, HAVE_DATA)
+}
+
+/// Runs one graph cycle and answers with the new samples.
+priv fn Bench.turn(mut b: Bench, cycle: u32) -> Vec<f32> needs { BenchPlatform } {
+    b.mem.put(POS_AT + CLOCK_CYCLE, cycle)
+    b.mem.put(ACT_AT + ACT_STATUS, 1)
+    let _ = ClipOs.write_fd(b.wake, [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) ?? 0
+    let ran = try b.s.cycle(b.heard)
+    if ran is .Err(err) {
+        log(err.why)
+        assert false
+    }
+    std.sync.Shared.with_mutex(b.heard) { mut h => std.mem.replace(mut h.samples, []) }
+}
+
+/// Everything the session has written so far.
+priv fn Bench.sent(b: Bench) -> Vec<PwMessage> needs { BenchPlatform } {
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(b.peer, mut rx, 65536) ?? 0
+    let out: Vec<PwMessage> = []
+    while (try take_pw_message(mut rx)).ok() is .Some(.Some(m)) { out.push(m.clone()) }
+    out
+}
+
+priv fn Bench.close(move b: Bench) needs { BenchPlatform } {
+    let Bench { s, peer, wake, mem, heard } = move b
+    s.close()
+    std.sys.Net.close(move peer) ?? ()
+    let _ = ClipOs.close_fd(wake)
+    if mem.len > 0 { mem.close() }
+    std.sync.Shared.release_mutex(move heard)
+}
+
+priv const START: u32 = 2
+
+priv fn command(id: u32) -> Vec<Pod> { [.Object { kind: 0x30002, id, props: [] }] }
+
+test "a session reads the slot its cycle names and hands the buffer back" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        b.link(0, true)
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(START))
+        assert b.mem.get(ACT_AT + ACT_ACTIVE_DRIVER) == 29
+        assert b.mem.get(ACT_AT + ACT_CLIENT_VERSION) == 1
+        assert b.mem.get(ACT_AT + ACT_STATUS) == ACT_FINISHED
+        b.fill(0, 0, 0, 0.25f32, 64, 0, 0)
+        b.fill(0, 1, 1, 0.5f32, 64, 0, 0)
+        assert b.turn(10) == Vec.filled<f32>(64, 0.25f32)
+        assert b.mem.get(IO_AT) == NEED_DATA && b.mem.get(IO_AT + 4) == 0
+        assert b.mem.get(IO_AT + 8) == HAVE_DATA
+        assert b.mem.get(ACT_AT + ACT_STATUS) == ACT_FINISHED
+        assert b.turn(11) == Vec.filled<f32>(64, 0.5f32)
+        assert b.mem.get(IO_AT + 8) == NEED_DATA && b.mem.get(IO_AT + 12) == 1
+        assert b.turn(12).is_empty()
+        b.close()
+    }
+}
+
+test "a session with one IO slot reads it in every cycle" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        b.link(0, false)
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(START))
+        for i in 0..6 {
+            let v = i.to_f32() / 8.0f32
+            b.fill(0, i % 2, 0, v, 64, 0, 0)
+            assert b.turn(i.to_u32()) == Vec.filled<f32>(64, v)
+        }
+        b.close()
+    }
+}
+
+test "chunk offsets, silence, long blocks, and bad buffer numbers are handled" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        b.link(0, false)
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(START))
+        b.fill(0, 0, 0, 0.25f32, 32, 128, 0)
+        assert b.turn(1) == Vec.filled<f32>(32, 0.25f32)
+        b.fill(0, 0, 0, 0.25f32, 240, 0, CHUNK_EMPTY)
+        assert b.turn(2) == Vec.filled<f32>(64, 0.0f32)
+        b.mem.put(Bench.buffer(0, 0) + BUF_META, 0xfffffff0)
+        b.mem.put(Bench.buffer(0, 0) + BUF_META + 4, 0xffffffff)
+        b.mem.put(IO_AT, HAVE_DATA)
+        assert b.turn(3).is_empty()
+        b.mem.put(IO_AT + 4, 9)
+        b.mem.put(IO_AT, HAVE_DATA)
+        assert b.turn(4).is_empty()
+        b.close()
+    }
+}
+
+test "several links into the microphone port add up, and the stream volume applies" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        b.link(0, false)
+        b.link(1, false)
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(START))
+        b.fill(0, 0, 0, 0.25f32, 64, 0, 0)
+        b.fill(1, 0, 0, 0.5f32, 64, 0, 0)
+        assert b.turn(1) == Vec.filled<f32>(64, 0.75f32)
+        let half: Pod = .Object { kind: OBJ_PROPS, id: PARAM_PROPS, props: [pod_prop(PROP_CHANNEL_VOLUMES, .Array { child: POD_FLOAT, items: [.Float(0.5f32)] })] }
+        b.tell(PW_NODE, ON_NODE_SET_PARAM, 0, [.Id(PARAM_PROPS), .Int(0), move half])
+        b.tell(PW_NODE, ON_NODE_PORT_SET_MIX_INFO, 0, [.Int(0), .Int(0), .Int(1), .Int(-1), .Struct([.Int(0)])])
+        assert b.s.mixes.len() == 1
+        b.fill(0, 1, 0, 0.5f32, 64, 0, 0)
+        assert b.turn(2) == Vec.filled<f32>(64, 0.25f32)
+        b.close()
+    }
+}
+
+test "a paused session keeps out of the graph, and an ended capture adds nothing" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        b.link(0, false)
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(START))
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(COMMAND_PAUSE))
+        assert b.mem.get(ACT_AT + ACT_STATUS) == ACT_INACTIVE
+        b.fill(0, 0, 0, 0.25f32, 64, 0, 0)
+        assert b.turn(1).is_empty()
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(START))
+        std.sync.Shared.with_mutex(b.heard) { mut h => h.live = 2 }
+        assert b.turn(2).is_empty()
+        assert b.mem.get(IO_AT) == NEED_DATA
+        b.close()
+    }
+}
+
+test "a session answers pings and port settings the way PipeWire expects" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        assert (try b.s.greet("my-mic")).is_ok()
+        let hello = b.sent()
+        assert hello.len() == 5
+        assert hello[0].id == PW_CORE && hello[0].opcode == CORE_HELLO && hello[0].args[0] is .Int(4)
+        assert hello[2].args[0] is .Text(factory) && factory == "client-node"
+        assert hello[2].args[3] is .Struct(props) && holds_pair(props, "target.object", "my-mic") && holds_pair(props, "node.async", "true")
+        assert hello[3].args[2] is .Object { kind: OBJ_FORMAT, .. } && bytes_of(hello[3].args[2]) == unhex(LIBSPA_FORMAT)
+        let _ = b.send(PW_CORE, ON_CORE_PING, 0, [.Int(2), .Int(1073741830)])
+        let pong = b.sent()
+        assert pong.len() == 1 && pong[0].opcode == CORE_PONG && pong[0].args[1] is .Int(1073741830)
+        for mode in [PORT_CONFIG_DSP, PORT_CONFIG_CONVERT] {
+            b.tell(PW_NODE, ON_NODE_SET_PARAM, 0, [.Id(PARAM_PORT_CONFIG), .Int(0), port_config(mode, .None)])
+            let _ = b.sent()
+            b.tell(PW_NODE, ON_NODE_PORT_SET_PARAM, 0, [.Int(0), .Int(0), .Id(PARAM_FORMAT), .Int(0), b.s.port_format(PARAM_FORMAT)])
+            let told = b.sent()
+            assert told.len() == 1 && told[0].opcode == NODE_PORT_UPDATE && told[0].args[3] is .Int(5)
+            assert told[0].args[4].prop(FORMAT_RATE).is_some() == (mode == PORT_CONFIG_CONVERT)
+        }
+        b.close()
+    }
+}
+
+priv fn holds_pair(items: [Pod], key: str, value: str) -> bool {
+    for i in 0..items.len() - 1 { if items[i] is .Text(k) && k == key && items[i + 1] is .Text(v) { return v == value } }
+    false
+}
+
+test "the newest generation goes back once with the next message" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        for (n, told) in [(1i32, Option<i64>.Some(54)), (2i32, Option<i64>.None)] {
+            let ping = PwMessage { id: PW_CORE, opcode: ON_CORE_PING, seq: 0, n_fds: 0, args: [.Int(2), .Int(n)], generation: told }
+            assert (try b.s.handle(ping)).is_ok()
+        }
+        let told = b.sent()
+        assert told.len() == 2 && told[0].generation == .Some(54) && told[1].generation.is_none()
+        b.close()
+    }
+}
+
+test "server errors, old servers, and bad memory end the session with a reason" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        assert b.send(PW_CORE, ON_CORE_ERROR, 0, [.Int(2), .Int(0), .Int(-2), .Text("no target node available")]) is .Some(err) && err.why.contains("no target node available (-2)")
+        assert b.send(PW_CORE, ON_CORE_REMOVE_ID, 0, [.Int(2)]).is_some()
+        assert b.send(PW_CORE, ON_CORE_ADD_MEM, 0, [.Int(9), .Id(2), .Fd(0), .Int(3)]).is_some()
+        assert b.send(PW_NODE, ON_NODE_PORT_SET_IO, 0, [.Int(0), .Int(0), .Int(0), .Id(IO_BUFFERS), .Int(77), .Int(0), .Int(8)]).is_some()
+        assert b.send(PW_NODE, ON_NODE_PORT_USE_BUFFERS, 0, [
+            .Int(0), .Int(0), .Int(0), .Int(0), .Int(1),
+            .Int(4), .Int(0), .Int(64), .Int(0), .Int(1), .Id(DATA_MEM_PTR), .Int(32), .Int(3), .Int(0), .Int(4096),
+        ]) is .Some(bad) && bad.why.contains("outside their buffer")
+        b.mem.put(ACT_AT + ACT_SERVER_VERSION, 0)
+        assert b.send(PW_NODE, ON_NODE_COMMAND, 0, command(START)) is .Some(old) && old.why.contains("PipeWire 1.2")
+        b.close()
+    }
+}
+
+test "file descriptors nobody claims close with their message" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        let ends = PipeFds { r: -1, w: -1 }
+        let _ = ClipOs.pipe2(mut ends, 0x80800) ?? -1
+        b.s.rx_fds.push(ends.w)
+        b.tell(PW_NODE, 10, 1, [.Int(29), .Fd(0), .Int(4), .Int(0), .Int(2312)])
+        assert b.s.rx_fds.is_empty()
+        let buf: [u8; 8] = [0u8; 8]
+        assert (try ClipOs.read_fd(ends.r, mut buf)) is .Ok(0)
+        let _ = ClipOs.close_fd(ends.r)
+        b.close()
+    }
+}
+
+test "without PipeWire the microphone says so and stays closed" {
+    let vars = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/nonexistent")])?
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(move vars) } {
+            let mic = AudioCapture.new()
+            let out = Vec.filled<f32>(16, 1.0f32)
+            assert !mic.start()
+            assert mic.take(mut out) == 0
+            assert !mic.take_error()
+            mic.stop()
+            mic.close()
+        }
+    }
+}

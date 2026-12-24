@@ -127,11 +127,15 @@ priv fn serve(move a: App, watcher: std.sys.SignalWatcher) needs { Platform } fa
         let (queue, jobs_rx, done_tx) = FetchQueue.open()
         a.set_fetcher(move queue)
         let worker = fork { run_fetch_worker(jobs_rx, done_tx) }
+        let audio_jobs = a.mic_jobs()
+        let listener = fork { run_audio_worker(audio_jobs) }
         if a.need_model() { a.load_engine() }
         a.tell_tray()
         let result = try run_loop(mut a, watcher, control, hypr)
         a.finish()
         std.tasks.Task.join_ok(move worker)
+        std.tasks.Task.join_ok(move listener)
+        std.sync.Receiver.release(move audio_jobs)
         std.sync.Sink.release(move done_tx)
         std.sync.Channel.close_drain(move jobs_rx) { move job => drop_fetch_job(move job) }
         result

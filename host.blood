@@ -18,7 +18,6 @@ pub const EV_SPEECH: i32 = 14
 pub const EV_GPUS: i32 = 15
 pub const EV_SCALE: i32 = 17
 pub const EV_REC_CONFIGURE: i32 = 18
-pub const EV_AUDIO_ERROR: i32 = 19
 
 pub const TRAY_ACTIVATE: i32 = 1
 pub const TRAY_OPEN: i32 = 2
@@ -55,9 +54,6 @@ pub extern service Host {
     fn pump_end() = "murmur_pump_end"
     fn poll(mut out: [i32]) -> i32 = "murmur_poll"
 
-    fn audio_start() -> i32 = "murmur_audio_start"
-    fn audio_stop() = "murmur_audio_stop"
-    fn audio_take(mut out: [f32]) -> i32 = "murmur_audio_take"
 
     fn speech_parakeet_ok() -> i32 = "murmur_speech_parakeet_ok"
     fn speech_start() = "murmur_speech_start"

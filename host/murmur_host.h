@@ -24,7 +24,6 @@ enum {
 	MM_EV_GPUS = 15, // device count
 	MM_EV_SCALE = 17, // surface, scale*120
 	MM_EV_REC_CONFIGURE = 18,
-	MM_EV_AUDIO_ERROR = 19,
 };
 
 enum { MM_SPEECH_LOADED = 1, MM_SPEECH_TEXT = 2, MM_SPEECH_LOAD_FAILED = 3, MM_SPEECH_RUN_FAILED = 4 };

@@ -54,6 +54,7 @@ pub linear struct App {
     reload_pending: bool
     active_device: str
     way: Wayland
+    mic: AudioCapture
     clipboard: Option<Clipboard>
     tray: Option<Tray>
     fetcher: Option<FetchQueue>
@@ -141,6 +142,7 @@ pub fn App.start(move paths: Paths, move way: Wayland) -> App needs { Platform }
         reload_pending: false,
         active_device: "",
         way: move way,
+        mic: AudioCapture.new(),
         clipboard: Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? ""),
         tray: .None,
         fetcher: .None,
@@ -296,11 +298,11 @@ pub fn App.pump_way(mut a: App, now: f64) needs { Platform } {
 
 /// Releases everything and puts Hyprland back as it was.
 pub fn App.finish(move a: App) needs { Platform } {
-    if a.phase is .Listening | .Ending { Host.audio_stop() }
     Host.speech_cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
     a.way.type_stop()
-    let App { way, clipboard, tray, fetch, fetcher, .. } = move a
+    let App { way, mic, clipboard, tray, fetch, fetcher, .. } = move a
+    mic.close()
     way.close()
     if move clipboard is .Some(c) { c.close() }
     if move tray is .Some(t) { t.close() }
@@ -315,6 +317,9 @@ pub fn App.bind(a: App) needs { Platform } {
         log("hold ${shortcut_name(a.settings.shortcut)} to dictate")
     }
 }
+
+/// Captures waiting for the audio worker.
+pub fn App.mic_jobs(a: App) -> std.sync.Receiver<AudioJob> { a.mic.jobs() }
 
 priv fn App.escape(a: App, on: bool) needs { Platform } {
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, escape_lua(on)) }
@@ -431,7 +436,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) needs { Platform } {
     }
     // Focus has to be back in the app that receives the text.
     if a.win_open && a.win_focused { a.hide_window() }
-    if Host.audio_start() != 1 {
+    if !a.mic.start() {
         a.notice("No microphone")
         return
     }
@@ -470,7 +475,7 @@ pub fn App.accept(mut a: App) needs { Platform } {
 pub fn App.cancel(mut a: App) needs { Platform } {
     if a.phase is .Idle { return }
     debug("cancelled")
-    if a.phase is .Listening | .Ending { Host.audio_stop() }
+    if a.phase is .Listening | .Ending { a.mic.stop() }
     Host.speech_cancel()
     a.way.type_stop()
     a.job = next_job(a.job)
@@ -492,7 +497,7 @@ priv fn App.settle(mut a: App) needs { Platform } {
 
 /// Takes new samples and measures how loud they are.
 priv fn App.hear(mut a: App, dt: f64) needs { Platform } {
-    let n = Host.audio_take(mut a.chunk).to_u64()
+    let n = a.mic.take(mut a.chunk).to_u64()
     if n > 0 {
         let sum = 0.0
         for i in 0..n {
@@ -524,7 +529,7 @@ pub fn loudest(pcm: [f32]) -> f64 {
 }
 
 priv fn App.transcribe(mut a: App) needs { Platform } {
-    Host.audio_stop()
+    a.mic.stop()
     let peak = loudest(a.pcm)
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4")
     if peak < 0.003 {
@@ -1150,13 +1155,6 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
             a.win_dirty = true
         },
         EV_SPEECH => a.on_speech(e[1], e[2], e[3], e[4]),
-        EV_AUDIO_ERROR => {
-            if a.phase is .Listening | .Ending {
-                Host.audio_stop()
-                a.settle()
-                a.notice("No microphone")
-            }
-        },
         _ => (),
     }
 }
@@ -1166,8 +1164,8 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
     if a.phase is .Listening | .Ending {
         a.hear(dt)
         let ms = now - a.began
-        if a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty() {
-            Host.audio_stop()
+        if a.mic.take_error() || (a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty()) {
+            a.mic.stop()
             a.settle()
             a.notice("No microphone")
         } else if a.phase is .Listening && ms > LONGEST_MS {
