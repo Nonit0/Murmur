@@ -95,12 +95,29 @@ pub fn has_model(p: Paths, m: Model) -> bool needs { std.sys.Fs } {
 @derive(Copy, Eq)
 pub enum FetchState { Working, Done, Failed }
 
-/// One model on its way in: curl writes a .part file, sha256sum checks it, a rename publishes it.
+priv linear enum FetchPhase {
+    Downloading { child: std.sys.IoChild },
+    Hashing { fd: std.os.Fd, hasher: std.crypto.Sha256, buf: std.bytes.Bytes },
+    Finished,
+}
+
+/// One model on its way in: curl writes a .part file, Blood hashes it, and a rename publishes it.
 pub linear struct Fetch {
     pub model: Model
-    child: std.sys.IoChild
-    checking: bool
-    said: std.bytes.Bytes
+    phase: FetchPhase
+}
+
+priv const HASH_STEP: u64 = 4 * 1024 * 1024
+priv const HASH_READ: u64 = 256 * 1024
+
+pub fn sha256_hex(digest: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(digest.len() * 2)
+    for b in digest {
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 15u8).to_u64()))
+    }
+    out.to_str() ?? ""
 }
 
 /// Which end of a helper program Murmur holds.
@@ -126,12 +143,9 @@ pub fn command(program: str, args: [str]) -> std.sys.Command {
 
 priv fn Fetch.part(p: Paths, m: Model) -> str { std.path.join(p.models(), "${m.file}.part") }
 
-/// Hashes a finished download. A slow disk needs longer than the usual helper.
-priv fn hash(part: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = command("sha256sum", [])
-    std.sys.arg(mut cmd, part)
-    cmd.timeout_ns = 600 * 1000000000
-    quiet(cmd, .Read)?
+priv fn open_hash(part: str) -> FetchPhase needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(part, .Read)?
+    .Hashing { fd: move fd, hasher: std.crypto.Sha256.new(), buf: std.bytes.Bytes.with_capacity(HASH_READ) }
 }
 
 /// Starts a download, resuming an earlier partial file.
@@ -140,7 +154,7 @@ pub fn Fetch.start(p: Paths, m: Model) -> Fetch needs { std.sys.Fs, std.sys.Proc
     let part = Fetch.part(p, m)
     if (try std.sys.Fs.stat(part)).ok() is .Some(s) && s.len == m.bytes {
         log("checking ${m.name}")
-        return Fetch { model: m.clone(), child: hash(part)?, checking: true, said: std.bytes.Bytes.new() }
+        return Fetch { model: m.clone(), phase: open_hash(part)? }
     }
     log("downloading ${m.name}, ${m.bytes / 1000000} MB")
     let args: [str; 9] = ["-fsL", "--retry", "5", "--retry-delay", "2", "-C", "-", "-o", ""]
@@ -148,45 +162,97 @@ pub fn Fetch.start(p: Paths, m: Model) -> Fetch needs { std.sys.Fs, std.sys.Proc
     std.sys.arg(mut cmd, part)
     std.sys.arg(mut cmd, m.url)
     cmd.timeout_ns = 6 * 3600 * 1000000000
-    Fetch { model: m.clone(), child: quiet(cmd, .None)?, checking: false, said: std.bytes.Bytes.new() }
+    Fetch { model: m.clone(), phase: .Downloading { child: quiet(cmd, .None)? } }
 }
+
+pub fn Fetch.is_hashing(f: Fetch) -> bool { f.phase is .Hashing }
 
 /// How much has arrived, from 0 to 100.
 pub fn Fetch.percent(f: Fetch, p: Paths) -> u64 needs { std.sys.Fs } {
-    if f.checking { return 100 }
+    if f.phase is .Hashing | .Finished { return 100 }
     if (try std.sys.Fs.stat(Fetch.part(p, f.model))).ok() is .Some(s) { std.num.min(100, s.len * 100 / f.model.bytes) } else { 0 }
+}
+
+priv fn drop_phase(move phase: FetchPhase) needs { std.sys.Fs, std.sys.Process } {
+    match move phase {
+        .Downloading { child } => child.abort(),
+        .Hashing { fd, .. } => std.sys.Fs.close_quiet(move fd),
+        .Finished => (),
+    }
+}
+
+priv fn Fetch.set_phase(mut f: Fetch, move next: FetchPhase) needs { std.sys.Fs, std.sys.Process } {
+    drop_phase(std.mem.replace(mut f.phase, move next))
 }
 
 /// Moves the download along. Call it now and then while it works.
 pub fn Fetch.step(mut f: Fetch, p: Paths) -> FetchState needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let part = Fetch.part(p, f.model)
+    let phase = std.mem.replace(mut f.phase, .Finished)
     try {
-        let .Some(exit) = f.child.try_wait()? else { return .Working }
-        let ok = exit is .Code { code: 0 }
-        let part = Fetch.part(p, f.model)
-        if !f.checking {
-            let size = std.sys.Fs.stat(part)?.len
-            if !ok || size != f.model.bytes {
-                log("download of ${f.model.name} failed: $exit with $size of ${f.model.bytes} bytes")
-                // An oversized file can never resume into the right one.
-                if size > f.model.bytes { std.sys.Fs.remove(part)? }
-                return .Failed
-            }
-            let next = hash(part)?
-            let done = std.mem.replace(mut f.child, move next)
-            f.checking = true
-            let _ = done.close_exit()?
-            return .Working
+        match move phase {
+            .Finished => .Failed,
+            .Downloading { child } => {
+                let waited = try child.try_wait()
+                let .Ok(done) = waited else {
+                    child.abort()
+                    waited?
+                    return .Failed
+                }
+                let .Some(exit) = done else {
+                    f.set_phase(.Downloading { child: move child })
+                    return .Working
+                }
+                let _ = child.close_exit()?
+                let ok = exit is .Code { code: 0 }
+                let size = std.sys.Fs.stat(part)?.len
+                if !ok || size != f.model.bytes {
+                    log("download of ${f.model.name} failed: $exit with $size of ${f.model.bytes} bytes")
+                    // An oversized file can never resume into the right one.
+                    if size > f.model.bytes { std.sys.Fs.remove(part)? }
+                    return .Failed
+                }
+                log("checking ${f.model.name}")
+                f.set_phase(open_hash(part)?)
+                .Working
+            },
+            .Hashing { fd, hasher, buf } => {
+                let step_result = try {
+                    let read_total: u64 = 0
+                    let eof = false
+                    while read_total < HASH_STEP {
+                        buf.clear()
+                        let n = std.sys.Fs.read_some_max(fd, mut buf, HASH_READ)?
+                        if n == 0 {
+                            eof = true
+                            break
+                        }
+                        hasher.update(buf)
+                        read_total += n
+                    }
+                    eof
+                }
+                let .Ok(eof) = step_result else {
+                    std.sys.Fs.close_quiet(move fd)
+                    step_result?
+                    return .Failed
+                }
+                if !eof {
+                    f.set_phase(.Hashing { fd: move fd, hasher, buf: move buf })
+                    return .Working
+                }
+                std.sys.Fs.close_quiet(move fd)
+                let digest = sha256_hex(hasher.finish())
+                if digest != f.model.sha256 {
+                    log("download of ${f.model.name} does not match its hash, deleting it")
+                    std.sys.Fs.remove(part)?
+                    return .Failed
+                }
+                std.sys.Fs.rename(part, std.path.join(p.models(), f.model.file))?
+                log("${f.model.name} is ready")
+                .Done
+            },
         }
-        let _ = f.child.read_stdout_within(mut f.said, 1000000000)?
-        let text = f.said.to_str() ?? ""
-        if !ok || !text.starts_with(f.model.sha256) {
-            log("download of ${f.model.name} does not match its hash, deleting it")
-            std.sys.Fs.remove(part)?
-            return .Failed
-        }
-        std.sys.Fs.rename(part, std.path.join(p.models(), f.model.file))?
-        log("${f.model.name} is ready")
-        .Done
     } catch {
         std.sys.IoError { kind, path } => {
             log("download of ${f.model.name} failed: ${kind.message()} $path")
@@ -195,7 +261,7 @@ pub fn Fetch.step(mut f: Fetch, p: Paths) -> FetchState needs { std.sys.Fs, std.
     }
 }
 
-pub fn Fetch.stop(move f: Fetch) needs { std.sys.Process } {
-    let Fetch { child, .. } = move f
-    child.abort()
+pub fn Fetch.stop(move f: Fetch) needs { std.sys.Fs, std.sys.Process } {
+    let Fetch { phase, .. } = move f
+    drop_phase(move phase)
 }

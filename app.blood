@@ -175,7 +175,7 @@ pub fn App.set_still(mut a: App, still: bool) {
 
 priv fn App.status(a: App) -> str needs { Platform } {
     if a.fetch is .Some(f) {
-        return if f.checking { "Checking" } else { "Downloading ${a.fetch_seen}%" }
+        return if f.is_hashing() { "Checking" } else { "Downloading ${a.fetch_seen}%" }
     }
     match a.phase {
         .Listening | .Ending => "Listening",
@@ -1033,7 +1033,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
         if a.win_ready && (moving || a.win_dirty) { sooner = 0.0 } else if moving { sooner = std.f64.min(sooner, 50.0) }
         if a.win.copied.is_some() { sooner = std.f64.min(sooner, std.f64.max(1.0, a.copied_until - now)) }
     }
-    if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
+    if a.fetch is .Some(f) { sooner = std.f64.min(sooner, if f.is_hashing() { 0.0 } else { 250.0 }) }
     if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait

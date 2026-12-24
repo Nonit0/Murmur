@@ -85,6 +85,40 @@ test "opaque and half-covered pixels blend as CSS does" {
     assert c.px[2] == 0xff000000u32
 }
 
+test "streaming SHA-256 matches known digests across chunk boundaries" {
+    let empty = std.crypto.Sha256.new()
+    assert sha256_hex(empty.finish()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc = std.crypto.Sha256.new()
+    abc.update(std.bytes.of_str("abc"))
+    assert sha256_hex(abc.finish()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let paths = Paths { config: "/mem", data: "/mem", runtime: "/mem" }
+            std.sys.Fs.make_dir_all(paths.models())?
+            let big = Vec.filled<u8>(4500000, 97u8)
+            let expected = std.crypto.Sha256.new()
+            expected.update(big)
+            let digest = sha256_hex(expected.finish())
+            std.sys.Fs.write(std.path.join(paths.models(), "big.bin.part"), big)?
+            let model = Model {
+                id: "big",
+                name: "Big",
+                file: "big.bin",
+                url: "",
+                bytes: 4500000,
+                sha256: move digest,
+                engine: ENGINE_WHISPER,
+            }
+            let f = Fetch.start(paths, model)?
+            assert f.is_hashing()
+            assert f.step(paths) == .Working
+            assert f.step(paths) == .Done
+            f.stop()
+            assert has_model(paths, model)
+        }
+    }
+}
+
 test "a model downloads, passes its hash and is not fetched twice" {
     provide { std.sys.Host } {
         let dir = "/tmp/murmur-test-${std.sys.Clock.wall().ns}"
