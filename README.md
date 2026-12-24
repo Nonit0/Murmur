@@ -8,6 +8,8 @@
 
 Murmur is background dictation for Linux Wayland desktops, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
 
+https://github.com/user-attachments/assets/67ac46af-6a3c-4098-8208-2efe9f5362f8
+
 ![Murmur on Hyprland with Dictionary, History, and Settings side by side and the active recorder below](docs/overview.png)
 
 While you speak, the [recorder](docs/recorder.png) floats at the bottom of the screen. Click the red drop in the tray to open your [dictation history](docs/window.png), dictionary, and settings.
