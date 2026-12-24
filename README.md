@@ -4,7 +4,11 @@ Murmur is background dictation for Hyprland, written in [Blood](https://github.c
 
 ![Murmur window with a crimson audio splatter and recent dictations](docs/window.png)
 
-A small drop sits in the tray. While you speak, a recorder capsule floats at the bottom of the screen. The window holds your history, dictionary, and settings, and you rarely need to open it.
+A small drop sits in the tray. While you speak, a recorder capsule floats at the bottom of the screen.
+
+<img src="docs/recorder.png" alt="Recorder capsule with a cancel button, red sound bars, a timer, and a confirm button" width="541">
+
+The window holds your history, dictionary, and settings, and you rarely need to open it.
 
 Speech recognition runs on your computer. Audio is never written to disk, and neither audio nor text leaves the machine. Murmur uses the network only to download a speech model.
 
@@ -24,8 +28,8 @@ Install the packages on Arch Linux.
 
 Download the Linux build from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest). It is built on Arch Linux and needs the packages above, but not Blood or Clang.
 
-	tar -xzf murmur-v0.1.0-linux-x86_64.tar.gz
-	./murmur-v0.1.0-linux-x86_64/murmur
+	tar -xzf murmur-v0.1.1-linux-x86_64.tar.gz
+	./murmur-v0.1.1-linux-x86_64/murmur
 
 ## Build
 
@@ -56,6 +60,10 @@ Murmur pastes with Shift+Insert. Omarchy sets up Ghostty, foot, and Alacritty fo
 A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Pick another key in Settings if you hold Right Ctrl for other things.
 
 Click the tray drop to open the window. In Dictionary, pair what Murmur hears with what you want it to write.
+
+| Dictionary | Settings |
+|---|---|
+| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, shortcut, cleanup, and history](docs/settings.png) |
 
 The same binary controls a running Murmur.
 
@@ -101,7 +109,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 Blood runs the app: state, drawing, layout, text cleanup, settings, downloads, the control socket, and Hyprland. A thin C layer in `host/` connects the libraries that only offer C interfaces: Wayland, PipeWire, whisper.cpp, FreeType, and D-Bus.
 
-[The visual direction](visual-direction/README.md) defines the design. Render any view to a file to compare it.
+Render any view to a file to check a design change.
 
 	./murmur render history history.png
 
