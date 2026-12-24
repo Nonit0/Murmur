@@ -61,8 +61,9 @@ test "portal path helpers and wire codecs match the XDG GlobalShortcuts specific
     assert portal_sender_token(":1.142") == "1_142"
     assert portal_request_path(":1.142", "tok") == "/org/freedesktop/portal/desktop/request/1_142/tok"
     assert portal_trigger("Control_R") == "Control_R"
+    assert portal_trigger("SUPER + ALT + V") == "LOGO+ALT+v"
 
-    let bind = encode_bind_shortcuts("/org/freedesktop/portal/desktop/session/1_7/s", "F9", "h1")
+    let bind = encode_bind_shortcuts("/org/freedesktop/portal/desktop/session/1_7/s", ShortcutKeys { dictate: "F9", paste: "SUPER + ALT + V" }, "h1")
     let r = std.bytes.Reader.new(bind)
     assert bus_str(mut r) == .Some("/org/freedesktop/portal/desktop/session/1_7/s")
     assert bus_u32(mut r) is .Some(n) && n > 0
@@ -73,15 +74,18 @@ test "portal path helpers and wire codecs match the XDG GlobalShortcuts specific
     assert decode_create_session_response(encode_create_resp(0, sess)) == .Some(sess.clone())
     assert decode_create_session_response(encode_create_resp(1, sess)).is_none()
 
-    assert decode_shortcuts_response(encode_shortcuts_resp(0, [("dictate", "Right Ctrl")])) == .Some(.Some("Right Ctrl"))
-    assert decode_shortcuts_response(encode_shortcuts_resp(0, [])) == .Some(.None)
-    assert decode_shortcuts_response(encode_shortcuts_resp(1, [])).is_none()
+    assert decode_shortcuts_response(encode_shortcuts_resp(0, [("dictate", "Right Ctrl")]), "dictate") == .Some(.Some("Right Ctrl"))
+    assert decode_shortcuts_response(encode_shortcuts_resp(0, [("dictate", "F9"), ("paste-last", "F8")]), "paste-last") == .Some(.Some("F8"))
+    assert decode_shortcuts_response(encode_shortcuts_resp(0, []), "dictate") == .Some(.None)
+    assert decode_shortcuts_response(encode_shortcuts_resp(1, []), "dictate").is_none()
 
-    assert decode_shortcuts_changed(encode_shortcuts_changed_body(sess, [("dictate", "F9")]), sess) == .Some(.Some("F9"))
-    assert decode_shortcuts_changed(encode_shortcuts_changed_body(sess, [("dictate", "F9")]), "/other").is_none()
+    assert decode_shortcuts_changed(encode_shortcuts_changed_body(sess, [("dictate", "F9")]), sess, "dictate") == .Some(.Some("F9"))
+    assert decode_shortcuts_changed(encode_shortcuts_changed_body(sess, [("dictate", "F9")]), "/other", "dictate").is_none()
 
     assert decode_portal_activation("Activated", encode_activation_body(sess, "dictate", 12345), sess) == .Some(.Pressed)
     assert decode_portal_activation("Deactivated", encode_activation_body(sess, "dictate", 12399), sess) == .Some(.Released)
+    assert decode_portal_activation("Activated", encode_activation_body(sess, "paste-last", 12345), sess) == .Some(.PasteLast)
+    assert decode_portal_activation("Deactivated", encode_activation_body(sess, "paste-last", 12345), sess).is_none()
     assert decode_portal_activation("Activated", encode_activation_body(sess, "other", 12345), sess).is_none()
     assert decode_portal_activation("Activated", encode_activation_body("/other", "dictate", 12345), sess).is_none()
 }
@@ -116,7 +120,7 @@ test "portal shortcuts completes handshake, binds asynchronously, and delivers p
         let bus = BusClient.open(move sock, std.sys.Clock.now() + 1000000000, "test portal")
         let ok = false
         if move bus is .Some(b) {
-            let opened = PortalShortcuts.open_on(move b, "F9")
+            let opened = PortalShortcuts.open_on(move b, ShortcutKeys { dictate: "F9", paste: "SUPER + ALT + V" })
             if move opened is .Some(p) {
                 ok = true
                 assert p.can_configure()
@@ -125,7 +129,7 @@ test "portal shortcuts completes handshake, binds asynchronously, and delivers p
                 let w_rb = BusWriter.new()
                 w_rb.put_str(req_bind)
                 let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_RETURN, serial: 7, reply_to: 8, sender: "org.freedesktop.portal.Desktop", sig: "o", body: w_rb.finish() }.encode())
-                let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 8, path: req_bind, iface: "org.freedesktop.portal.Request", member: "Response", sender: "org.freedesktop.portal.Desktop", sig: "ua{sv}", body: encode_shortcuts_resp(0, [("dictate", "F9")]) }.encode())
+                let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 8, path: req_bind, iface: "org.freedesktop.portal.Request", member: "Response", sender: "org.freedesktop.portal.Desktop", sig: "ua{sv}", body: encode_shortcuts_resp(0, [("dictate", "F9"), ("paste-last", "Super+Alt+V")]) }.encode())
                 let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 9, path: "/org/freedesktop/portal/desktop", iface: "org.freedesktop.portal.GlobalShortcuts", member: "Activated", sender: "org.freedesktop.portal.Desktop", sig: "osta{sv}", body: encode_activation_body(sess, "dictate", 100) }.encode())
                 let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 10, path: "/org/freedesktop/portal/desktop", iface: "org.freedesktop.portal.GlobalShortcuts", member: "Deactivated", sender: "org.freedesktop.portal.Desktop", sig: "osta{sv}", body: encode_activation_body(sess, "dictate", 250) }.encode())
                 let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 11, path: "/org/freedesktop/portal/desktop", iface: "org.freedesktop.portal.GlobalShortcuts", member: "ShortcutsChanged", sender: "org.freedesktop.portal.Desktop", sig: "oa(sa{sv})", body: encode_shortcuts_changed_body(sess, [("dictate", "Super+M")]) }.encode())
@@ -133,6 +137,7 @@ test "portal shortcuts completes handshake, binds asynchronously, and delivers p
                 let events = p.pump()
                 assert events == [PortalEvent.TriggerChanged, PortalEvent.Pressed, PortalEvent.Released, PortalEvent.TriggerChanged]
                 assert p.display_shortcut() == "Super+M"
+                assert p.display_paste() == "Configure shortcut"
                 assert p.configure()
 
                 // Closing the session from the desktop marks the portal closed.

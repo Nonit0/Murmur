@@ -276,6 +276,16 @@ test "live: dictation keeps the clipboard until an explicit copy" {
             heard.append_move(listen(mut w, 100.0))
             assert typed(heard) == "Hello world "
             assert a.paste_text() == "original"
+            assert a.command("paste-last") == "ok\n"
+            let again: Vec<[i32; 5]> = []
+            while a.phase is .Typing {
+                a.pump_way(now_ms())
+                a.step_typing()
+                again.append_move(listen(mut w, 3.0))
+            }
+            again.append_move(listen(mut w, 100.0))
+            assert typed(again) == "Hello world "
+            assert a.paste_text() == "original"
             assert a.command("copy-last") == "ok\n"
             assert a.paste_text() == "Hello world"
             assert a.history.is_empty()

@@ -27,6 +27,7 @@ pub enum Target {
     Gpu,
     Mic,
     Shortcut,
+    PasteShortcut,
     CleanUp,
     PreserveClipboard,
     KeepHistory,
@@ -92,6 +93,8 @@ pub struct Scene {
     pub offset: i64
     pub models: Vec<str>
     pub shortcuts: Vec<str>
+    pub paste_shortcut: str
+    pub paste_shortcuts: Vec<str>
 }
 
 /// Sizes for one frame, in device pixels.
@@ -484,7 +487,7 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
 priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
     let x = view.x + m.gutter
     let w = view.w - m.gutter * 2.0
-    let labels: [str; 8] = ["Model", "GPU", "Microphone", "Hold to speak", "Clean up speech", "Keep history", "Preserve clipboard", "Show recording bar"]
+    let labels: [str; 9] = ["Model", "GPU", "Microphone", "Hold to speak", "Paste last", "Clean up speech", "Keep history", "Preserve clipboard", "Show recording bar"]
     let count = labels.len()
     let row = std.f64.clamp(view.h / count.to_f64(), m.e * 1.95, m.e * if m.narrow { 4.4 } else { 3.6 })
     let y = view.y - v.scroll
@@ -496,9 +499,10 @@ priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metric
             1 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.gpu, s.gpus, .Gpu),
             2 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.mic, s.mics, .Mic),
             3 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.shortcut, s.shortcuts, .Shortcut),
-            4 => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, .CleanUp),
-            5 => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, .KeepHistory),
-            6 => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, .PreserveClipboard),
+            4 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.paste_shortcut, s.paste_shortcuts, .PasteShortcut),
+            5 => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, .CleanUp),
+            6 => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, .KeepHistory),
+            7 => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, .PreserveClipboard),
             _ => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, .ShowRecordingBar),
         }
         if i + 1 < count { c.fill(Rect { x, y: y + row - m.px, w, h: m.px }.snap(), 0.0, 0x311c23ffu32) }
@@ -546,6 +550,7 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
         .Model => s.models.clone(),
         .Gpu => s.gpus.clone(),
         .Mic => s.mics.clone(),
+        .PasteShortcut => s.paste_shortcuts.clone(),
         _ => s.shortcuts.clone(),
     }
     if options.is_empty() { return }
@@ -553,6 +558,7 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
         .Model => s.model.clone(),
         .Gpu => s.gpu.clone(),
         .Mic => s.mic.clone(),
+        .PasteShortcut => s.paste_shortcut.clone(),
         _ => s.shortcut.clone(),
     }
     let t = mono(m.e * 0.94)

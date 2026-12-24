@@ -1,12 +1,12 @@
-/// Drives failed dictations through the app, with a socket pair for a compositor and no speech worker.
+/// Drives retries and pastes through the app, with a socket pair for a compositor and no speech worker.
 namespace murmur
 
-priv bundle RetryTest = { Platform, std.test.Asserts }
+priv bundle DictationTest = { Platform, std.test.Asserts }
 
 priv linear struct Rig { a: App, peer: std.os.Fd, jobs: std.sync.Receiver<SpeechJob> }
 
 /// An empty file of the right length passes for the model.
-priv fn place_model(paths: Paths, model: Model) needs { RetryTest } fails { std.sys.IoError } {
+priv fn place_model(paths: Paths, model: Model) needs { DictationTest } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(paths.models())?
     let file = std.sys.Fs.open(std.path.join(paths.models(), model.file), .ReadWriteCreate)?
     let sized = try WayOs.ftruncate(file.borrow().raw_fd(), model.bytes.to_i64())
@@ -14,7 +14,7 @@ priv fn place_model(paths: Paths, model: Model) needs { RetryTest } fails { std.
     assert sized.is_ok()
 }
 
-priv fn Rig.open(root: str) -> Option<Rig> needs { RetryTest } fails { std.sys.IoError } {
+priv fn Rig.open(root: str) -> Option<Rig> needs { DictationTest } fails { std.sys.IoError } {
     let paths = Paths { config: root.clone(), data: root.clone(), runtime: root.clone() }
     let model = model_by_id("parakeet")
     place_model(paths, model)?
@@ -41,7 +41,7 @@ priv fn Rig.open(root: str) -> Option<Rig> needs { RetryTest } fails { std.sys.I
     }
 }
 
-priv fn Rig.close(move r: Rig) needs { RetryTest } {
+priv fn Rig.close(move r: Rig) needs { DictationTest } {
     let Rig { a, peer, jobs } = move r
     a.finish()
     std.sync.Receiver.release(move jobs)
@@ -49,7 +49,7 @@ priv fn Rig.close(move r: Rig) needs { RetryTest } {
 }
 
 /// Takes what the app sent to the speech worker. Answers the sample count of each run.
-priv fn Rig.sent(r: Rig) -> Vec<u64> needs { RetryTest } {
+priv fn Rig.sent(r: Rig) -> Vec<u64> needs { DictationTest } {
     let runs: Vec<u64> = []
     while r.jobs.try_recv() is .Ok(job) {
         match move job {
@@ -64,16 +64,16 @@ priv fn Rig.sent(r: Rig) -> Vec<u64> needs { RetryTest } {
 }
 
 /// Two seconds of a tone at `peak`, already handed to the engine.
-priv fn Rig.dictate(mut r: Rig, peak: f32) needs { RetryTest } {
+priv fn Rig.dictate(mut r: Rig, peak: f32) needs { DictationTest } {
     r.a.pcm = []
     for i in 0..32000 { r.a.pcm.push(if i % 40 < 20 { peak } else { -peak }) }
     r.a.phase = .Ending
     r.a.transcribe()
 }
 
-priv fn Rig.fail_run(mut r: Rig) needs { RetryTest } { r.a.on_speech_event(.RunFailed { job: r.a.job, ms: 1 }) }
+priv fn Rig.fail_run(mut r: Rig) needs { DictationTest } { r.a.on_speech_event(.RunFailed { job: r.a.job, ms: 1 }) }
 
-priv fn retry_story(root: str) needs { RetryTest } fails { std.sys.IoError } {
+priv fn retry_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false
         return
@@ -110,7 +110,7 @@ priv fn retry_story(root: str) needs { RetryTest } fails { std.sys.IoError } {
     r.close()
 }
 
-priv fn loss_story(root: str) needs { RetryTest } fails { std.sys.IoError } {
+priv fn loss_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false
         return
@@ -147,11 +147,76 @@ priv fn loss_story(root: str) needs { RetryTest } fails { std.sys.IoError } {
     r.close()
 }
 
+priv fn paste_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen(std.path.join(root, ".socket.sock"), 8)?
+    let opened: Option<Option<Rig>> = try Rig.open(root)
+    let rig: Option<Rig> = match move opened {
+        .Some(found) => move found,
+        .None => .None,
+    }
+    let .Some(r) = move rig else {
+        assert false
+        std.sys.Net.close(move listener)?
+        return
+    }
+    assert r.a.command("paste-last") == "error: no recent dictation\n"
+    r.a.history.push(Entry { at: 1, text: "from history" })
+    assert r.a.last_text() == "from history"
+    r.dictate(0.1)
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+    assert r.a.command("paste-last") == "error: busy\n"
+    r.a.cancel()
+
+    // A later dictation without speech leaves the last one in place.
+    r.dictate(0.0001)
+    assert r.a.last_text() == "Hello"
+
+    // Nothing is typed until Hyprland says the shortcut keys are up.
+    r.a.hypr = .Some(root.clone())
+    let queries = scope {
+        let hyprland = fork { answer_key_queries(listener) }
+        r.a.on_event([EV_SHORTCUT, 2, 1, 0, 0])
+        assert r.a.keys_deadline > 0.0
+        for _ in 0..2 {
+            r.a.step_typing()
+            assert r.a.phase is .Typing
+            assert r.a.keys_deadline > 0.0
+        }
+        r.a.step_typing()
+        std.tasks.Task.join_ok(move hyprland)
+    }
+    std.sys.Net.close(move listener) ?? ()
+    r.a.hypr = .None
+    assert queries == 3
+    assert r.a.keys_deadline == 0.0
+    assert r.a.phase is .Typing
+    r.a.cancel()
+    r.a.forget()
+    assert r.a.command("paste-last") == "error: no recent dictation\n"
+    r.close()
+}
+
+/// Plays Hyprland for one Escape bind and three key queries, with the keys up on the last. Answers the queries seen.
+priv fn answer_key_queries(listener: std.os.Fd) -> u64 needs { std.sys.Unix, std.sys.Net } {
+    let seen: u64 = 0
+    for _ in 0..4 {
+        let conn = try std.sys.Unix.accept(listener)
+        let .Ok(fd) = move conn else { return seen }
+        let got = std.bytes.Bytes.new()
+        while ((try std.sys.Net.recv_upto(fd, mut got, 65536)).ok() ?? 0) > 0 {}
+        let query = (got.to_str() ?? "").contains("is_key_down")
+        if query { seen += 1 }
+        std.sys.Net.send(fd, std.bytes.of_str(if query && seen < 3 { "error: held" } else { "ok" })) ?? ()
+        std.sys.Net.close(move fd) ?? ()
+    }
+    seen
+}
+
 test "a failed dictation is kept until a retry succeeds" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
             provide { std.sys.Env.Empty } {
-                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-retry")?
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try retry_story(dir.path())
                 dir.close()?
                 ran?
@@ -164,8 +229,21 @@ test "a lost model or microphone keeps finished speech, and clear drops it" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
             provide { std.sys.Env.Empty } {
-                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-retry")?
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try loss_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "paste-last types the latest dictation once the keys are up" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try paste_story(dir.path())
                 dir.close()?
                 ran?
             }

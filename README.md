@@ -54,10 +54,11 @@ To start it with Hyprland, add this line to `~/.config/hypr/hyprland.lua` with t
 1. Hold Right Ctrl and speak.
 2. Release the key. Murmur types the text into the focused app.
 3. Press Escape to cancel.
+4. Press Super+Alt+V to type your last dictation again.
 
 The first run downloads a speech model. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
 
-A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. You can pick another key under **Hold to speak** in Settings.
+A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
 
 Click the tray drop to open the window. In Dictionary, pair what Murmur hears with what you want it to write.
 
@@ -74,7 +75,7 @@ If you switch windows on Hyprland after you release the key, Murmur stops typing
 
 If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
 
-Run `murmur status` to see the loaded model and device, and `murmur help` for every command. If your desktop has no global shortcuts, bind a key to `murmur toggle`.
+Run `murmur status` to see the loaded model and device, and `murmur help` for every command. If your desktop has no global shortcuts, bind keys to `murmur toggle` and `murmur paste-last`.
 
 ## Models
 

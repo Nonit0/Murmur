@@ -45,6 +45,7 @@ test "settings survive a round trip and an older file" {
     assert back == s
     let old = std.json.decode<Settings>("{\"shortcut\":\"F9\"}")?
     assert old.shortcut == "F9"
+    assert old.paste_shortcut == "SUPER + ALT + V"
     assert old.model == "whisper-large-v3"
     assert old.gpu == "auto"
     assert old.mic == "auto"
@@ -466,6 +467,10 @@ test "dictation cannot type control keys from dictionary replacements" {
 test "unbinding the dictation key leaves cancellation available" {
     assert !release_hold_lua().contains("murmur_escape")
     assert unbind_lua().contains("murmur_escape")
+    assert unbind_lua().contains(paste_lua(""))
+    assert paste_lua("SUPER + ALT + V").contains("hl.bind(\"SUPER + ALT + V\", hl.dsp.global(\"murmur:paste-last\")")
+    assert !paste_lua("").contains("hl.bind")
+    assert shortcut_name("") == "Off"
     assert bind_lua("Control_R").contains(release_hold_lua())
     assert hold_lua("Control_R", true) == bind_lua("Control_R")
     assert hold_lua("Alt_R", false) == bind_lua("Alt_R")

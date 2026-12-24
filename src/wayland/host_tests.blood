@@ -452,15 +452,16 @@ test "Hyprland shortcuts register under murmur and report press and release" {
             if q.id != s.id_of("hyprland_global_shortcuts_manager_v1") { continue }
             let at: u64 = 4
             let name = wl_str(q.data, mut at) ?? ""
-            assert name == if ids.is_empty() { "dictate" } else { "cancel" }
+            assert name == ["dictate", "cancel", "paste-last"][ids.len()]
             assert (wl_str(q.data, mut at) ?? "") == "murmur"
             ids.push(wl_u32(q.data, 0))
         }
-        assert ids.len() == 2
+        assert ids.len() == 3
         send(s.peer, ids[0], 0, [0, 0, 0])
         send(s.peer, ids[0], 1, [0, 0, 0])
         send(s.peer, ids[1], 0, [0, 0, 0])
-        assert s.w.pump(0.0) == [[EV_SHORTCUT, 0, 1, 0, 0], [EV_SHORTCUT, 0, 0, 0, 0], [EV_SHORTCUT, 1, 1, 0, 0]]
+        send(s.peer, ids[2], 0, [0, 0, 0])
+        assert s.w.pump(0.0) == [[EV_SHORTCUT, 0, 1, 0, 0], [EV_SHORTCUT, 0, 0, 0, 0], [EV_SHORTCUT, 1, 1, 0, 0], [EV_SHORTCUT, 2, 1, 0, 0]]
         s.close()
     }
 }

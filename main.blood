@@ -25,7 +25,8 @@ priv fn usage() -> str {
       murmur retry      Transcribe the last failed dictation again
       murmur open       Start if needed and open the window
       murmur show       Open the window
-      murmur copy-last  Copy the latest dictation from this session
+      murmur paste-last Type the latest dictation into the focused app
+      murmur copy-last  Copy the latest dictation
       murmur hide       Close the window
       murmur status     Print what it is doing
       murmur clear      Delete the history and any audio kept for a retry
@@ -404,7 +405,7 @@ priv fn run(args: [str]) -> u8 needs { Platform } {
         return background(move paths, false)
     }
     if verb == "render" && args.len() >= 3 { return render_command(args) }
-    let known: Vec<str> = ["start", "stop", "toggle", "cancel", "retry", "show", "copy-last", "hide", "status", "clear", "quit"]
+    let known: Vec<str> = ["start", "stop", "toggle", "cancel", "retry", "show", "paste-last", "copy-last", "hide", "status", "clear", "quit"]
     if args.len() != 1 || !known.contains(verb) {
         std.sys.Stdio.write_out(usage()) ?? ()
         return if verb == "help" || verb == "--help" || verb == "-h" { 0u8 } else { 2u8 }

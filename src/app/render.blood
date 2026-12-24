@@ -50,6 +50,8 @@ pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error,
         offset: 0,
         models: ["Whisper large-v3", "Parakeet", "Whisper small"],
         shortcuts: ["Right Ctrl", "Shift"],
+        paste_shortcut: "Super+Alt+V",
+        paste_shortcuts: ["Super+Alt+V", "Super+Shift+V", "Alt+Shift+V", "Off"],
     }
     let c = Canvas.new(0, 0)
     if job.view == "recorder" || job.view == "thinking" || job.view == "notice" {

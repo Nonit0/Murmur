@@ -1028,13 +1028,13 @@ priv fn Wayland.repeat_due(mut w: Wayland) {
     w.repeat = .Some(Repeat { code: r.code, at: r.at + (missed + 1.0) * gap })
 }
 
-/// Registers murmur:dictate and murmur:cancel with Hyprland. Returns false elsewhere.
+/// Registers murmur:dictate, murmur:cancel, and murmur:paste-last with Hyprland. Returns false elsewhere.
 pub fn Wayland.shortcuts_register(mut w: Wayland) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
     if w.closed || w.globals.shortcuts == 0 { return false }
     if w.shortcuts_ready { return true }
-    let ids: [str; 2] = ["dictate", "cancel"]
-    let what: [str; 2] = ["Hold to dictate", "Cancel dictation"]
-    for i in 0..2 {
+    let ids: [str; 3] = ["dictate", "cancel", "paste-last"]
+    let what: [str; 3] = ["Hold to dictate", "Cancel dictation", "Paste the last dictation"]
+    for i in 0..3 {
         let id = w.new_id(.Shortcut { index: i.to_i32() })
         let m = WlMsg.new(w.globals.shortcuts, SHORTCUTS_REGISTER.to_u16())
         m.put_u32(id)

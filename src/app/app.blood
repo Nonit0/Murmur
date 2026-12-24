@@ -11,6 +11,8 @@ priv const DEAF_MS: f64 = 1500.0
 priv const NOTICE_MS: f64 = 2100.0
 priv const RETRY_NOTICE_MS: f64 = 6000.0
 priv const FOCUS_RETURN_MS: f64 = 300.0
+/// How long pasting waits for the shortcut keys to come up.
+priv const KEYS_UP_MS: f64 = 3000.0
 priv const SPEECH_PEAK: f64 = 0.003
 priv const OPEN_MS: f64 = 350.0
 priv const CLOSE_MS: f64 = 200.0
@@ -81,6 +83,10 @@ pub linear struct App {
     /// Focus moves before this time come from closing our own window.
     focus_settled: f64
     pasting: bool
+    /// The text came from a shortcut or command whose keys may still be down.
+    wait_for_keys: bool
+    /// Typing gives up at this time while keys stay down. Zero once typing has begun.
+    keys_deadline: f64
 
     capsule: Capsule
     rec_open: bool
@@ -181,6 +187,8 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         focus_changed: false,
         focus_settled: 0.0,
         pasting: false,
+        wait_for_keys: false,
+        keys_deadline: 0.0,
         capsule: Capsule {},
         rec_open: false,
         rec_ready: false,
@@ -314,7 +322,7 @@ pub fn App.pump_tray(mut a: App) -> bool needs { Platform } {
 
 pub fn App.start_portal_shortcuts(mut a: App) -> bool needs { Platform } {
     if a.omarchy { return true }
-    let started = PortalShortcuts.start(a.settings.shortcut)
+    let started = PortalShortcuts.start(ShortcutKeys { dictate: a.settings.shortcut.clone(), paste: a.settings.paste_shortcut.clone() })
     if move started is .Some(p) {
         a.replace_portal(.Some(move p))
         return true
@@ -369,6 +377,7 @@ pub fn App.pump_portal(mut a: App) -> bool needs { Platform } {
         match ev {
             .Pressed => a.on_event([EV_SHORTCUT, 0, 1, 0, 0]),
             .Released => a.on_event([EV_SHORTCUT, 0, 0, 0, 0]),
+            .PasteLast => a.on_event([EV_SHORTCUT, 2, 1, 0, 0]),
             .TriggerChanged => {
                 a.win_dirty = true
                 a.tell_tray()
@@ -429,6 +438,9 @@ pub fn App.bind(mut a: App) needs { Platform } {
     if hypr_eval(dir, hold_lua(a.settings.shortcut, managed)) {
         log("hold ${shortcut_name(a.settings.shortcut)} to dictate")
     }
+    if hypr_eval(dir, paste_lua(a.settings.paste_shortcut)) && !a.settings.paste_shortcut.is_empty() {
+        log("press ${shortcut_name(a.settings.paste_shortcut)} to paste the last dictation")
+    }
     a.win_dirty = true
     a.tell_tray()
 }
@@ -460,6 +472,10 @@ priv fn App.status(a: App) -> str needs { Platform } {
 
 priv fn App.shortcut_label(a: App) -> str {
     if a.portal is .Some(p) { p.display_shortcut() } else { shortcut_name(a.settings.shortcut) }
+}
+
+priv fn App.paste_label(a: App) -> str {
+    if a.portal is .Some(p) && !a.settings.paste_shortcut.is_empty() { p.display_paste() } else { shortcut_name(a.settings.paste_shortcut) }
 }
 
 /// The tray's hover text.
@@ -589,7 +605,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     a.began = now_ms()
     a.level = 0.0
     a.pcm.clear()
-    a.said = ""
+    a.wait_for_keys = false
     a.start_capsule(trigger, Capsule { still: a.still })
     a.escape(true)
     a.load_engine()
@@ -598,18 +614,44 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     "ok\n"
 }
 
+/// Gives focus back to the app that receives the text, and waits for the keys that asked for it.
+priv fn App.begin_without_mic(mut a: App) needs { Platform } {
+    a.ended = now_ms()
+    if a.win_open && a.win_focused {
+        a.drop_window()
+        a.focus_settled = a.ended + FOCUS_RETURN_MS
+    }
+    a.focus_changed = false
+    a.wait_for_keys = true
+}
+
+/// The latest dictation, from this session or from history.
+pub fn App.last_text(a: App) -> str {
+    if !a.said.is_empty() || a.history.is_empty() { a.said.clone() } else { a.history[0].text.clone() }
+}
+
+/// Types the last dictation into the focused app.
+priv fn App.paste_last(mut a: App) -> str needs { Platform } {
+    if !(a.phase is .Idle) { return "error: busy\n" }
+    let text = a.last_text()
+    if text.is_empty() {
+        a.notice("No recent dictation")
+        return "error: no recent dictation\n"
+    }
+    debug("pasting the last dictation")
+    a.said = move text
+    a.begin_without_mic()
+    a.escape(true)
+    a.type_said()
+    "ok\n"
+}
+
 /// Transcribes the last failed dictation again with the current model and settings.
 priv fn App.retry(mut a: App, trigger: Trigger) -> str needs { Platform } {
     if a.failed.is_empty() { return "error: nothing to retry\n" }
     if a.blocker() is .Some(why) { return "error: $why\n" }
     log("retrying ${a.failed.len() / RATE} s of audio")
-    let now = now_ms()
-    if a.win_open && a.win_focused {
-        a.drop_window()
-        a.focus_settled = now + FOCUS_RETURN_MS
-    }
-    a.focus_changed = false
-    a.ended = now
+    a.begin_without_mic()
     a.pcm = a.failed.clone()
     a.start_capsule(trigger, Capsule { ms: a.pcm.len().to_f64() * 1000.0 / RATE.to_f64(), thinking: true, still: a.still })
     a.escape(true)
@@ -664,6 +706,7 @@ priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
 /// Back to idle, with Escape returned to the user.
 priv fn App.settle(mut a: App) needs { Platform } {
     a.phase = .Idle
+    a.keys_deadline = 0.0
     a.escape(false)
     if a.reload_pending { a.reload_engine() }
     a.engine_used = now_ms()
@@ -804,14 +847,36 @@ pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
         a.prevent_insertion()
         return
     }
+    a.type_said()
+}
+
+/// Sends the last dictation to the focused app, now or once the keys are up.
+priv fn App.type_said(mut a: App) needs { Platform } {
     a.phase = .Typing
-    a.pasting = !a.settings.preserve_clipboard && a.copy_text("$text ") && a.way.type_paste()
+    if a.wait_for_keys && a.hypr.is_some() { a.keys_deadline = now_ms() + KEYS_UP_MS } else { a.start_typing() }
+}
+
+priv fn App.start_typing(mut a: App) needs { Platform } {
+    a.keys_deadline = 0.0
+    let text = "${a.said} "
+    a.pasting = !a.settings.preserve_clipboard && a.copy_text(text) && a.way.type_paste()
     if a.pasting { return }
     let keys: Vec<u32> = []
-    for c: u32 in "$text ".chars() { keys.push(c) }
+    for c: u32 in text.chars() { keys.push(c) }
     if !a.way.type_start(keys) {
         log("this desktop has no virtual keyboard")
-        a.offer_copy(text)
+        a.offer_copy(a.said.clone())
+    }
+}
+
+/// Begins typing once the shortcut keys are up, or gives up when they stay down.
+priv fn App.await_keys(mut a: App) needs { Platform } {
+    let held = if a.hypr is .Some(dir) { keys_held(dir) } else { false }
+    if !held {
+        a.start_typing()
+    } else if now_ms() >= a.keys_deadline {
+        a.settle()
+        a.notice("Keys are still down. Use copy-last")
     }
 }
 
@@ -831,6 +896,10 @@ priv fn App.prevent_insertion(mut a: App) needs { Platform } {
 
 /// Moves the text along, and finishes the dictation once the app has all of it.
 pub fn App.step_typing(mut a: App) needs { Platform } {
+    if a.keys_deadline > 0.0 {
+        a.await_keys()
+        return
+    }
     if a.way.type_step() { return }
     let how = if a.pasting { "pasted" } else { "typed" }
     log("$how ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
@@ -981,9 +1050,11 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     let names: Vec<str> = []
     for m in models() { names.push(m.name.clone()) }
     let keys: Vec<str> = []
+    let paste_keys: Vec<str> = []
     let portal_configure = if a.portal is .Some(p) { p.can_configure() } else { false }
     if !portal_configure {
         for c in shortcut_choices() { keys.push(c.1.clone()) }
+        for c in paste_choices() { paste_keys.push(c.1.clone()) }
     }
     let devices: Vec<str> = []
     let selected = if a.gpus.is_empty() { "Detecting" } else { gpu_name(a.gpus, a.settings.gpu) }
@@ -1022,6 +1093,8 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
         offset: std.sys.Clock.zone_offset(wall) ?? 0,
         models: move names,
         shortcuts: move keys,
+        paste_shortcut: a.paste_label(),
+        paste_shortcuts: move paste_keys,
     }
 }
 
@@ -1102,7 +1175,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
                 a.win.menu = what
             }
         },
-        .Shortcut => {
+        .Shortcut | .PasteShortcut => {
             if a.configure_portal_shortcuts() { return }
             if menu != what { a.win.menu = what }
         },
@@ -1183,17 +1256,21 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         a.settings.mic = a.mics[i].id.clone()
         log("microphone set to ${a.mics[i].name}")
     } else {
-        let keys = shortcut_choices()
-        if i >= keys.len() { return }
-        a.settings.shortcut = keys[i].0.clone()
-        if a.portal.is_some() {
-            if !a.start_portal_shortcuts() { a.drop_portal() }
-        } else {
-            a.bind()
-        }
+        a.choose_keys(menu is .PasteShortcut, i)
     }
     save_settings(a.paths, a.settings)
     a.tell_tray()
+}
+
+priv fn App.choose_keys(mut a: App, pastes: bool, i: u64) needs { Platform } {
+    let keys = if pastes { paste_choices() } else { shortcut_choices() }
+    if i >= keys.len() { return }
+    if pastes { a.settings.paste_shortcut = keys[i].0.clone() } else { a.settings.shortcut = keys[i].0.clone() }
+    if a.portal.is_none() {
+        a.bind()
+    } else if !a.start_portal_shortcuts() {
+        a.drop_portal()
+    }
 }
 
 /// A resize edge under the pointer: 1 top, 2 bottom, 4 left, 8 right.
@@ -1418,6 +1495,8 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
         EV_SHORTCUT => {
             if e[1] == 1 {
                 if e[2] == 1 { a.cancel() }
+            } else if e[1] == 2 {
+                if e[2] == 1 { let _ = a.paste_last() }
             } else if e[2] == 1 {
                 // Pressing the key also ends a dictation that began with a click.
                 if a.phase is .Listening && !a.held { a.accept() } else { let _ = a.listen(.Hold) }
@@ -1461,7 +1540,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     let wait: Option<f64> = .None
     let sooner: f64 = 1.0e12
     if a.phase is .Listening | .Ending { sooner = 16.0 }
-    if a.phase is .Typing { sooner = 3.0 }
+    if a.phase is .Typing { sooner = if a.keys_deadline > 0.0 { 20.0 } else { 3.0 } }
     if a.rec_open {
         let due = if a.rec_ready { std.f64.max(0.0, a.rec_drawn + FRAME_MS - now) } else { 50.0 }
         sooner = std.f64.min(sooner, due)
@@ -1491,9 +1570,10 @@ pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
         "hide" => a.hide_window(),
         "quit" => a.quit = true,
         "clear" => a.forget(),
+        "paste-last" => return a.paste_last(),
         "copy-last" => {
-            if a.said.is_empty() { return "error: no recent dictation\n" }
-            let text = a.said.clone()
+            let text = a.last_text()
+            if text.is_empty() { return "error: no recent dictation\n" }
             if !a.copy_text(text) { return "error: clipboard unavailable\n" }
         },
         "status" => {
