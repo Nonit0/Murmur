@@ -6,7 +6,7 @@ pub bundle SpeechPlatform = { SpeechHost, std.sys.Stdio, std.sys.Clock, std.sys.
 
 /// What the worker reports. `gpu` is an index into the last `Gpus` list, or -1 for the CPU.
 pub enum SpeechEvent {
-    Gpus { list: Vec<Gpu> }
+    Gpus { list: Vec<Gpu>, most_free: u64 }
     Loaded { request: i32, ms: i32, gpu: i32 }
     LoadFailed { request: i32 }
     Text { job: i32, ms: i32, text: str }
@@ -248,7 +248,11 @@ priv fn serve_speech(jobs: std.sync.Receiver<SpeechJob>, port: SpeechPort) needs
         if port.verbose { log("found ${c.name} at ${c.id}") }
         list.push(Gpu { id: c.id.clone(), name: c.name.clone() })
     }
-    port.tell(.Gpus { list: move list })
+    let most_free: u64 = 0
+    if cuda is .Some(api) {
+        for card in cards { most_free = std.num.max(most_free, api.free_memory(card)) }
+    }
+    port.tell(.Gpus { list: move list, most_free })
     let w = SpeechWorker { cuda, cards: move cards, wanted: .None, loaded: .None, engine: .None, gpu: -1 }
     loop {
         let got = try jobs.recv()

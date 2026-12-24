@@ -17,11 +17,14 @@ priv fn usage() -> str {
 
     Usage:
       murmur            Start in the tray, or open the window when it already runs
+      murmur daemon     Run the background service
       murmur start      Begin dictation
       murmur stop       Finish dictation and type the text
       murmur toggle     Begin or finish
       murmur cancel     Drop the current dictation
+      murmur open       Start if needed and open the window
       murmur show       Open the window
+      murmur copy-last  Copy the latest dictation from this session
       murmur hide       Close the window
       murmur status     Print what it is doing
       murmur clear      Delete the history
@@ -132,7 +135,6 @@ priv fn serve(move a: App, watcher: std.sys.SignalWatcher) needs { Platform } fa
         let listener = fork { run_audio_worker(audio_jobs) }
         let speech_jobs = a.speech_jobs()
         let speaker = fork { run_speech_worker(speech_jobs) }
-        if a.need_model() { a.load_engine() }
         a.tell_tray()
         let result = try run_loop(mut a, watcher, control, hypr)
         a.finish()
@@ -266,8 +268,10 @@ priv fn handle_poll_event(
             if !open {
                 log("Hyprland closed its event stream")
                 if hypr is .Some(fd) { std.sys.Poll.deregister(mut p, fd.borrow().raw_fd())? }
-            } else if says_reload(text.to_str() ?? "") {
-                a.bind()
+            } else {
+                let events = text.to_str() ?? ""
+                if events.contains("activewindowv2>>") { a.focus_moved() }
+                if says_reload(events) { a.bind() }
             }
         },
         T_CLIPBOARD => {
@@ -333,10 +337,10 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
 
 /// Runs until told to quit. The watcher opens before any thread starts, because a signal that
 /// reaches a thread without it ends the process and leaves the shortcut behind in Hyprland.
-priv fn background(move paths: Paths) -> u8 needs { Platform } {
+priv fn background(move paths: Paths, show: bool) -> u8 needs { Platform } {
     try {
         let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
-        let code = daemon(move paths, watcher)
+        let code = daemon(move paths, watcher, show)
         watcher.close()?
         code
     } catch {
@@ -347,7 +351,7 @@ priv fn background(move paths: Paths) -> u8 needs { Platform } {
     }
 }
 
-priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { Platform } {
+priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher, show: bool) -> u8 needs { Platform } {
     let .Some(way) = Wayland.open() else { return 1u8 }
     let verbose = std.sys.Env.var("MURMUR_DEBUG").is_some()
     let speech_res = try Speech.start(verbose)
@@ -368,6 +372,7 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { 
         } else if !a.start_portal_shortcuts() {
             log("no Hyprland or GlobalShortcuts portal here, bind a key to `murmur toggle`")
         }
+        if show { a.show_window() }
         let served = try serve(move a, watcher)
         served?
         log("bye")
@@ -387,19 +392,29 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { 
 
 priv fn run(args: [str]) -> u8 needs { Platform } {
     let paths = Paths.find()
-    if args.is_empty() {
+    if args.is_empty() || (args.len() == 1 && args[0] == "open") {
         if send_command(paths, "show").is_some() { return 0u8 }
-        return background(move paths)
+        return background(move paths, !args.is_empty())
     }
     let verb = args[0]
+    if verb == "daemon" && args.len() == 1 {
+        if send_command(paths, "status").is_some() { return 0u8 }
+        if (std.sys.Fs.exists(std.path.join(paths.config, "omarchy")) ?? false) && !omarchy_selected() { return 0u8 }
+        return background(move paths, false)
+    }
     if verb == "render" && args.len() >= 3 { return render_command(args) }
-    let known: Vec<str> = ["start", "stop", "toggle", "cancel", "show", "hide", "status", "clear", "quit"]
+    let known: Vec<str> = ["start", "stop", "toggle", "cancel", "show", "copy-last", "hide", "status", "clear", "quit"]
     if args.len() != 1 || !known.contains(verb) {
         std.sys.Stdio.write_out(usage()) ?? ()
         return if verb == "help" || verb == "--help" || verb == "-h" { 0u8 } else { 2u8 }
     }
     let .Some(reply) = send_command(paths, verb) else {
+        if verb == "stop" { return 0u8 }
         log("not running")
+        return 1u8
+    }
+    if reply.starts_with("error: ") {
+        log(reply.trim())
         return 1u8
     }
     if reply != "ok\n" { std.sys.Stdio.write_out(reply) ?? () }

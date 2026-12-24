@@ -110,3 +110,37 @@ test "live engine loads, transcribes, cancels, switches and recovers" {
         checked?
     } }
 }
+
+priv fn time_cpu(mut s: Speech, dir: str) needs { LiveSpeech, std.test.Asserts } fails { std.sys.IoError } {
+    let seen: Vec<SpeechEvent> = []
+    assert next_event(mut s, mut seen)? is .Some(.Gpus { .. })
+    let pcm = hum()
+    for m in models() {
+        let path = std.path.join(dir, m.file)
+        if !(std.sys.Fs.exists(path)?) { continue }
+        let request = s.load(path, m.engine, "cpu")
+        assert loads(next_event(mut s, mut seen)?, request, false)
+        for job in 1..4 {
+            assert s.run(pcm, "", "en", job.to_i32())
+            assert next_event(mut s, mut seen)? is .Some(.Text { .. })
+        }
+    }
+}
+
+test "live CPU timing on the engine warm-up input" {
+    provide { std.Unsafe } { provide { CudaOs, ParakeetCudaOs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        assert hum().len() == 3 * SAMPLE_RATE
+        let .Some(dir) = std.sys.Env.var_non_empty("MURMUR_TEST_CPU_MODELS") else { return }
+        let s = Speech.start(true)?
+        let jobs = s.jobs()
+        let result = scope {
+            let worker = fork { run_speech_worker(jobs) }
+            let checked = try time_cpu(mut s, dir)
+            s.close()
+            std.tasks.Task.join_ok(move worker)
+            checked
+        }
+        std.sync.Receiver.release(move jobs)
+        result?
+    } }
+}

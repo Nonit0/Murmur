@@ -1,0 +1,47 @@
+#!/bin/bash
+# omarchy:summary=Select Murmur for Omarchy dictation
+set -euo pipefail
+
+root=${XDG_CONFIG_HOME:-$HOME/.config}
+marker="$root/murmur/omarchy"
+previous=$(omarchy-default-dictation 2>/dev/null || true)
+active=false
+systemctl --user is-active --quiet murmur.service && active=true
+enabled=false
+systemctl --user is-enabled --quiet murmur.service && enabled=true
+had_marker=false
+[[ -e $marker ]] && had_marker=true
+
+rollback() {
+  trap - ERR
+  if ! "$active"; then systemctl --user stop murmur.service || true; fi
+  if ! "$enabled"; then systemctl --user disable murmur.service || true; fi
+  if ! "$had_marker"; then rm -f -- "$marker"; fi
+  if [[ $(omarchy-default-dictation 2>/dev/null || true) == murmur ]]; then
+    if [[ -n $previous ]]; then
+      omarchy-dictation-use "$previous"
+    else
+      rm -f -- "$root/omarchy/defaults/dictation"
+    fi
+    omarchy-restart-hyprctl
+  fi
+}
+
+mkdir -p "$root/murmur"
+systemctl --user daemon-reload
+omarchy-dictation-use murmur
+trap rollback ERR
+touch "$marker"
+systemctl --user enable --now murmur.service
+omarchy-restart-hyprctl
+for ((i = 0; i < 100; i++)); do
+  if status=$(murmur status 2>/dev/null) && [[ $status != "Detecting hardware"* ]]; then
+    echo "Murmur: $status"
+    echo "Hold Right Alt or toggle with Alt+Space. Run murmur status to check model progress."
+    exit 0
+  fi
+  sleep 0.05
+done
+echo "Murmur did not start. Check journalctl --user -u murmur.service." >&2
+rollback
+exit 1

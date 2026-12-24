@@ -435,3 +435,13 @@ pub fn download_model(
         },
     }
 }
+
+pub fn first_model(p: Paths, most_free: u64) -> str needs { std.sys.Fs } {
+    let large = model_by_id("whisper-large-v3")
+    let recommended = if most_free >= memory_needed(large.bytes) { large.id.clone() } else { "parakeet" }
+    if has_model(p, model_by_id(recommended)) { return recommended }
+    for m in models() {
+        if has_model(p, m) { return m.id.clone() }
+    }
+    recommended
+}

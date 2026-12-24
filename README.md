@@ -14,18 +14,33 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 - An NVIDIA GPU driver (compute capability 7.5 or newer) for GPU acceleration, or CPU fallback. No CUDA toolkit is needed.
 - [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer, to build from source
 
-Install the build toolchain on Arch Linux.
-
-	sudo pacman -S clang pipewire
-
 ## Install
 
-Download the Linux build from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest). It links only `libc.so.6` and needs no extra libraries or helper tools.
+Download the Linux archive from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest). Extract it and run the enclosed `murmur` binary. It links only `libc.so.6`.
 
-	tar -xzf murmur-v0.2.0-linux-x86_64.tar.gz
-	./murmur-v0.2.0-linux-x86_64/murmur
+### Omarchy and Arch Linux
 
-## Build
+The following steps use the 0.3 source tree. Install the build tools and Blood first.
+
+	sudo pacman -S --needed base-devel clang pipewire
+	export PATH="$HOME/.blood/bin:$PATH"
+	blood pkg fetch
+	tools/package-arch.sh
+	sudo pacman -U dist/arch/murmur-dictation-bin-0.3.0-1-x86_64.pkg.tar.zst
+
+The package installs Murmur, an application launcher, a systemd user service, and three Omarchy commands. Quit any manually started copy and remove its old autostart entry before switching.
+
+On Omarchy, select Murmur from the terminal.
+
+	omarchy default dictation murmur
+
+This enables the user service for future logins. Hold **Right Alt** to speak or press **Alt+Space** to toggle. Omarchy owns the shortcuts. Murmur leaves your standalone shortcut setting alone. Use `murmur status` to check the first download.
+
+To switch back, select your previous backend with `omarchy default dictation` followed by its name. To remove the package and keep your models, settings, and history, run `omarchy-remove-dictation-murmur`.
+
+On other Arch desktops, start the packaged service with `systemctl --user enable --now murmur.service` in a Wayland session.
+
+## Build a standalone binary
 
 	export PATH="$HOME/.blood/bin:$PATH"
 	blood pkg fetch
@@ -36,21 +51,21 @@ Download the Linux build from the [latest release](https://github.com/mattmartin
 
 	./murmur
 
-The first run downloads the default speech model and checks its hash. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
+On a new setup Murmur reuses an installed model when possible. For a fresh download it chooses Whisper large-v3 when a supported NVIDIA card has enough free memory, or Parakeet otherwise. Murmur verifies the download and remembers the choice. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
 
-Start Murmur with your session by adding this line to `~/.config/hypr/hyprland.lua`. Use the full path to your build.
+For a standalone Hyprland build, start Murmur with your session by adding this line to `~/.config/hypr/hyprland.lua`. Use the full path to your build.
 
 	hl.on("hyprland.start", function() hl.exec_cmd("/path/to/murmur") end)
 
 ## Use
 
-1. Hold Right Ctrl and speak.
-2. Release the key. Murmur pastes the text into the focused app.
+1. Hold Right Ctrl in standalone mode or Right Alt with the Omarchy integration. Speak.
+2. Release the key. Murmur inserts the text into the focused app.
 3. Press Escape or the capsule's close button to cancel.
 
-The text stays on your clipboard while Murmur is running, so you can paste it again if the wrong window had focus.
+**Preserve clipboard** is on by default. Murmur types through the Wayland virtual keyboard and leaves copied text, images, and files alone. Turn it off for the old Shift+Insert paste behavior. Some terminals bind Shift+Insert to the last mouse selection.
 
-Murmur pastes with Shift+Insert. Omarchy sets up Ghostty, foot, and Alacritty for that. Elsewhere, set your terminal to paste the clipboard with Shift+Insert, or it may paste your last mouse selection instead. If copying fails, Murmur types the text key by key.
+If Hyprland reports a focus change after release, Murmur stops insertion. Text already typed stays in place. Use `murmur copy-last` to copy the full result before you start another recording, clear history, or quit. This also works when the desktop lacks a virtual keyboard.
 
 A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Pick another key in Settings if you hold Right Ctrl for other things. On desktops that use the `org.freedesktop.portal.GlobalShortcuts` portal, clicking **Hold to speak** opens the desktop shortcut dialog when the portal supports it.
 
@@ -62,11 +77,13 @@ Turn off **Show recording bar** in Settings to hide the recorder when you use th
 
 | Dictionary | Settings |
 |---|---|
-| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, shortcut, cleanup, history, and recording bar](docs/settings.png) |
+| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, shortcut, cleanup, history, clipboard, and recording bar](docs/settings.png) |
 
 The same binary controls a running Murmur.
 
+	murmur open
 	murmur toggle
+	murmur copy-last
 	murmur cancel
 	murmur show
 	murmur status
@@ -79,11 +96,11 @@ Run `murmur help` for the full list. On compositors without Hyprland or the `org
 
 | Model | Download | Notes |
 |---|---|---|
-| Whisper large-v3 | 1.08 GB | Default. The most accurate. |
-| Parakeet | 669 MB | The fastest. Runs in pure Blood on CPU and NVIDIA GPUs. |
+| Whisper large-v3 | 1.08 GB | Default download on supported GPUs with enough free memory. |
+| Parakeet | 669 MB | Default download on CPU. Also runs on NVIDIA GPUs. |
 | Whisper small | 190 MB | For modest hardware. |
 
-On an RTX 2080 Ti, a 6 second clip takes about 325 ms in Whisper large-v3, 70 ms in Whisper small, and 55 ms in Parakeet. The text lands about 0.4 seconds after you release the key. Murmur frees the model after 10 idle minutes.
+On an RTX 2080 Ti, a 6 second clip takes about 325 ms in Whisper large-v3, 70 ms in Whisper small, and 55 ms in Parakeet. Insertion time depends on the length of the transcript. Murmur frees the model after 10 idle minutes.
 
 Murmur downloads models with Blood's built-in HTTP and TLS 1.3 client. That client uses IPv4 only, ignores `HTTPS_PROXY`, and relies on early pre-alpha TLS. Every download is verified against its pinned SHA-256 hash before Murmur installs it.
 

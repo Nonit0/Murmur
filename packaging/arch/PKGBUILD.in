@@ -1,0 +1,22 @@
+pkgname=murmur-dictation-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Local Wayland voice dictation with Whisper and Parakeet'
+arch=('x86_64')
+url='https://github.com/mattmartinez/Murmur'
+license=('MIT' 'OFL-1.1')
+depends=('glibc' 'pipewire>=1.2' 'bash')
+optdepends=('nvidia-utils: NVIDIA GPU acceleration' 'omarchy: integrated dictation shortcuts')
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/murmur-v$pkgver-linux-x86_64.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+  cd "murmur-v$pkgver-linux-x86_64"
+  install -Dm755 murmur "$pkgdir/usr/bin/murmur"
+  install -Dm644 murmur.service "$pkgdir/usr/lib/systemd/user/murmur.service"
+  install -Dm644 murmur.desktop "$pkgdir/usr/share/applications/murmur.desktop"
+  install -Dm644 murmur.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/murmur.svg"
+  install -Dm755 -t "$pkgdir/usr/bin" omarchy/omarchy-*
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE *-OFL.txt
+}
