@@ -10,19 +10,18 @@
 #include <math.h>
 #include <string.h>
 
-// The approved artwork is built in from the design handoff, so there is one copy to maintain.
 static const uint8_t anton[] = {
-#embed "../visual-direction/fonts/anton.woff2"
+#embed "fonts/anton.woff2"
 };
 // FreeType rejects the compressed OpenMono file, so this one is the same font from woff2_decompress.
 static const uint8_t openmono[] = {
 #embed "fonts/openmono-kinky-400.ttf"
 };
 static const uint8_t drop_svg[] = {
-#embed "../visual-direction/assets/drop.svg"
+#embed "art/drop.svg"
 };
 static const uint8_t splatter_png[] = {
-#embed "../visual-direction/assets/splatter.png"
+#embed "art/splatter.png"
 };
 
 int32_t murmur_asset(int32_t id, uint8_t *out, size_t len) {

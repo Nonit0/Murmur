@@ -14,7 +14,7 @@ Keep code self-explanatory through names, types, and tests instead of prose.
 
 ## Design and privacy
 
-- Treat `visual-direction/Murmur.html` as the source of truth for how Murmur looks. Compare your change with `./murmur render`.
+- Keep the look you see in `docs/`. Compare your change with `./murmur render`.
 - Never write audio to disk, and never log what someone said.
 
 ## Agent instructions and rules

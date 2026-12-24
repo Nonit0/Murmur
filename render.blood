@@ -1,4 +1,4 @@
-/// Headless frames with the design's sample copy, for comparison with visual-direction.
+/// Headless frames with sample copy, for the README screenshots and for checking a design change.
 namespace murmur
 
 priv fn sample_history() -> Vec<Entry> {
