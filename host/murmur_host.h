@@ -41,8 +41,3 @@ int mm_way_repeat_fd(void);
 void mm_way_repeat(void);
 void mm_way_flush(void);
 struct zwp_virtual_keyboard_v1 *mm_way_keyboard(void); // NULL when the compositor has none
-
-int mm_bus_fd(void);
-int mm_bus_events(void);
-int mm_bus_timeout_ms(void);
-void mm_bus_process(void);

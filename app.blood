@@ -54,6 +54,7 @@ pub linear struct App {
     reload_pending: bool
     active_device: str
     clipboard: Option<Clipboard>
+    tray: Option<Tray>
     fetcher: Option<FetchQueue>
     fetch: Option<Fetch>
     fetch_seen: u64
@@ -83,7 +84,7 @@ pub linear struct App {
     copied_until: f64
 }
 
-pub bundle Platform = { std.sys.Host, std.tasks.Tasks, http.Client, Host, ClipOs, std.Unsafe }
+pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, Host, ClipOs, std.Unsafe }
 
 pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
@@ -124,6 +125,7 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
         reload_pending: false,
         active_device: "",
         clipboard: Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? ""),
+        tray: .None,
         fetcher: .None,
         fetch: .None,
         fetch_seen: 0,
@@ -220,6 +222,47 @@ priv fn App.paste_text(mut a: App) -> str needs { Platform } {
     ""
 }
 
+pub fn App.start_tray(mut a: App, argb: [u32], size: i32) -> bool needs { Platform } {
+    let started = Tray.start(argb, size)
+    if move started is .Some(t) {
+        a.set_still(t.reduced_motion())
+        a.set_tray(.Some(move t))
+        return true
+    }
+    false
+}
+
+pub fn App.tray_fd(a: App) -> i32 {
+    if a.tray is .Some(t) { t.fd() } else { -1 }
+}
+
+pub fn App.tray_has_writes(a: App) -> bool {
+    if a.tray is .Some(t) { t.has_pending_writes() } else { false }
+}
+
+priv fn App.set_tray(mut a: App, move next: Option<Tray>) needs { Platform } {
+    let old = std.mem.replace(mut a.tray, move next)
+    if move old is .Some(t) { t.close() }
+}
+
+pub fn App.drop_tray(mut a: App) needs { Platform } { a.set_tray(.None) }
+
+pub fn App.pump_tray(mut a: App) -> bool needs { Platform } {
+    let taken = std.mem.replace(mut a.tray, .None)
+    let .Some(t) = move taken else { return false }
+    let events = t.pump()
+    let open = t.is_open()
+    a.set_tray(.Some(move t))
+    for ev in events {
+        match ev {
+            TRAY_ACTIVATE => a.toggle_window(),
+            TRAY_OPEN => a.show_window(),
+            _ => a.quit = true,
+        }
+    }
+    open
+}
+
 pub fn App.set_fetcher(mut a: App, move queue: FetchQueue) {
     let old = std.mem.replace(mut a.fetcher, .Some(move queue))
     if move old is .Some(q) { q.close() }
@@ -231,8 +274,9 @@ pub fn App.finish(move a: App) needs { Platform } {
     Host.speech_cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
     Host.type_stop()
-    let App { clipboard, fetch, fetcher, .. } = move a
+    let App { clipboard, tray, fetch, fetcher, .. } = move a
     if move clipboard is .Some(c) { c.close() }
+    if move tray is .Some(t) { t.close() }
     if move fetch is .Some(f) { f.stop() }
     if move fetcher is .Some(q) { q.close() }
 }
@@ -267,9 +311,14 @@ priv fn App.status(a: App) -> str needs { Platform } {
 }
 
 /// The tray's hover text.
-pub fn App.tell_tray(a: App) needs { Platform } {
+pub fn App.tell_tray(mut a: App) needs { Platform } {
     let device = if a.active_device.is_empty() { "" } else { " · ${a.active_device}" }
-    Host.tray_tip(std.bytes.of_str("Murmur · ${a.status()}$device · hold ${shortcut_name(a.settings.shortcut)}"))
+    let tip = "Murmur · ${a.status()}$device · hold ${shortcut_name(a.settings.shortcut)}"
+    let taken = std.mem.replace(mut a.tray, .None)
+    if move taken is .Some(t) {
+        t.set_tip(tip)
+        a.set_tray(.Some(move t))
+    }
 }
 
 /// Whether the installed library can load this model.

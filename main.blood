@@ -174,13 +174,32 @@ priv fn sync_clip_poll(
     }
 }
 
+priv fn sync_tray_poll(
+    mut p: std.sys.Poller,
+    mut bus_fd: i32,
+    mut a: App,
+) needs { Platform } fails { std.sys.IoError } {
+    if bus_fd < 0 { return }
+    if !a.pump_tray() {
+        std.sys.Poll.deregister(mut p, bus_fd) ?? ()
+        a.drop_tray()
+        bus_fd = -1
+        return
+    }
+    let want = std.sys.Interest.of(.Readable)
+    if a.tray_has_writes() { want = want.with(.Writable) }
+    std.sys.Poll.modify(mut p, bus_fd, std.sys.Token { raw: T_BUS }, want)?
+}
+
 priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd, hypr: Option<std.os.Fd>) needs { Platform } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     let read = std.sys.Interest.of(.Readable)
-    for which in [T_WAKE, T_WAYLAND, T_REPEAT, T_BUS] {
+    for which in [T_WAKE, T_WAYLAND, T_REPEAT] {
         let fd = Host.fd(which.to_i64().to_i32())
         if fd >= 0 { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: which }, read)? }
     }
+    let bus_fd = a.tray_fd()
+    if bus_fd >= 0 { std.sys.Poll.register(mut p, bus_fd, std.sys.Token { raw: T_BUS }, read)? }
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register(mut p, fd.raw_fd(), std.sys.Token { raw: T_SIGNAL }, read)? }
     std.sys.Poll.register(mut p, control.borrow().raw_fd(), std.sys.Token { raw: T_CONTROL }, read)?
     if hypr is .Some(fd) { std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: T_HYPR }, read)? }
@@ -192,6 +211,8 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     let text = std.bytes.Bytes.new()
     let before = now_ms()
     while !a.quit {
+        sync_tray_poll(mut p, mut bus_fd, mut a)?
+        if a.quit { break }
         sync_clip_poll(mut p, mut clip_fd, mut clip_write_fds, mut a)?
         let host = Host.pump_begin()
         let wait = a.patience(now_ms())
@@ -233,6 +254,7 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     }
     for fd in clip_write_fds { std.sys.Poll.deregister(mut p, fd) ?? () }
     if clip_fd >= 0 { std.sys.Poll.deregister(mut p, clip_fd) ?? () }
+    if bus_fd >= 0 { std.sys.Poll.deregister(mut p, bus_fd) ?? () }
     std.sys.Poll.close(mut p)?
 }
 
@@ -257,8 +279,7 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { 
     try {
         let a = App.start(move paths)?
         let icon = a.tray_icon(64)
-        if Host.tray_start(icon.px, 64) != 1 { log("no tray icon, use `murmur show` to open the window") }
-        a.set_still(Host.reduced_motion() == 1)
+        if !a.start_tray(icon.px, 64) { log("no tray icon, use `murmur show` to open the window") }
         if Host.shortcuts_register() == 1 { a.bind() } else { log("no Hyprland here, bind a key to `murmur toggle`") }
         Host.speech_start()
         let served = try serve(move a, watcher)
@@ -300,5 +321,5 @@ priv fn run(args: [str]) -> u8 needs { Platform } {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, http.Client.Redirects(http.RedirectConfig {}), Host, ClipOs, std.Unsafe } { run(std.os.args()) }
+    provide { http.Client.Host, std.os.Libc, http.Client.Redirects(http.RedirectConfig {}), Host, ClipOs, std.Unsafe } { run(std.os.args()) }
 }

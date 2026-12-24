@@ -87,13 +87,12 @@ int32_t murmur_events_init(void) {
 	return g_queue.wake >= 0;
 }
 
-// 0 wake, 1 Wayland, 2 key repeat, 3 session bus. -1 when there is none.
+// 0 wake, 1 Wayland, 2 key repeat. -1 when there is none.
 int32_t murmur_fd(int32_t which) {
 	switch (which) {
 	case 0: return g_queue.wake;
 	case 1: return mm_way_fd();
 	case 2: return mm_way_repeat_fd();
-	case 3: return mm_bus_fd();
 	}
 	return -1;
 }
@@ -106,10 +105,7 @@ int32_t murmur_pump_begin(void) {
 	pthread_mutex_lock(&g_queue.lock);
 	bool waiting = g_queue.head != g_queue.tail;
 	pthread_mutex_unlock(&g_queue.lock);
-	if (waiting) return 0;
-	int bus = mm_bus_timeout_ms();
-	if ((mm_bus_events() & POLLOUT) && (bus < 0 || bus > 20)) bus = 20;
-	return bus;
+	return waiting ? 0 : -1;
 }
 
 // Call after sleeping. Reads whatever is ready without blocking.
@@ -123,7 +119,6 @@ void murmur_pump_end(void) {
 		mm_push(MM_EV_QUIT, 0, 0, 0, 0);
 	}
 	if (pf[1].revents) mm_way_repeat();
-	mm_bus_process();
 	uint64_t v;
 	(void)!read(g_queue.wake, &v, sizeof v);
 }

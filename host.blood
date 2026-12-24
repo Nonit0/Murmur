@@ -91,8 +91,4 @@ pub extern service Host {
     fn glyph(face: i32, size: i32, gid: i32, sub: i32, mut out: [u8], mut metrics: [i32]) -> i32 = "murmur_glyph"
     fn font_metrics(face: i32, size: i32, mut out: [i32]) = "murmur_font_metrics"
     fn asset(id: i32, mut out: [u8]) -> i32 = "murmur_asset"
-
-    fn tray_start(argb: [u32], size: i32) -> i32 = "murmur_tray_start"
-    fn tray_tip(text: [u8]) = "murmur_tray_tip"
-    fn reduced_motion() -> i32 = "murmur_reduced_motion"
 }

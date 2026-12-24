@@ -112,7 +112,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 ## How it is built
 
-Blood runs the app: state, drawing, layout, text cleanup, settings, downloads, the control socket, and Hyprland. A thin C layer in `host/` connects the libraries that only offer C interfaces: Wayland, PipeWire, whisper.cpp, FreeType, and D-Bus.
+Blood runs the app: state, drawing, layout, text cleanup, settings, downloads, the control socket, the tray, the clipboard, and Hyprland. A thin C layer in `host/` connects the libraries that still use C interfaces: Wayland, PipeWire, whisper.cpp, and FreeType.
 
 Render any view to a file to check a design change.
 
