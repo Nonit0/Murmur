@@ -91,11 +91,12 @@ test "streaming SHA-256 matches known digests across chunk boundaries" {
     let abc = std.crypto.Sha256.new()
     abc.update(std.bytes.of_str("abc"))
     assert sha256_hex(abc.finish()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let stub = http.ClientStubConfig.empty()
     provide { std.sys.Host } {
-        provide { std.sys.MemFs } {
+        provide { std.tasks.PoolTasks, http.Client.Stub(move stub), std.sys.MemFs } {
             let paths = Paths { config: "/mem", data: "/mem", runtime: "/mem" }
             std.sys.Fs.make_dir_all(paths.models())?
-            let big = Vec.filled<u8>(4500000, 97u8)
+            let big = Vec.filled<u8>(600000, 97u8)
             let expected = std.crypto.Sha256.new()
             expected.update(big)
             let digest = sha256_hex(expected.finish())
@@ -104,60 +105,69 @@ test "streaming SHA-256 matches known digests across chunk boundaries" {
                 id: "big",
                 name: "Big",
                 file: "big.bin",
-                url: "",
-                bytes: 4500000,
+                url: "https://models.example/big.bin",
+                bytes: 600000,
                 sha256: move digest,
                 engine: ENGINE_WHISPER,
             }
-            let f = Fetch.start(paths, model)?
-            assert f.is_hashing()
-            assert f.step(paths) == .Working
-            assert f.step(paths) == .Done
-            f.stop()
+            assert run_download(paths, model) == .Done
             assert has_model(paths, model)
         }
     }
 }
 
-test "a model downloads, passes its hash and is not fetched twice" {
+test "a model downloads over HTTP, resumes partial files, and rejects bad hashes" {
+    let payload = std.bytes.of_str("murmur\n")
+    let good = Model {
+        id: "t",
+        name: "Test",
+        file: "test.bin",
+        url: "https://models.example/test.bin",
+        bytes: 7,
+        sha256: "3650e1624abbb42244c2a7fa0c85cf76fd7ea31edcfac4d052d605db6219e6d2",
+        engine: ENGINE_WHISPER,
+    }
+    let stub = http.ClientStubConfig.empty()
+        .with_chunk_size(3)
+        .with_route(http.StubRoute.ok(.Get, .Exact { path: "/test.bin" }, 200u16, http.ClientHeaders.new(), payload.clone()))
     provide { std.sys.Host } {
-        let dir = "/tmp/murmur-test-${std.sys.Clock.wall().ns}"
-        let paths = Paths { config: dir.clone(), data: dir.clone(), runtime: dir.clone() }
-        std.sys.Fs.make_dir_all(paths.models())?
-        let source = std.path.join(dir, "source")
-        std.sys.Fs.write(source, std.bytes.of_str("murmur\n"))?
-        let good = Model {
-            id: "t",
-            name: "Test",
-            file: "test.bin",
-            url: "file://$source",
-            bytes: 7,
-            sha256: "3650e1624abbb42244c2a7fa0c85cf76fd7ea31edcfac4d052d605db6219e6d2",
-            engine: ENGINE_WHISPER,
+        provide { std.tasks.PoolTasks, http.Client.Stub(move stub), http.Client.Redirects(http.RedirectConfig {}), std.sys.MemFs } {
+            let paths = Paths { config: "/mem", data: "/mem", runtime: "/mem" }
+            assert run_download(paths, good) == .Done
+            assert has_model(paths, good)
+            // A complete .part file skips the network and verifies directly.
+            std.sys.Fs.rename(std.path.join(paths.models(), "test.bin"), std.path.join(paths.models(), "test.bin.part"))?
+            assert run_download(paths, good) == .Done
+            let bad = good.clone()
+            bad.sha256 = "0000"
+            std.sys.Fs.rename(std.path.join(paths.models(), "test.bin"), std.path.join(paths.models(), "test.bin.part"))?
+            assert run_download(paths, bad) == .Failed
+            assert !has_model(paths, bad)
         }
-        assert fetch_all(paths, good)? == .Done
-        assert has_model(paths, good)
-        // A complete .part file goes straight to the check, with nothing left to download.
-        std.sys.Fs.rename(std.path.join(paths.models(), "test.bin"), std.path.join(paths.models(), "test.bin.part"))?
-        std.sys.Fs.remove(source)?
-        assert fetch_all(paths, good)? == .Done
-        let bad = good.clone()
-        bad.sha256 = "0000"
-        std.sys.Fs.rename(std.path.join(paths.models(), "test.bin"), std.path.join(paths.models(), "test.bin.part"))?
-        assert fetch_all(paths, bad)? == .Failed
-        assert !has_model(paths, bad)
-        std.sys.Fs.remove_tree(dir)?
+    }
+    // A partial .part file resumes with HTTP 206 Partial Content.
+    let range_headers = http.ClientHeaders.new()
+    range_headers.set("Content-Range", "bytes 3-6/7")?
+    let resume_stub = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute.ok(.Get, .Exact { path: "/test.bin" }, 206u16, move range_headers, std.bytes.of_str("mur\n")))
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks, http.Client.Stub(move resume_stub), std.sys.MemFs } {
+            let paths = Paths { config: "/mem", data: "/mem", runtime: "/mem" }
+            std.sys.Fs.make_dir_all(paths.models())?
+            std.sys.Fs.write(std.path.join(paths.models(), "test.bin.part"), std.bytes.of_str("mur"))?
+            assert run_download(paths, good) == .Done
+            assert has_model(paths, good)
+        }
     }
 }
 
-priv fn fetch_all(p: Paths, m: Model) -> FetchState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    let f = Fetch.start(p, m)?
-    let state: FetchState = .Working
-    for _ in 0..500 {
-        state = f.step(p)
-        if state != .Working { break }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
-    f.stop()
+priv fn run_download(p: Paths, m: Model) -> FetchState needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let cancel = std.tasks.CancelSource.new()
+    let progress = std.sync.Shared.new_atomic<u64>(0)
+    let checking = std.sync.Shared.new_atomic<bool>(false)
+    let state = download_model(p, m, cancel, progress, checking, 0)
+    cancel.close()
+    std.sync.Shared.release_atomic(move progress)
+    std.sync.Shared.release_atomic(move checking)
     state
 }

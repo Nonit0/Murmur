@@ -197,10 +197,19 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { 
         a.set_still(Host.reduced_motion() == 1)
         if Host.shortcuts_register() == 1 { a.bind() } else { log("no Hyprland here, bind a key to `murmur toggle`") }
         Host.speech_start()
-        if a.need_model() { a.load_engine() }
-        a.tell_tray()
-        let served = try serve(mut a, watcher)
-        a.finish()
+        let served = scope {
+            let (queue, jobs_rx, done_tx) = FetchQueue.open()
+            a.set_fetcher(move queue)
+            let worker = fork { run_fetch_worker(jobs_rx, done_tx) }
+            if a.need_model() { a.load_engine() }
+            a.tell_tray()
+            let result = try serve(mut a, watcher)
+            a.finish()
+            std.tasks.Task.join_ok(move worker)
+            std.sync.Sink.release(move done_tx)
+            std.sync.Channel.close_drain(move jobs_rx) { move job => drop_fetch_job(move job) }
+            result
+        }
         Host.way_close()
         served?
         log("bye")
@@ -239,5 +248,5 @@ priv fn run(args: [str]) -> u8 needs { Platform } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Host } { run(std.os.args()) }
+    provide { http.Client.Host, http.Client.Redirects(http.RedirectConfig {}), Host } { run(std.os.args()) }
 }

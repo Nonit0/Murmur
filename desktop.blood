@@ -73,6 +73,27 @@ pub fn shortcut_name(key: str) -> str {
     key.clone()
 }
 
+/// Which end of a helper program Murmur holds.
+@derive(Copy, Eq)
+priv enum Pipe { None, Feed, Read }
+
+priv fn quiet(cmd: std.sys.Command, pipe: Pipe) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if pipe is .Feed { .Pipe } else { .Null },
+        stdout: if pipe is .Read { .Capture } else { .Null },
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+}
+
+priv fn command(program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.timeout_ns = 10000000000
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
 /// Runs a helper that reads `text` and exits at once.
 priv fn feed(program: str, args: [str], text: str) needs { std.sys.Process } fails { std.sys.IoError } {
     let child = quiet(command(program, args), .Feed)?

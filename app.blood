@@ -53,8 +53,10 @@ pub linear struct App {
     gpus: Vec<Gpu>
     reload_pending: bool
     active_device: str
+    fetcher: Option<FetchQueue>
     fetch: Option<Fetch>
     fetch_seen: u64
+    fetch_checking: bool
     said: str
     pasting: bool
 
@@ -80,7 +82,7 @@ pub linear struct App {
     copied_until: f64
 }
 
-pub bundle Platform = { std.sys.Host, Host }
+pub bundle Platform = { std.sys.Host, std.tasks.Tasks, http.Client, Host }
 
 pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
@@ -120,8 +122,10 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
         gpus: [],
         reload_pending: false,
         active_device: "",
+        fetcher: .None,
         fetch: .None,
         fetch_seen: 0,
+        fetch_checking: false,
         said: "",
         pasting: false,
         capsule: Capsule {},
@@ -146,14 +150,20 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
     }
 }
 
+pub fn App.set_fetcher(mut a: App, move queue: FetchQueue) {
+    let old = std.mem.replace(mut a.fetcher, .Some(move queue))
+    if move old is .Some(q) { q.close() }
+}
+
 /// Releases everything and puts Hyprland back as it was.
 pub fn App.finish(move a: App) needs { Platform } {
     if a.phase is .Listening | .Ending { Host.audio_stop() }
     Host.speech_cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
     Host.type_stop()
-    let App { fetch, .. } = move a
+    let App { fetch, fetcher, .. } = move a
     if move fetch is .Some(f) { f.stop() }
+    if move fetcher is .Some(q) { q.close() }
 }
 
 /// Applies window rules and the shortcut. Hyprland forgets both when its configuration reloads.
@@ -202,18 +212,22 @@ pub fn App.need_model(mut a: App) -> bool needs { Platform } {
     if same { return false }
     a.stop_fetch()
     a.fetch_seen = 0
-    try { a.set_fetch(.Some(Fetch.start(a.paths, m)?)) } catch {
-        std.sys.IoError { kind, path } => log("cannot download ${m.name}: ${kind.message()} $path"),
+    a.fetch_checking = false
+    let taken = std.mem.replace(mut a.fetcher, .None)
+    if move taken is .Some(queue) {
+        let started = queue.start(a.paths, m)
+        a.set_fetcher(move queue)
+        a.set_fetch(.Some(move started))
     }
     a.win_dirty = true
     a.tell_tray()
     false
 }
 
-priv fn App.stop_fetch(mut a: App) needs { Platform } { a.set_fetch(.None) }
+priv fn App.stop_fetch(mut a: App) { a.set_fetch(.None) }
 
 /// Swaps the download, stopping the one it replaces.
-priv fn App.set_fetch(mut a: App, move next: Option<Fetch>) needs { Platform } {
+priv fn App.set_fetch(mut a: App, move next: Option<Fetch>) {
     let old = std.mem.replace(mut a.fetch, move next)
     match move old {
         .Some(f) => f.stop(),
@@ -222,16 +236,27 @@ priv fn App.set_fetch(mut a: App, move next: Option<Fetch>) needs { Platform } {
 }
 
 priv fn App.step_fetch(mut a: App) needs { Platform } {
-    let taken = std.mem.replace(mut a.fetch, .None)
-    let .Some(f) = move taken else { return }
-    let state = f.step(a.paths)
-    let seen = f.percent(a.paths)
-    a.set_fetch(.Some(move f))
+    let active_id: u64 = if a.fetch is .Some(f) { f.id } else { return }
+    let state: FetchState = .Working
+    if a.fetcher is .Some(q) {
+        loop {
+            let .Some(done) = q.poll() else { break }
+            if done.id == active_id {
+                state = done.state
+                break
+            }
+        }
+    }
     if state is .Working {
-        if seen != a.fetch_seen {
-            a.fetch_seen = seen
-            a.win_dirty = true
-            a.tell_tray()
+        if a.fetch is .Some(f) {
+            let seen = f.percent()
+            let checking = f.is_hashing()
+            if seen != a.fetch_seen || checking != a.fetch_checking {
+                a.fetch_seen = seen
+                a.fetch_checking = checking
+                a.win_dirty = true
+                a.tell_tray()
+            }
         }
         return
     }
@@ -1033,7 +1058,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
         if a.win_ready && (moving || a.win_dirty) { sooner = 0.0 } else if moving { sooner = std.f64.min(sooner, 50.0) }
         if a.win.copied.is_some() { sooner = std.f64.min(sooner, std.f64.max(1.0, a.copied_until - now)) }
     }
-    if a.fetch is .Some(f) { sooner = std.f64.min(sooner, if f.is_hashing() { 0.0 } else { 250.0 }) }
+    if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait
