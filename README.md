@@ -14,11 +14,11 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 - [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer
 - whisper.cpp and ggml, plus the ggml CUDA backend to use an NVIDIA GPU
 - FreeType, HarfBuzz, Fontconfig, xkbcommon, and the Wayland client library
-- `wtype`, `wl-clipboard`, and `curl`
+- `wl-clipboard` and `curl`
 
 Install the packages on Arch Linux.
 
-	sudo pacman -S clang whisper-cpp ggml-cuda freetype2 harfbuzz fontconfig libxkbcommon wayland pipewire wtype wl-clipboard curl
+	sudo pacman -S clang whisper-cpp ggml-cuda freetype2 harfbuzz fontconfig libxkbcommon wayland pipewire wl-clipboard curl
 
 ## Build
 
@@ -39,8 +39,12 @@ Start Murmur with your session by adding this line to `~/.config/hypr/hyprland.l
 ## Use
 
 1. Hold Right Ctrl and speak.
-2. Release the key. Murmur types the text into the focused app.
-3. Press Escape or the capsule's close button to cancel while you speak.
+2. Release the key. Murmur pastes the text into the focused app.
+3. Press Escape or the capsule's close button to cancel.
+
+The text stays on your clipboard, so you can paste it again if the wrong window had focus.
+
+Murmur pastes with Shift+Insert. Omarchy sets up Ghostty, foot, and Alacritty for that. Elsewhere, set your terminal to paste the clipboard with Shift+Insert, or it may paste your last mouse selection instead. If copying fails, Murmur types the text key by key.
 
 A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Pick another key in Settings if you hold Right Ctrl for other things.
 
@@ -65,7 +69,7 @@ Run `murmur help` for the full list. Other compositors have no hold shortcut, so
 | Parakeet | 669 MB | The fastest. Needs whisper.cpp 1.9.6 or newer, because 1.9.5 crashes while loading it. |
 | Whisper small | 190 MB | For modest hardware. |
 
-On an RTX 2080 Ti, a 6 second clip takes about 390 ms in Whisper large-v3 and about 35 ms in Parakeet. Typing adds about 4 ms per character. Murmur picks the GPU with the most free memory and uses the CPU when none has room. It frees the model after 10 idle minutes.
+On an RTX 2080 Ti, a 6 second clip takes about 390 ms in Whisper large-v3 and about 35 ms in Parakeet. The text lands about 0.4 seconds after you release the key. Murmur picks the GPU with the most free memory and uses the CPU when none has room. It frees the model after 10 idle minutes.
 
 ## Files
 

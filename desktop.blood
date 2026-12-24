@@ -83,21 +83,6 @@ priv fn feed(program: str, args: [str], text: str) needs { std.sys.Process } fai
     fail std.sys.io(.Invalid, program)
 }
 
-/// Starts typing into whatever has focus. wtype spends about 4 ms on each character.
-pub fn start_typing(text: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
-    let args: [str; 1] = ["-"]
-    let cmd = command("wtype", args)
-    cmd.timeout_ns += text.len() * 20000000
-    let child = quiet(cmd, true, false)?
-    let sent = try child.write_all(std.bytes.of_str(text))
-    child.close_stdin()
-    if sent is .Err(e) {
-        child.abort()
-        fail e
-    }
-    child
-}
-
 pub fn copy_text(text: str) needs { std.sys.Process } fails { std.sys.IoError } {
     feed("wl-copy", [], text)?
 }

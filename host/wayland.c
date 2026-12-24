@@ -6,6 +6,7 @@
 #include "protocols/fractional-scale-v1.h"
 #include "protocols/hyprland-global-shortcuts-v1.h"
 #include "protocols/viewporter.h"
+#include "protocols/virtual-keyboard-unstable-v1.h"
 // The protocol names an argument `namespace`, which is fine in C.
 #include "protocols/wlr-layer-shell-unstable-v1.h"
 #include "protocols/xdg-shell.h"
@@ -54,6 +55,7 @@ static struct {
 	struct wp_fractional_scale_manager_v1 *fractional;
 	struct wp_cursor_shape_manager_v1 *shapes;
 	struct wp_cursor_shape_device_v1 *shape_dev;
+	struct zwp_virtual_keyboard_manager_v1 *keyboards;
 	struct hyprland_global_shortcuts_manager_v1 *shortcuts;
 	struct hyprland_global_shortcut_v1 *sc[2];
 	struct xdg_surface *xdg;
@@ -541,6 +543,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
 	BIND(viewporter, wp_viewporter, 1)
 	BIND(fractional, wp_fractional_scale_manager_v1, 1)
 	BIND(shapes, wp_cursor_shape_manager_v1, 1)
+	BIND(keyboards, zwp_virtual_keyboard_manager_v1, 1)
 	BIND(shortcuts, hyprland_global_shortcuts_manager_v1, 1)
 #undef BIND
 }
@@ -598,6 +601,13 @@ void mm_way_finish(bool readable) {
 		mm_log("Wayland error: %s", strerror(wl_display_get_error(g.dpy)));
 		mm_push(MM_EV_QUIT, 0, 0, 0, 0);
 	}
+}
+
+void mm_way_flush(void) { wl_display_flush(g.dpy); }
+
+struct zwp_virtual_keyboard_v1 *mm_way_keyboard(void) {
+	if (!g.keyboards || !g.seat) return NULL;
+	return zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(g.keyboards, g.seat);
 }
 
 void murmur_way_close(void) {

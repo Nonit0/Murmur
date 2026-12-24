@@ -67,6 +67,11 @@ pub extern service Host {
     fn rec_close() = "murmur_rec_close"
     fn set_cursor(kind: i32) = "murmur_set_cursor"
 
+    fn type_start(text: [u32]) -> i32 = "murmur_type_start"
+    fn type_paste() -> i32 = "murmur_type_paste"
+    fn type_step() -> i32 = "murmur_type_step"
+    fn type_stop() = "murmur_type_stop"
+
     fn audio_start() -> i32 = "murmur_audio_start"
     fn audio_stop() = "murmur_audio_stop"
     fn audio_take(mut out: [f32]) -> i32 = "murmur_audio_take"

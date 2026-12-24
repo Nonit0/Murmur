@@ -48,8 +48,8 @@ pub linear struct App {
     engine_warm: bool
     fetch: Option<Fetch>
     fetch_seen: u64
-    typing: Option<std.sys.IoChild>
     said: str
+    pasting: bool
 
     capsule: Capsule
     rec_open: bool
@@ -111,8 +111,8 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
         engine_warm: false,
         fetch: .None,
         fetch_seen: 0,
-        typing: .None,
         said: "",
+        pasting: false,
         capsule: Capsule {},
         rec_open: false,
         rec_ready: false,
@@ -140,8 +140,8 @@ pub fn App.finish(move a: App) needs { Platform } {
     if a.phase is .Listening | .Ending { Host.audio_stop() }
     Host.speech_cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
-    let App { fetch, typing, .. } = move a
-    if move typing is .Some(child) { child.abort() }
+    Host.type_stop()
+    let App { fetch, .. } = move a
     if move fetch is .Some(f) { f.stop() }
 }
 
@@ -290,7 +290,7 @@ pub fn App.cancel(mut a: App) needs { Platform } {
     debug("cancelled")
     if a.phase is .Listening | .Ending { Host.audio_stop() }
     Host.speech_cancel()
-    a.set_typing(.None)
+    Host.type_stop()
     a.job = next_job(a.job)
     a.settle()
     a.leave_capsule()
@@ -386,46 +386,26 @@ pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32) needs { Platform 
         return
     }
     if a.settings.keep_history { a.remember(text) }
-    // wtype numbers its keys from 1, which Hyprland reads as Escape while that is bound.
-    a.escape(false)
-    a.phase = .Typing
     a.said = text.clone()
-    try { a.set_typing(.Some(start_typing("$text ")?)) } catch {
-        std.sys.IoError { kind, path } => {
-            log("cannot start wtype: ${kind.message()} $path")
-            a.offer_copy(text)
-        },
-    }
-}
-
-/// Swaps the typing helper, stopping the one it replaces.
-priv fn App.set_typing(mut a: App, move next: Option<std.sys.IoChild>) needs { Platform } {
-    let old = std.mem.replace(mut a.typing, move next)
-    match move old {
-        .Some(child) => child.abort(),
-        .None => (),
-    }
-}
-
-/// Finishes a dictation once wtype has typed all of it.
-priv fn App.step_typing(mut a: App) needs { Platform } {
-    let taken = std.mem.replace(mut a.typing, .None)
-    let .Some(child) = move taken else { return }
-    let state = try child.try_wait()
-    if state is .Ok(.None) {
-        a.set_typing(.Some(move child))
-        return
-    }
-    let _ = try child.close_exit()
-    if state is .Ok(.Some(.Code { code: 0 })) {
-        log("typed ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
-        a.settle()
-        a.leave_capsule()
-    } else {
-        log("wtype could not type")
-        let text = a.said.clone()
+    a.phase = .Typing
+    // Pasting lands in one go, and leaves the text on the clipboard to paste again elsewhere.
+    a.pasting = (try copy_text("$text ")).is_ok() && Host.type_paste() == 1
+    if a.pasting { return }
+    let keys: Vec<u32> = []
+    for c: u32 in "$text ".chars() { keys.push(c) }
+    if Host.type_start(keys) != 1 {
+        log("this desktop has no virtual keyboard")
         a.offer_copy(text)
     }
+}
+
+/// Moves the text along, and finishes the dictation once the app has all of it.
+priv fn App.step_typing(mut a: App) needs { Platform } {
+    if Host.type_step() == 1 { return }
+    let how = if a.pasting { "pasted" } else { "typed" }
+    log("$how ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
+    a.settle()
+    a.leave_capsule()
 }
 
 /// The way out when typing fails: the text waits on the clipboard.
@@ -983,7 +963,8 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
 pub fn App.patience(a: App, now: f64) -> Option<f64> {
     let wait: Option<f64> = .None
     let sooner: f64 = 1.0e12
-    if a.phase is .Listening | .Ending | .Typing { sooner = 16.0 }
+    if a.phase is .Listening | .Ending { sooner = 16.0 }
+    if a.phase is .Typing { sooner = 3.0 }
     if a.rec_open {
         let due = if a.rec_ready { std.f64.max(0.0, a.rec_drawn + FRAME_MS - now) } else { 50.0 }
         sooner = std.f64.min(sooner, due)

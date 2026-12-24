@@ -12,12 +12,14 @@ Package {
                 "host/speech.c",
                 "host/text.c",
                 "host/tray.c",
+                "host/type.c",
                 "host/protocols/xdg-shell.c",
                 "host/protocols/viewporter.c",
                 "host/protocols/tablet-v2.c",
                 "host/protocols/fractional-scale-v1.c",
                 "host/protocols/cursor-shape-v1.c",
                 "host/protocols/wlr-layer-shell-unstable-v1.c",
+                "host/protocols/virtual-keyboard-unstable-v1.c",
                 "host/protocols/hyprland-global-shortcuts-v1.c",
             ]
             include_dirs: ["host"]
