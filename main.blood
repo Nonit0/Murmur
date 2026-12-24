@@ -9,6 +9,7 @@ priv const T_SIGNAL: u64 = 4
 priv const T_CONTROL: u64 = 5
 priv const T_HYPR: u64 = 6
 priv const T_CLIPBOARD: u64 = 7
+priv const T_CLIP_WRITE_BASE: u64 = 1000
 
 priv fn usage() -> str {
     """
@@ -110,17 +111,67 @@ priv fn drained(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { Platfo
     (try std.sys.Net.recv_upto(fd, mut into, 65536)).ok() is .Some(n) && n > 0
 }
 
-/// Opens the control socket and closes it again, whatever happens in between.
-priv fn serve(mut a: App, watcher: std.sys.SignalWatcher) needs { Platform } fails { std.sys.IoError } {
+/// Opens the control socket, runs the fetch worker and main loop, and removes the socket only after shutdown completes.
+priv fn serve(move a: App, watcher: std.sys.SignalWatcher) needs { Platform } fails { std.sys.IoError } {
     let path = a.paths.socket()
     std.sys.Fs.remove(path) ?? ()
-    let control = std.sys.Unix.listen(path, 8)?
+    let listened = try std.sys.Unix.listen(path, 8)
+    let control = match move listened {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            a.finish()
+            fail err
+        },
+    }
     let hypr = hypr_stream(a.paths)
-    let served = try run_loop(mut a, watcher, control, hypr)
+    let served = scope {
+        let (queue, jobs_rx, done_tx) = FetchQueue.open()
+        a.set_fetcher(move queue)
+        let worker = fork { run_fetch_worker(jobs_rx, done_tx) }
+        if a.need_model() { a.load_engine() }
+        a.tell_tray()
+        let result = try run_loop(mut a, watcher, control, hypr)
+        a.finish()
+        std.tasks.Task.join_ok(move worker)
+        std.sync.Sink.release(move done_tx)
+        std.sync.Channel.close_drain(move jobs_rx) { move job => drop_fetch_job(move job) }
+        result
+    }
     if move hypr is .Some(fd) { std.sys.Net.close(move fd) ?? () }
     std.sys.Net.close(move control) ?? ()
     std.sys.Fs.remove(path) ?? ()
     served?
+}
+
+priv fn sync_clip_poll(
+    mut p: std.sys.Poller,
+    mut clip_fd: i32,
+    mut write_fds: Vec<i32>,
+    mut a: App,
+) needs { Platform } fails { std.sys.IoError } {
+    let done = a.drain_clipboard_writes()
+    for fd in done {
+        if write_fds.contains(fd) {
+            std.sys.Poll.deregister(mut p, fd) ?? ()
+            write_fds.retain(|x| x != fd)
+        }
+    }
+    Clipboard.close_write_fds(done)
+    let wanted = a.clipboard_write_fds()
+    for fd in wanted {
+        if !write_fds.contains(fd) {
+            std.sys.Poll.register(mut p, fd, std.sys.Token { raw: T_CLIP_WRITE_BASE + fd.to_u64() }, std.sys.Interest.of(.Writable))?
+            write_fds.push(fd)
+        }
+    }
+    let now_clip = a.clipboard_fd()
+    if now_clip != clip_fd {
+        if clip_fd >= 0 { std.sys.Poll.deregister(mut p, clip_fd) ?? () }
+        clip_fd = now_clip
+        if clip_fd >= 0 {
+            std.sys.Poll.register(mut p, clip_fd, std.sys.Token { raw: T_CLIPBOARD }, std.sys.Interest.of(.Readable))?
+        }
+    }
 }
 
 priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd, hypr: Option<std.os.Fd>) needs { Platform } fails { std.sys.IoError } {
@@ -133,14 +184,15 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register(mut p, fd.raw_fd(), std.sys.Token { raw: T_SIGNAL }, read)? }
     std.sys.Poll.register(mut p, control.borrow().raw_fd(), std.sys.Token { raw: T_CONTROL }, read)?
     if hypr is .Some(fd) { std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: T_HYPR }, read)? }
-    let clip_fd = a.clipboard_fd()
-    if clip_fd >= 0 { std.sys.Poll.register(mut p, clip_fd, std.sys.Token { raw: T_CLIPBOARD }, read)? }
+    let clip_fd = -1
+    let clip_write_fds: Vec<i32> = []
 
     let ready: Vec<std.sys.PollEvent> = []
     let event: Vec<i32> = [0, 0, 0, 0, 0]
     let text = std.bytes.Bytes.new()
     let before = now_ms()
     while !a.quit {
+        sync_clip_poll(mut p, mut clip_fd, mut clip_write_fds, mut a)?
         let host = Host.pump_begin()
         let wait = a.patience(now_ms())
         let ns: Option<u64> = if host >= 0 && (wait is .None || (wait ?? 0.0) > host.to_f64()) {
@@ -179,6 +231,8 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
         a.tick(now, now - before)
         before = now
     }
+    for fd in clip_write_fds { std.sys.Poll.deregister(mut p, fd) ?? () }
+    if clip_fd >= 0 { std.sys.Poll.deregister(mut p, clip_fd) ?? () }
     std.sys.Poll.close(mut p)?
 }
 
@@ -207,19 +261,7 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { 
         a.set_still(Host.reduced_motion() == 1)
         if Host.shortcuts_register() == 1 { a.bind() } else { log("no Hyprland here, bind a key to `murmur toggle`") }
         Host.speech_start()
-        let served = scope {
-            let (queue, jobs_rx, done_tx) = FetchQueue.open()
-            a.set_fetcher(move queue)
-            let worker = fork { run_fetch_worker(jobs_rx, done_tx) }
-            if a.need_model() { a.load_engine() }
-            a.tell_tray()
-            let result = try serve(mut a, watcher)
-            a.finish()
-            std.tasks.Task.join_ok(move worker)
-            std.sync.Sink.release(move done_tx)
-            std.sync.Channel.close_drain(move jobs_rx) { move job => drop_fetch_job(move job) }
-            result
-        }
+        let served = try serve(move a, watcher)
         Host.way_close()
         served?
         log("bye")

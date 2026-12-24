@@ -211,15 +211,49 @@ pub fn drop_fetch_job(move job: FetchJob) {
 pub fn run_fetch_worker(
     rx: std.sync.Channel<FetchJob>,
     tx: std.sync.Sink<FetchDone>,
-) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     loop {
         let .Some(job) = (try rx.recv()).ok() else { break }
         let FetchJob { id, paths, model, cancel, progress, checking } = move job
-        let state = download_model(paths, model, cancel, progress, checking, FETCH_RETRY_NS)
+        let state = run_cancellable_download(paths, model, cancel, progress, checking, FETCH_RETRY_NS)
         cancel.close()
         std.sync.Shared.release_atomic(move progress)
         std.sync.Shared.release_atomic(move checking)
         let _ = tx.try_send(FetchDone { id, state })
+    }
+}
+
+/// Runs one download in its own task scope so cancelling `cancel` immediately aborts stalled HTTP I/O.
+pub fn run_cancellable_download(
+    paths: Paths,
+    model: Model,
+    cancel: std.tasks.CancelSource,
+    progress: std.sync.Shared<std.sync.Atomic<u64>>,
+    checking: std.sync.Shared<std.sync.Atomic<bool>>,
+    retry_delay_ns: u64,
+) -> FetchState needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        let watch_cancel = cancel.share()
+        let watcher = fork {
+            watch_cancel.token().wait()
+            tok.cancel()
+        }
+        let dl_cancel = cancel.share()
+        let dl_progress = progress.share()
+        let dl_checking = checking.share()
+        let dl = fork {
+            let state = download_model(paths, model, dl_cancel, dl_progress, dl_checking, retry_delay_ns)
+            dl_cancel.cancel()
+            state
+        }
+        let state = std.tasks.Task.join_ok(move dl)
+        std.tasks.Task.join_ok(move watcher)
+        watch_cancel.close()
+        dl_cancel.close()
+        std.sync.Shared.release_atomic(move dl_progress)
+        std.sync.Shared.release_atomic(move dl_checking)
+        state
     }
 }
 
@@ -288,6 +322,10 @@ priv fn stream_response(
                 break
             }
             let read_res = try http.Client.read_body(mut body, FETCH_CHUNK)
+            if cancel.is_cancelled() {
+                outcome = .Fatal
+                break
+            }
             let chunk = match move read_res {
                 .Ok(c) => c,
                 .Err(err) => {
@@ -338,7 +376,7 @@ priv fn stream_response(
     }
 }
 
-priv fn verify_part(part: str, m: Model, cancel: std.tasks.CancelSource) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn verify_part(part: str, m: Model, cancel: std.tasks.CancelSource) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(part, .Read)?
     let hasher = std.crypto.Sha256.new()
     let buf = std.bytes.Bytes.with_capacity(HASH_READ)
@@ -365,7 +403,7 @@ pub fn download_model(
     progress: std.sync.Shared<std.sync.Atomic<u64>>,
     checking: std.sync.Shared<std.sync.Atomic<bool>>,
     retry_delay_ns: u64,
-) -> FetchState needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+) -> FetchState needs { http.Client, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     try {
         std.sys.Fs.make_dir_all(p.models())?
         let part = std.path.join(p.models(), "${m.file}.part")

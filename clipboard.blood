@@ -11,16 +11,13 @@ priv const MSG_DONTWAIT: i32 = 0x40
 priv const MSG_CMSG_CLOEXEC: i32 = 0x40000000
 priv const O_CLOEXEC: i32 = 0x80000
 priv const O_NONBLOCK: i32 = 0x800
+priv const F_GETFL: i32 = 3
+priv const F_SETFL: i32 = 4
 
 priv const IO_BUF_CAP: u64 = 16384
 priv const CMSG_BUF_CAP: u64 = 256
 priv const MAX_PASTE_BYTES: u64 = 1048576
-
-@repr(C) @derive(Copy)
-priv struct IoVec {
-    base: u64
-    len: u64
-}
+priv const PEER_WRITE_DEADLINE_NS: u64 = 5000000000
 
 @repr(C) @derive(Copy)
 priv struct MsgHdr {
@@ -36,15 +33,16 @@ priv struct MsgHdr {
 }
 
 @repr(C) @derive(Copy)
-priv struct PipeFds {
-    r: i32
-    w: i32
+pub struct PipeFds {
+    pub r: i32
+    pub w: i32
 }
 
-pub extern service ClipOs {
+pub shareable extern service ClipOs {
     fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
     fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
     fn pipe2(mut fds: PipeFds, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
     fn read_fd(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
     fn write_fd(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
     fn close_fd(fd: i32) -> i32 = "close"
@@ -133,6 +131,33 @@ priv fn wl_get_u64_ptr(p: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsaf
     wl_get_u32_ptr(p, off).to_u64() | (wl_get_u32_ptr(p, off + 4).to_u64() << 32)
 }
 
+priv struct PendingWrite {
+    fd: i32
+    data: Vec<u8>
+    sent: u64
+    deadline: u64
+}
+
+pub fn utf8_valid_prefix(raw: [u8]) -> u64 {
+    let end = raw.len()
+    let back: u64 = 0
+    while back < 4 && back < end {
+        let b = raw[end - 1 - back]
+        if (b & 0x80u8) == 0u8 { return end }
+        if (b & 0xc0u8) == 0xc0u8 {
+            let need: u64 = if (b & 0xf8u8) == 0xf0u8 { 4 } else if (b & 0xf0u8) == 0xe0u8 { 3 } else if (b & 0xe0u8) == 0xc0u8 { 2 } else { 1 }
+            return if back + 1 >= need { end } else { end - 1 - back }
+        }
+        back += 1
+    }
+    end
+}
+
+priv fn set_nonblocking(fd: i32) -> bool needs { ClipOs } {
+    let .Ok(flags) = try ClipOs.fcntl(fd, F_GETFL, 0) else { return false }
+    (try ClipOs.fcntl(fd, F_SETFL, flags | O_NONBLOCK)).is_ok()
+}
+
 /// Live Wayland data-control clipboard connection.
 pub linear struct Clipboard {
     sock: std.os.Fd
@@ -143,26 +168,36 @@ pub linear struct Clipboard {
     rx_fds: Vec<i32>
     next_id: u32
     seat_name: u32
-    seat_ver: u32
     mgr_name: u32
     mgr_iface: str
-    mgr_ver: u32
     mgr_id: u32
     device_id: u32
     sync_id: u32
     sync_done: bool
     active_source: u32
     sources: Map<u32, str>
+    dead_sources: Set<u32>
     pending_offers: Map<u32, Vec<str>>
     current_offer: u32
     current_mimes: Vec<str>
+    writes: Vec<PendingWrite>
     closed: bool
 }
 
 pub fn Clipboard.connect(runtime_dir: str, display: str) -> Option<Clipboard> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
     if display.is_empty() { return .None }
     let path = if display.starts_with("/") { display.clone() } else { std.path.join(runtime_dir, display) }
-    let .Some(sock) = (try std.sys.Unix.connect(path)).ok() else { return .None }
+    let conn = try std.sys.Unix.connect(path)
+    match move conn {
+        .Ok(sock) => Clipboard.connect_fd(move sock),
+        .Err(err) => {
+            log("clipboard cannot connect to $path: ${err.kind.message()}")
+            .None
+        },
+    }
+}
+
+pub fn Clipboard.connect_fd(move sock: std.os.Fd) -> Option<Clipboard> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
     let io_buf = ClipOs.malloc(IO_BUF_CAP)
     let cmsg_buf = ClipOs.malloc(CMSG_BUF_CAP)
     let iov_buf = ClipOs.malloc(16)
@@ -171,6 +206,7 @@ pub fn Clipboard.connect(runtime_dir: str, display: str) -> Option<Clipboard> ne
         if !cmsg_buf.is_null() { ClipOs.free(cmsg_buf) }
         if !iov_buf.is_null() { ClipOs.free(iov_buf) }
         std.sys.Net.close(move sock) ?? ()
+        log("clipboard cannot allocate socket buffers")
         return .None
     }
     let c = Clipboard {
@@ -182,28 +218,30 @@ pub fn Clipboard.connect(runtime_dir: str, display: str) -> Option<Clipboard> ne
         rx_fds: [],
         next_id: 3,
         seat_name: 0,
-        seat_ver: 0,
         mgr_name: 0,
         mgr_iface: "",
-        mgr_ver: 0,
         mgr_id: 0,
         device_id: 0,
         sync_id: 0,
         sync_done: false,
         active_source: 0,
         sources: Map.new<u32, str>(),
+        dead_sources: Set.new<u32>(),
         pending_offers: Map.new<u32, Vec<str>>(),
         current_offer: 0,
         current_mimes: [],
+        writes: [],
         closed: false,
     }
     let reg = WlMsg.new(WL_DISPLAY, 1u16)
     reg.put_u32(WL_REGISTRY)
     if !c.send_msg(reg.finish(), -1) || !c.roundtrip(500) {
+        log("clipboard Wayland registry handshake failed")
         c.close()
         return .None
     }
     if c.seat_name == 0 || c.mgr_name == 0 {
+        log("compositor lacks wl_seat or a data-control manager")
         c.close()
         return .None
     }
@@ -218,6 +256,7 @@ pub fn Clipboard.connect(runtime_dir: str, display: str) -> Option<Clipboard> ne
     c.mgr_id = mgr_id
     c.device_id = dev_id
     if !c.send_msg(get_dev.finish(), -1) || !c.roundtrip(500) {
+        log("clipboard data-device setup failed")
         c.close()
         return .None
     }
@@ -226,10 +265,19 @@ pub fn Clipboard.connect(runtime_dir: str, display: str) -> Option<Clipboard> ne
 
 pub fn Clipboard.fd(c: Clipboard) -> i32 { c.sock.borrow().raw_fd() }
 pub fn Clipboard.is_open(c: Clipboard) -> bool { !c.closed }
+pub fn Clipboard.has_writes(c: Clipboard) -> bool { !c.writes.is_empty() }
+
+pub fn Clipboard.write_fds(c: Clipboard) -> Vec<i32> {
+    let fds: Vec<i32> = []
+    fds.reserve(c.writes.len())
+    for w in c.writes { fds.push(w.fd) }
+    fds
+}
 
 pub fn Clipboard.close(move c: Clipboard) needs { std.sys.Net, ClipOs } {
-    let Clipboard { sock, io_buf, cmsg_buf, iov_buf, rx_fds, .. } = move c
+    let Clipboard { sock, io_buf, cmsg_buf, iov_buf, rx_fds, writes, .. } = move c
     for fd in rx_fds { let _ = ClipOs.close_fd(fd) }
+    for w in writes { let _ = ClipOs.close_fd(w.fd) }
     ClipOs.free(io_buf)
     ClipOs.free(cmsg_buf)
     ClipOs.free(iov_buf)
@@ -251,32 +299,31 @@ priv fn Clipboard.bind_global(mut c: Clipboard, name: u32, iface: str, version: 
     let _ = c.send_msg(m.finish(), -1)
 }
 
-priv fn Clipboard.send_msg(mut c: Clipboard, data: [u8], fd: i32) -> bool needs { ClipOs, std.Unsafe } {
-    if c.closed || data.len() == 0 || data.len() > IO_BUF_CAP { return false }
-    let sock_fd = c.sock.borrow().raw_fd()
+pub fn wl_send_raw(sock_fd: i32, io_buf: std.ffi.MutPtr<u8>, cmsg_buf: std.ffi.MutPtr<u8>, iov_buf: std.ffi.MutPtr<u8>, data: [u8], fd: i32) -> bool needs { ClipOs, std.Unsafe } {
+    if data.len() == 0 || data.len() > IO_BUF_CAP { return false }
     let sent: u64 = 0
     let pass_fd = fd
     while sent < data.len() {
         let chunk = data.len() - sent
-        for i in 0..chunk { c.io_buf.byte_add(i).write(data[sent + i]) }
-        wl_put_u64_ptr(c.iov_buf, 0, c.io_buf.raw())
-        wl_put_u64_ptr(c.iov_buf, 8, chunk)
+        for i in 0..chunk { io_buf.byte_add(i).write(data[sent + i]) }
+        wl_put_u64_ptr(iov_buf, 0, io_buf.raw())
+        wl_put_u64_ptr(iov_buf, 8, chunk)
         let ctrl: u64 = 0
         let ctrl_len: u64 = 0
         if pass_fd >= 0 {
-            for i in 0..24 { c.cmsg_buf.byte_add(i).write(0u8) }
-            wl_put_u64_ptr(c.cmsg_buf, 0, 20)
-            wl_put_u32_ptr(c.cmsg_buf, 8, SOL_SOCKET.to_u64().to_u32())
-            wl_put_u32_ptr(c.cmsg_buf, 12, SCM_RIGHTS.to_u64().to_u32())
-            wl_put_u32_ptr(c.cmsg_buf, 16, pass_fd.to_u64().to_u32())
-            ctrl = c.cmsg_buf.raw()
+            for i in 0..24 { cmsg_buf.byte_add(i).write(0u8) }
+            wl_put_u64_ptr(cmsg_buf, 0, 20)
+            wl_put_u32_ptr(cmsg_buf, 8, SOL_SOCKET.to_u64().to_u32())
+            wl_put_u32_ptr(cmsg_buf, 12, SCM_RIGHTS.to_u64().to_u32())
+            wl_put_u32_ptr(cmsg_buf, 16, pass_fd.to_u64().to_u32())
+            ctrl = cmsg_buf.raw()
             ctrl_len = 24
         }
         let hdr = MsgHdr {
             name: 0,
             namelen: 0,
             _pad0: 0,
-            iov: c.iov_buf.raw(),
+            iov: iov_buf.raw(),
             iovlen: 1,
             control: ctrl,
             controllen: ctrl_len,
@@ -290,16 +337,20 @@ priv fn Clipboard.send_msg(mut c: Clipboard, data: [u8], fd: i32) -> bool needs 
                 pass_fd = -1
             },
             .Err(err) if err.code == std.os.EINTR => (),
-            _ => {
-                c.closed = true
-                return false
-            },
+            _ => return false,
         }
     }
     true
 }
 
-priv fn Clipboard.recv_once(mut c: Clipboard, nonblock: bool) -> i64 needs { ClipOs, std.Unsafe } {
+priv fn Clipboard.send_msg(mut c: Clipboard, data: [u8], fd: i32) -> bool needs { ClipOs, std.Unsafe } {
+    if c.closed { return false }
+    if wl_send_raw(c.sock.borrow().raw_fd(), c.io_buf, c.cmsg_buf, c.iov_buf, data, fd) { return true }
+    c.closed = true
+    false
+}
+
+priv fn Clipboard.recv_once(mut c: Clipboard, nonblock: bool) -> i64 needs { std.sys.Stdio, ClipOs, std.Unsafe } {
     if c.closed { return -1 }
     let sock_fd = c.sock.borrow().raw_fd()
     let flags = MSG_CMSG_CLOEXEC | if nonblock { MSG_DONTWAIT } else { 0 }
@@ -320,6 +371,7 @@ priv fn Clipboard.recv_once(mut c: Clipboard, nonblock: bool) -> i64 needs { Cli
     match res {
         .Ok(n) => {
             if n == 0 {
+                log("clipboard Wayland connection closed")
                 c.closed = true
                 return 0
             }
@@ -345,20 +397,26 @@ priv fn Clipboard.recv_once(mut c: Clipboard, nonblock: bool) -> i64 needs { Cli
         },
         .Err(err) if err.code == std.os.EAGAIN || err.code == std.os.EINTR => -2,
         .Err(_) => {
+            log("clipboard Wayland socket read failed")
             c.closed = true
             -1
         },
     }
 }
 
-priv fn Clipboard.dispatch(mut c: Clipboard) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+priv fn Clipboard.dispatch(mut c: Clipboard) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
     let at: u64 = 0
-    while at + 8 <= c.rx.len() {
+    while at + 8 <= c.rx.len() && !c.closed {
         let obj = wl_u32(c.rx, at)
         let word = wl_u32(c.rx, at + 4).to_u64()
         let opcode = (word & 0xffff).to_u16()
         let size = word >> 16
-        if size < 8 || at + size > c.rx.len() { break }
+        if size < 8 || size % 4 != 0 {
+            log("clipboard received malformed Wayland header size $size")
+            c.closed = true
+            break
+        }
+        if at + size > c.rx.len() { break }
         c.handle_event(obj, opcode, c.rx[at + 8..at + size])
         at += size
     }
@@ -377,29 +435,65 @@ priv fn Clipboard.destroy_offer(mut c: Clipboard, id: u32) needs { ClipOs, std.U
     let _ = c.send_msg(m.finish(), -1)
 }
 
-priv fn Clipboard.write_peer_fd(fd: i32, text: str) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, ClipOs } {
-    let data = std.bytes.of_str(text)
+/// Attempts a non-blocking write to `fd` and returns bytes sent, or `None` when done or failed.
+priv fn try_write_nonblock(fd: i32, data: [u8], start: u64) -> Option<u64> needs { std.sys.Process, ClipOs } {
+    let sent = start
     let guard = (try std.sys.ignore_sigpipe_scoped()).ok()
-    let sent: u64 = 0
-    let deadline = std.sys.Clock.now() + 250000000
+    let pending: Option<u64> = .None
     while sent < data.len() {
         let res = try ClipOs.write_fd(fd, data[sent..])
         match res {
             .Ok(n) if n > 0 => sent += n.to_u64(),
             .Err(err) if err.code == std.os.EINTR => (),
             .Err(err) if err.code == std.os.EAGAIN => {
-                let now = std.sys.Clock.now()
-                if now >= deadline { break }
-                std.sys.Clock.sleep(std.time.millis(2))
+                pending = .Some(sent)
+                break
             },
             _ => break,
         }
     }
-    let _ = ClipOs.close_fd(fd)
     if move guard is .Some(g) { g.restore() }
+    pending
 }
 
-priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload: [u8]) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+priv fn Clipboard.queue_peer_write(mut c: Clipboard, fd: i32, text: str) needs { std.sys.Clock, std.sys.Process, ClipOs } {
+    if !set_nonblocking(fd) {
+        let _ = ClipOs.close_fd(fd)
+        return
+    }
+    let data = std.bytes.of_str(text)
+    match try_write_nonblock(fd, data, 0) {
+        .Some(sent) => {
+            c.writes.push(PendingWrite { fd, data: move data, sent, deadline: std.sys.Clock.now() + PEER_WRITE_DEADLINE_NS })
+        },
+        .None => {
+            let _ = ClipOs.close_fd(fd)
+        },
+    }
+}
+
+/// Advances queued non-blocking peer writes and returns any finished or expired fds to close after deregistering.
+pub fn Clipboard.drain_writes(mut c: Clipboard) -> Vec<i32> needs { std.sys.Clock, std.sys.Process, ClipOs } {
+    let closed_fds: Vec<i32> = []
+    if c.writes.is_empty() { return closed_fds }
+    let now = std.sys.Clock.now()
+    let keep: Vec<PendingWrite> = []
+    let taken = std.mem.replace(mut c.writes, [])
+    for w in move taken {
+        match try_write_nonblock(w.fd, w.data, w.sent) {
+            .Some(sent) if now < w.deadline => keep.push(PendingWrite { fd: w.fd, data: move w.data, sent, deadline: w.deadline }),
+            _ => closed_fds.push(w.fd),
+        }
+    }
+    c.writes = move keep
+    closed_fds
+}
+
+pub fn Clipboard.close_write_fds(fds: [i32]) needs { ClipOs } {
+    for fd in fds { let _ = ClipOs.close_fd(fd) }
+}
+
+priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload: [u8]) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
     if obj == WL_DISPLAY {
         if opcode == 0u16 && payload.len() >= 8 {
             let err_obj = wl_u32(payload, 0)
@@ -408,6 +502,8 @@ priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload:
             let msg = wl_str(payload, mut at) ?? ""
             log("clipboard Wayland error on $err_obj ($code): $msg")
             c.closed = true
+        } else if opcode == 1u16 && payload.len() >= 4 {
+            let _ = c.dead_sources.remove(wl_u32(payload, 0))
         }
         return
     }
@@ -417,18 +513,14 @@ priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload:
             let at: u64 = 4
             let .Some(iface) = wl_str(payload, mut at) else { return }
             if at + 4 > payload.len() { return }
-            let ver = wl_u32(payload, at)
             if iface == "wl_seat" && c.seat_name == 0 {
                 c.seat_name = name
-                c.seat_ver = ver
             } else if iface == "ext_data_control_manager_v1" {
                 c.mgr_name = name
                 c.mgr_iface = iface
-                c.mgr_ver = ver
             } else if iface == "zwlr_data_control_manager_v1" && c.mgr_iface != "ext_data_control_manager_v1" {
                 c.mgr_name = name
                 c.mgr_iface = iface
-                c.mgr_ver = ver
             }
         }
         return
@@ -447,6 +539,7 @@ priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload:
             c.current_offer = offer_id
             c.current_mimes = if offer_id != 0 { c.pending_offers.remove(offer_id) ?? [] } else { [] }
         } else if opcode == 2u16 {
+            log("clipboard data device finished")
             c.closed = true
         } else if opcode == 3u16 && payload.len() >= 4 {
             let offer_id = wl_u32(payload, 0)
@@ -460,12 +553,20 @@ priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload:
     if c.sources.get_view(obj) is .Some(t) {
         if opcode == 0u16 {
             let fd = c.rx_fds.try_remove(0) ?? -1
-            if fd >= 0 { Clipboard.write_peer_fd(fd, t.clone()) }
+            if fd >= 0 { c.queue_peer_write(fd, t.clone()) }
         } else if opcode == 1u16 {
             let _ = c.sources.remove(obj)
+            let _ = c.dead_sources.insert(obj)
             if c.active_source == obj { c.active_source = 0 }
             let m = WlMsg.new(obj, 1u16)
             let _ = c.send_msg(m.finish(), -1)
+        }
+        return
+    }
+    if c.dead_sources.contains(obj) {
+        if opcode == 0u16 {
+            let fd = c.rx_fds.try_remove(0) ?? -1
+            if fd >= 0 { let _ = ClipOs.close_fd(fd) }
         }
         return
     }
@@ -483,7 +584,7 @@ priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload:
 }
 
 /// Processes all pending Wayland clipboard events without blocking.
-pub fn Clipboard.pump(mut c: Clipboard) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+pub fn Clipboard.pump(mut c: Clipboard) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
     loop {
         let n = c.recv_once(true)
         if n <= 0 { break }
@@ -547,10 +648,11 @@ pub fn pick_text_mime(mimes: [str]) -> Option<str> {
     .None
 }
 
-/// Reads the current clipboard text as one line.
+/// Reads the current clipboard text as one line. Returns empty on timeout or disconnect.
 pub fn Clipboard.paste(mut c: Clipboard) -> str needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
     if c.closed { return "" }
     c.pump()
+    if c.closed { return "" }
     if c.active_source != 0 {
         if c.sources.get_view(c.active_source) is .Some(t) { return one_line(t.clone()) }
     }
@@ -569,19 +671,20 @@ pub fn Clipboard.paste(mut c: Clipboard) -> str needs { std.sys.Poll, std.sys.Cl
     let out = std.bytes.Bytes.new()
     let scratch = Vec.filled<u8>(4096, 0u8)
     let deadline = std.sys.Clock.now() + 500000000
+    let done = false
     let p = (try std.sys.Poll.open()).ok()
     if move p is .Some(poller) {
         let reg1 = (try std.sys.Poll.register(mut poller, fds.r, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
         let reg2 = (try std.sys.Poll.register(mut poller, c.fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))).is_ok()
         if reg1 && reg2 {
             let events: Vec<std.sys.PollEvent> = []
-            let done = false
-            while !done && out.len() < MAX_PASTE_BYTES {
+            while !done && !c.closed && out.len() < MAX_PASTE_BYTES {
                 let now = std.sys.Clock.now()
                 if now >= deadline { break }
                 events.clear()
                 if (try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))).is_err() { break }
                 c.pump()
+                if c.closed { break }
                 loop {
                     let res = try ClipOs.read_fd(fds.r, mut scratch)
                     match res {
@@ -610,5 +713,8 @@ pub fn Clipboard.paste(mut c: Clipboard) -> str needs { std.sys.Poll, std.sys.Cl
         std.sys.Poll.close(mut poller) ?? ()
     }
     let _ = ClipOs.close_fd(fds.r)
-    one_line(out.to_str() ?? "")
+    if !done { return "" }
+    let raw = out.view_of()
+    let valid = utf8_valid_prefix(raw)
+    one_line(std.text.from_utf8_slice(raw[..valid]) ?? "")
 }

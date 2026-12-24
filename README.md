@@ -48,7 +48,7 @@ Start Murmur with your session by adding this line to `~/.config/hypr/hyprland.l
 2. Release the key. Murmur pastes the text into the focused app.
 3. Press Escape or the capsule's close button to cancel.
 
-The text stays on your clipboard, so you can paste it again if the wrong window had focus.
+The text stays on your clipboard while Murmur is running, so you can paste it again if the wrong window had focus.
 
 Murmur pastes with Shift+Insert. Omarchy sets up Ghostty, foot, and Alacritty for that. Elsewhere, set your terminal to paste the clipboard with Shift+Insert, or it may paste your last mouse selection instead. If copying fails, Murmur types the text key by key.
 
@@ -82,6 +82,8 @@ Run `murmur help` for the full list. Other compositors have no hold shortcut, so
 | Whisper small | 190 MB | For modest hardware. |
 
 On an RTX 2080 Ti, a 6 second clip takes about 390 ms in Whisper large-v3 and about 35 ms in Parakeet. The text lands about 0.4 seconds after you release the key. Murmur frees the model after 10 idle minutes.
+
+Murmur downloads models with Blood's built-in HTTP and TLS 1.3 client. That client uses IPv4 only, ignores `HTTPS_PROXY`, and relies on early pre-alpha TLS. Every download is verified against its pinned SHA-256 hash before Murmur installs it.
 
 ### GPU selection
 

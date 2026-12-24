@@ -156,6 +156,30 @@ pub fn App.clipboard_fd(a: App) -> i32 {
     if a.clipboard is .Some(c) { c.fd() } else { -1 }
 }
 
+pub fn App.clipboard_write_fds(a: App) -> Vec<i32> {
+    if a.clipboard is .Some(c) { c.write_fds() } else { [] }
+}
+
+pub fn App.has_clipboard_writes(a: App) -> bool {
+    if a.clipboard is .Some(c) { c.has_writes() } else { false }
+}
+
+pub fn App.drain_clipboard_writes(mut a: App) -> Vec<i32> needs { Platform } {
+    let taken = std.mem.replace(mut a.clipboard, .None)
+    if move taken is .Some(c) {
+        let closed = c.drain_writes()
+        a.set_clipboard(.Some(move c))
+        return closed
+    }
+    []
+}
+
+priv fn App.ensure_clipboard(mut a: App) needs { Platform } {
+    if a.clipboard.is_some() { return }
+    let next = Clipboard.connect(a.paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? "")
+    a.set_clipboard(move next)
+}
+
 priv fn App.set_clipboard(mut a: App, move next: Option<Clipboard>) needs { Platform } {
     let old = std.mem.replace(mut a.clipboard, move next)
     if move old is .Some(c) { c.close() }
@@ -175,6 +199,7 @@ pub fn App.pump_clipboard(mut a: App) -> bool needs { Platform } {
 pub fn App.drop_clipboard(mut a: App) needs { Platform } { a.set_clipboard(.None) }
 
 priv fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
+    a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     if move taken is .Some(c) {
         let ok = c.write_text(text)
@@ -185,6 +210,7 @@ priv fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
 }
 
 priv fn App.paste_text(mut a: App) -> str needs { Platform } {
+    a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     if move taken is .Some(c) {
         let text = c.paste()
@@ -1104,6 +1130,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
         if a.win.copied.is_some() { sooner = std.f64.min(sooner, std.f64.max(1.0, a.copied_until - now)) }
     }
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
+    if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
     if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait

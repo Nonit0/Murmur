@@ -1,6 +1,6 @@
 # Murmur TODO
 
-Murmur currently contains 3,757 lines of Blood, 1,904 lines of handwritten C in `host/`, and 8,177 lines of generated Wayland C glue in `host/protocols/`. The long-term goal is to delete `host/`, drop all 12 linked C libraries in `package.blood`, and ship Murmur as a single pure Blood binary with zero external helper programs.
+Murmur currently contains 5,176 lines of Blood, 1,904 lines of handwritten C in `host/`, and 8,177 lines of generated Wayland C glue in `host/protocols/`. The long-term goal is to delete `host/`, drop all 12 linked C libraries in `package.blood`, and ship Murmur as a single pure Blood binary with zero external helper programs.
 
 ## Drop external helper programs
 
