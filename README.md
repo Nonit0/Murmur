@@ -17,7 +17,7 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 
 Install the packages on Arch Linux.
 
-	sudo pacman -S clang whisper-cpp ggml-cuda freetype2 harfbuzz fontconfig libxkbcommon wayland pipewire
+	sudo pacman -S clang whisper-cpp ggml-cuda libxkbcommon wayland pipewire
 
 ## Install
 

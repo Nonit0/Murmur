@@ -92,7 +92,7 @@ priv fn debug(msg: str) needs { std.sys.Env, std.sys.Stdio } {
     if std.sys.Env.var("MURMUR_DEBUG").is_some() { log(msg) }
 }
 
-pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Error } {
+pub fn App.start(move paths: Paths) -> App needs { Platform } fails { FontError, image.Error } {
     let art = Art.load()?
     let settings = load_settings(paths)
     if !can_run(model_by_id(settings.model)) {
@@ -107,7 +107,7 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
         settings: move settings,
         history: move history,
         quit: false,
-        kit: Kit { fonts: Fonts.new(), art: move art },
+        kit: Kit { fonts: Fonts.new()?, art: move art },
         still: false,
         phase: .Idle,
         held: false,

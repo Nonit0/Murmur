@@ -16,8 +16,8 @@ Each task removes one C file in `host/` and its linked system libraries, ordered
 - [ ] Rewrite `host/type.c` (168 lines) in Blood and drop `xkbcommon`. Build XKB keymap strings with `std.bytes.Bytes`, replace keysym lookups with a static Unicode keysym table, and drive `zwp_virtual_keyboard_v1` directly from Blood.
 - [x] Rewrite `host/tray.c` (288 lines) in Blood and drop `libsystemd`. Implement the D-Bus binary wire protocol over `std.sys.Unix` to serve `org.kde.StatusNotifierItem`, `com.canonical.dbusmenu`, and `org.freedesktop.portal.Settings`.
 - [ ] Rewrite `host/wayland.c` (607 lines), delete all 8,177 lines in `host/protocols/`, and drop `wayland-client`. Implement the Wayland binary wire protocol over a Unix domain socket with `SCM_RIGHTS` file descriptor passing, `memfd_create`, and `mmap`. Generate Blood protocol stubs directly from the Wayland XML files using Blood's `xml` package.
-- [ ] Rewrite `host/text.c` (194 lines) in Blood and drop `freetype`, `harfbuzz`, and `fontconfig`. Decompress bundled WOFF2 fonts with Blood's `brotli` package, parse TrueType and OpenType font tables, rasterize glyph outlines onto `Canvas`, and scan system font directories directly for fallback faces.
-- [ ] Replace the C `#embed` asset helpers in `host/text.c` once Blood supports compile-time binary embeds natively.
+- [x] Rewrite `host/text.c` (194 lines) in Blood and drop `freetype`, `harfbuzz`, and `fontconfig`. Decompress bundled WOFF2 fonts with Blood's `brotli` package, parse TrueType and OpenType font tables, rasterize glyph outlines onto `Canvas`, and scan system font directories directly for fallback faces.
+- [x] Replace the C `#embed` asset helpers in `host/text.c` once Blood supports compile-time binary embeds natively.
 - [ ] Rewrite `host/audio.c` (116 lines) in Blood and drop `pipewire-0.3`. Speak the native PipeWire socket protocol and SPA POD framing over shared `memfd` audio rings, or capture straight from ALSA PCM devices through `ioctl`.
 
 ## Pure Blood speech inference

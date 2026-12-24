@@ -12,19 +12,12 @@ pub struct Art {
     masks: Map<u64, Mask>
 }
 
-priv fn asset(id: i32) -> Vec<u8> needs { Host } {
-    let none: Vec<u8> = []
-    let out = Vec.filled<u8>(Host.asset(id, mut none).to_u64(), 0u8)
-    let _ = Host.asset(id, mut out)
-    out
-}
-
-pub fn Art.load() -> Art needs { Host } fails { image.Error } {
-    let img = image.decode(asset(ASSET_SPLATTER), image.Caps.default())?
+pub fn Art.load() -> Art fails { image.Error } {
+    let img = image.decode(font_asset(ASSET_SPLATTER), image.Caps.default())?
     Art {
         splatter: Canvas.from_rgba(img.w.to_i64(), img.h.to_i64(), img.pixels),
         ink: Canvas.new(0, 0),
-        drop: asset(ASSET_DROP),
+        drop: font_asset(ASSET_DROP),
         masks: Map.new(),
     }
 }

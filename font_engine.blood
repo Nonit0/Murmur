@@ -1,0 +1,337 @@
+/// Fonts and artwork in Blood: the bundled faces, the system fonts, shaping and glyph coverage.
+namespace murmur
+
+/// What finding and reading system fonts takes.
+pub bundle FontHost = { std.sys.Fs, std.sys.Env, std.sys.Stdio }
+
+/// One shaped glyph. Distances are 26.6 fixed-point pixels and `byte_offset` points into the text.
+@derive(Copy, Eq)
+pub struct ShapedGlyph {
+    pub face: i32
+    pub gid: i32
+    pub x_advance: i32
+    pub x_offset: i32
+    pub y_offset: i32
+    pub byte_offset: u64
+}
+
+pub struct FontEngine {
+    fonts: Vec<SfntFont>
+    unicode: UnicodeTables
+    /// Lookups chosen for each font and script.
+    plans: Vec<(u64, LayoutPlan)>
+    /// System font files. The first search for a fallback puts the best first.
+    candidates: Vec<str>
+    ranked: bool
+    /// What was found for each character that needed a fallback.
+    fallbacks: Map<u64, Fallback>
+}
+
+@derive(Copy)
+enum Fallback {
+    /// No font has the character, so the wanted face draws its empty box.
+    Missing
+    /// Only a color bitmap font has it. Coverage cannot show that, so it leaves a gap.
+    Blank
+    Face(u64)
+}
+
+priv const FACE_FALLBACK: u64 = 4
+priv const MAX_FACES: u64 = 16
+/// Faces 1 and 2 share one font, so faces and fonts are numbered apart.
+priv const FONT_OF_FACE: [u64; 4] = [0, 1, 1, 2]
+priv const FONT_FALLBACK: u64 = 3
+priv const MAX_FONT_DIR_DEPTH: u64 = 6
+
+/// Sans fonts to look for first, by file name.
+priv const SANS_FILES: [str; 12] = [
+    "LiberationSans-Regular",
+    "NotoSans-Regular",
+    "DejaVuSans",
+    "AdwaitaSans-Regular",
+    "Cantarell-Regular",
+    "Cantarell-VF",
+    "OpenSans-Regular",
+    "Arimo-Regular",
+    "Roboto-Regular",
+    "Ubuntu-R",
+    "Arial",
+    "FreeSans",
+]
+
+/// Fallback fonts to look in first, by the start of their file names.
+priv const FALLBACK_FILES: [str; 7] = [
+    "LiberationSans-Regular",
+    "NotoNaskhArabic-Regular",
+    "JetBrainsMonoNerdFont-Regular",
+    "NotoSansCJK-Regular",
+    "NotoSans-Regular",
+    "DejaVuSans",
+    "NotoSans",
+]
+
+/// Styles that a fallback avoids while a regular face is available.
+priv const OTHER_STYLES: [str; 14] = [
+    "Bold", "Black", "Heavy", "Light", "Thin", "Medium", "Italic", "Oblique", "Condensed", "Serif", "Mono", "Vertical", "Rotated", "Unjoined",
+]
+
+/// Loads the bundled fonts and finds the system sans.
+pub fn FontEngine.init() -> FontEngine needs { FontHost } fails { FontError } {
+    let title = SfntFont.parse(woff2_decode(unpack(DATA_ANTON))?, 0)?
+    let mono = SfntFont.parse(woff2_decode(unpack(DATA_OPENMONO))?, 0)?
+    let e = FontEngine {
+        fonts: [move title, move mono],
+        unicode: UnicodeTables.load(),
+        plans: [],
+        candidates: find_font_files(font_dirs()),
+        ranked: false,
+        fallbacks: Map.new(),
+    }
+    let sans = e.load_sans()?
+    e.fonts.push(move sans)
+    e
+}
+
+/// The bytes of a bundled picture, the drop as SVG or the splatter as PNG.
+pub fn font_asset(id: i32) -> Vec<u8> { if id == 0 { std.bytes.of_str(DATA_DROP) } else { unpack(DATA_SPLATTER) } }
+
+priv fn unpack(text: str) -> Vec<u8> { std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard) ?? [] }
+
+/// Fontconfig's usual directories. The user's own come first.
+priv fn font_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(data) && !data.is_empty() {
+        out.push(std.path.join(data, "fonts"))
+    } else if !home.is_empty() {
+        out.push(std.path.join(home, ".local/share/fonts"))
+    }
+    if !home.is_empty() { out.push(std.path.join(home, ".fonts")) }
+    out.push("/usr/local/share/fonts")
+    out.push("/usr/share/fonts")
+    out
+}
+
+priv fn find_font_files(dirs: Vec<str>) -> Vec<str> needs { FontHost } {
+    let out: Vec<str> = []
+    for dir in dirs { list_fonts(dir, 0, mut out) }
+    debug("found ${out.len()} system font files")
+    out
+}
+
+priv fn list_fonts(dir: str, depth: u64, mut out: Vec<str>) needs { FontHost } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            debug("skipped fonts in $dir: ${kind.message()}")
+            return
+        },
+    }
+    for entry in entries {
+        let path = std.path.join(dir, entry.name)
+        if is_font_file(entry.name) {
+            out.push(path)
+        } else if !(entry.kind is .File) && depth < MAX_FONT_DIR_DEPTH && !entry.name.contains(".") {
+            list_fonts(path, depth + 1, mut out)
+        }
+    }
+}
+
+priv fn is_font_file(name: str) -> bool { name.ends_with(".ttf") || name.ends_with(".otf") || name.ends_with(".ttc") || name.ends_with(".TTF") || name.ends_with(".OTF") }
+
+/// The file name without its directory and extension.
+priv fn font_stem(path: str) -> view str {
+    let start: u64 = 0
+    let end = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            start = i + 1
+            end = path.len()
+        } else if path.byte(i) == '.' {
+            end = i
+        }
+    }
+    path[start..end]
+}
+
+priv fn FontEngine.load_sans(e: FontEngine) -> SfntFont needs { FontHost } fails { FontError } {
+    for name in SANS_FILES {
+        for path in e.candidates {
+            if font_stem(path) != name { continue }
+            if read_font(path) is .Some(f) && f.has_outlines() && f.glyph_for('a') != 0 { return move f }
+        }
+    }
+    for path in ranked_fallbacks(e.candidates) {
+        if read_font(path) is .Some(f) && f.has_outlines() && f.glyph_for('a') != 0 { return move f }
+    }
+    log("no system sans font found")
+    fail .NoSystemFont
+}
+
+priv fn read_font(path: str) -> Option<SfntFont> needs { FontHost } {
+    try {
+        let f = SfntFont.parse(std.sys.Fs.read(path)?, 0)?
+        debug("loaded font $path")
+        .Some(move f)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log("cannot read $path: ${kind.message()}")
+            .None
+        },
+        FontError.Malformed | FontError.NoSystemFont => {
+            log("cannot use the font $path")
+            .None
+        },
+    }
+}
+
+/// Orders fonts so that plain sans faces come before other styles.
+priv fn ranked_fallbacks(paths: Vec<str>) -> Vec<str> {
+    let rows: Vec<(u64, str)> = []
+    for path in paths { rows.push((fallback_rank(font_stem(path)), path.clone())) }
+    rows.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let out: Vec<str> = []
+    for r in rows { out.push(r.1.clone()) }
+    out
+}
+
+priv fn fallback_rank(stem: str) -> u64 {
+    let rank = FALLBACK_FILES.len()
+    for i in 0..FALLBACK_FILES.len() {
+        if stem.starts_with(FALLBACK_FILES[i]) {
+            rank = i
+            break
+        }
+    }
+    if rank < 3 || stem == "NotoSansCJK-Regular" { return rank }
+    for style in OTHER_STYLES { if stem.contains(style) { rank += 100 } }
+    rank
+}
+
+/// Maps the file and looks only at the tables a search needs. `outlined` asks for a glyph that scales.
+priv fn file_has(path: str, cp: u64, outlined: bool) -> bool needs { std.sys.Fs } {
+    try {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        let has = data_has(map.view_of(), cp, outlined)
+        map.close()?
+        has
+    } catch { std.sys.IoError { .. } | std.os.Errno { .. } => false }
+}
+
+priv fn data_has(d: [u8], cp: u64, outlined: bool) -> bool {
+    let face = face_start(d, 0)
+    let drawn = find_table(d, face, TAG_GLYF).len > 0 || find_table(d, face, TAG_CFF).len > 0
+    (drawn || !outlined) && find_char_map(d, face).glyph(d, cp) != 0
+}
+
+/// The font behind a face, or `.None` when there is no such face.
+priv fn FontEngine.font_index(e: FontEngine, face: i32) -> Option<u64> {
+    if face < 0 { return .None }
+    let slot = face.to_u64()
+    let font = if slot < FACE_FALLBACK { FONT_OF_FACE[slot] } else { slot - FACE_FALLBACK + FONT_FALLBACK }
+    if font < e.fonts.len() { .Some(font) } else { .None }
+}
+
+/// Finds a face that draws `cp`, for names and scripts the wanted face lacks.
+priv fn FontEngine.fallback_for(mut e: FontEngine, cp: u64) -> Fallback needs { FontHost } {
+    if e.fallbacks.get_cloned(cp) is .Some(known) { return known }
+    let found = e.search_fallback(cp)
+    e.fallbacks.insert(cp, found)
+    found
+}
+
+priv fn FontEngine.search_fallback(mut e: FontEngine, cp: u64) -> Fallback needs { FontHost } {
+    for i in FONT_FALLBACK..e.fonts.len() {
+        if e.fonts[i].glyph_for(cp) != 0 { return .Face(i - FONT_FALLBACK + FACE_FALLBACK) }
+    }
+    if cp < 32 { return .Missing }
+    if !e.ranked {
+        e.candidates = ranked_fallbacks(e.candidates)
+        e.ranked = true
+    }
+    let slot = e.fonts.len() - FONT_FALLBACK + FACE_FALLBACK
+    for path in e.candidates {
+        if slot >= MAX_FACES { break }
+        if !file_has(path, cp, true) { continue }
+        if read_font(path) is .Some(f) {
+            e.fonts.push(move f)
+            return .Face(slot)
+        }
+    }
+    for path in e.candidates { if file_has(path, cp, false) { return .Blank } }
+    debug("no system font has character $cp")
+    .Missing
+}
+
+priv fn FontEngine.plan_for(mut e: FontEngine, font: u64, script: Script) -> u64 {
+    let key = font * 16 + script.index()
+    for i in 0..e.plans.len() { if e.plans[i].0 == key { return i } }
+    e.plans.push((key, e.fonts[font].plan(script.tag())))
+    e.plans.len() - 1
+}
+
+/// Lays out one line. Characters the face lacks come from fallback faces.
+pub fn FontEngine.shape(mut e: FontEngine, face: i32, size: i32, text: str) -> Vec<ShapedGlyph> needs { FontHost } {
+    let out: Vec<ShapedGlyph> = []
+    let .Some(font) = e.font_index(face) else { return out }
+    if text.is_empty() || size <= 0 { return out }
+    let px = size.to_i64()
+    let items = e.unicode.decode(text)
+    let script = Script.of(items)
+    let plan = e.plan_for(font, script)
+    e.fonts[font].shape_items(e.unicode, e.plans[plan].1, script.is_rtl(), px, mut items)
+    for i in 0..items.len() {
+        let it = items[i]
+        let g = ShapedGlyph {
+            face,
+            gid: it.gid.to_i32(),
+            x_advance: it.advance.to_i32(),
+            x_offset: it.x.to_i32(),
+            y_offset: it.y.to_i32(),
+            byte_offset: it.byte,
+        }
+        if it.gid == 0 && !it.hidden {
+            match e.fallback_for(it.cp) {
+                .Face(alt) => {
+                    let other = alt - FACE_FALLBACK + FONT_FALLBACK
+                    let gid = e.fonts[other].glyph_for(it.cp)
+                    g.face = alt.to_i32()
+                    g.gid = gid.to_i32()
+                    g.x_advance = mul_fix(e.fonts[other].advance_units(gid), e.fonts[other].scale(px)).to_i32()
+                },
+                .Blank => {
+                    let joined = i > 0 && items[i - 1].byte == it.byte
+                    g.gid = e.fonts[font].glyph_for(' ').to_i32()
+                    g.x_advance = if joined { 0 } else { (px * 5 / 4).to_i32() }
+                },
+                .Missing => {},
+            }
+        }
+        out.push(g)
+    }
+    out
+}
+
+/// Draws one glyph, shifted right by `sub` quarters of a pixel.
+pub fn FontEngine.glyph(e: FontEngine, face: i32, size: i32, gid: i32, sub: i32) -> GlyphImage {
+    let blank = GlyphImage { w: 0, h: 0, left: 0, top: 0, px: [] }
+    let .Some(font) = e.font_index(face) else { return blank }
+    if gid < 0 || size <= 0 { return blank }
+    let o = e.fonts[font].outline(gid.to_u64(), size.to_i64())
+    if face == FACE_MONO_BOLD {
+        // The same synthetic weight a browser gives a missing bold.
+        let w = std.f64.round(size.to_f64() / 26.0).to_i64()
+        embolden(mut o, w)
+        o.shift(0, -(w / 2), -(w / 2))
+    }
+    o.shift(0, sub.to_i64() * 16, 0)
+    rasterize(move o)
+}
+
+/// Ascent and descent in 26.6 pixels, unrounded, for CSS line boxes.
+pub fn FontEngine.font_metrics(e: FontEngine, face: i32, size: i32) -> (i32, i32) {
+    let .Some(font) = e.font_index(face) else { return (0, 0) }
+    let units = e.fonts[font].units.to_f64()
+    let up = std.f64.round(e.fonts[font].ascent.to_f64() * size.to_f64() / units)
+    let down = std.f64.round(-(e.fonts[font].descent.to_f64()) * size.to_f64() / units)
+    (up.to_i64().to_i32(), down.to_i64().to_i32())
+}

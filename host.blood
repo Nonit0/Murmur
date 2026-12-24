@@ -1,4 +1,4 @@
-/// The C host: Wayland, PipeWire, speech engines, font files and the tray. Everything it reports
+/// The C host: Wayland, PipeWire, speech engines and the tray. Everything it reports
 /// arrives as five-integer events. Every decision about them is made in Blood.
 namespace murmur
 
@@ -85,10 +85,4 @@ pub extern service Host {
     fn speech_cancel() = "murmur_speech_cancel"
     fn speech_unload() = "murmur_speech_unload"
     fn speech_text(mut out: [u8]) -> i32 = "murmur_speech_text"
-
-    fn font_init() -> i32 = "murmur_font_init"
-    fn text_shape(face: i32, size: i32, text: [u8], mut out: [i32]) -> i32 = "murmur_text_shape"
-    fn glyph(face: i32, size: i32, gid: i32, sub: i32, mut out: [u8], mut metrics: [i32]) -> i32 = "murmur_glyph"
-    fn font_metrics(face: i32, size: i32, mut out: [i32]) = "murmur_font_metrics"
-    fn asset(id: i32, mut out: [u8]) -> i32 = "murmur_asset"
 }

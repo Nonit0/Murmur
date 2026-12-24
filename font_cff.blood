@@ -1,0 +1,365 @@
+/// CFF outlines, the format of most Chinese, Japanese and Korean system fonts.
+namespace murmur
+
+pub struct CffFont {
+    glyphs: u64
+    global_subrs: u64
+    /// Chooses the entry of `local_subrs` for each glyph. Zero when there is only one.
+    select: u64
+    local_subrs: Vec<u64>
+}
+
+priv const MAX_SUBR_DEPTH: u64 = 10
+priv const MAX_STACK: u64 = 513
+
+/// An INDEX is a count, an offset size, the offsets and the data.
+priv fn index_count(d: [u8], at: u64) -> u64 { if at == 0 { 0 } else { read_u16(d, at) } }
+
+priv fn index_offset(d: [u8], at: u64, i: u64) -> u64 {
+    let size = read_u8(d, at + 2)
+    let v: u64 = 0
+    for k in 0..std.num.min(size, 4) { v = (v << 8) | read_u8(d, at + 3 + i * size + k) }
+    v
+}
+
+priv fn index_item(d: [u8], at: u64, i: u64) -> Option<FontTable> {
+    let count = index_count(d, at)
+    if i >= count { return .None }
+    let data = at + 2 + (count + 1) * read_u8(d, at + 2)
+    let from = index_offset(d, at, i)
+    let to = index_offset(d, at, i + 1)
+    if from == 0 || to < from || data + to > d.len() { return .None }
+    .Some(FontTable { at: data + from, len: to - from })
+}
+
+priv fn index_end(d: [u8], at: u64) -> u64 {
+    let count = index_count(d, at)
+    if count == 0 { at + 2 } else { at + 2 + (count + 1) * read_u8(d, at + 2) + index_offset(d, at, count) }
+}
+
+/// The operands of one DICT entry. Two-byte operators are 0x0c00 plus the second byte.
+priv fn dict_entry(d: [u8], dict: FontTable, wanted: u64) -> Vec<i64> {
+    let at = dict.at
+    let args: Vec<i64> = []
+    while at < dict.at + dict.len {
+        let b = read_u8(d, at)
+        at += 1
+        if b <= 21 {
+            let op = if b == 12 { 0x0c00 | read_u8(d, at) } else { b }
+            if b == 12 { at += 1 }
+            if op == wanted { return args }
+            args = []
+        } else if b == 28 {
+            args.push(read_i16(d, at))
+            at += 2
+        } else if b == 29 {
+            args.push(read_u32(d, at).to_i32().to_i64())
+            at += 4
+        } else if b == 30 {
+            while at < d.len() && read_u8(d, at) & 15 != 15 { at += 1 }
+            at += 1
+            args.push(0)
+        } else if b >= 32 {
+            args.push(short_operand(d, mut at, b))
+        }
+    }
+    []
+}
+
+priv fn short_operand(d: [u8], mut at: u64, b: u64) -> i64 {
+    if b < 247 { return b.to_i64() - 139 }
+    at += 1
+    let low = read_u8(d, at - 1).to_i64()
+    if b < 251 { (b.to_i64() - 247) * 256 + low + 108 } else { -(b.to_i64() - 251) * 256 - low - 108 }
+}
+
+priv fn dict_offset(d: [u8], dict: FontTable, wanted: u64) -> u64 {
+    let args = dict_entry(d, dict, wanted)
+    if args.is_empty() || args[0] < 0 { 0 } else { args[0].to_u64() }
+}
+
+priv fn local_subrs_of(d: [u8], cff: u64, dict: FontTable) -> u64 {
+    let args = dict_entry(d, dict, 18)
+    if args.len() < 2 || args[0] < 0 || args[1] < 0 { return 0 }
+    let private_dict = FontTable { at: cff + args[1].to_u64(), len: args[0].to_u64() }
+    let subrs = dict_offset(d, private_dict, 19)
+    if subrs == 0 { 0 } else { private_dict.at + subrs }
+}
+
+pub fn CffFont.parse(d: [u8], at: u64) -> CffFont fails { FontError } {
+    let tops = index_end(d, at + read_u8(d, at + 2))
+    let .Some(top) = index_item(d, tops, 0) else { fail .Malformed }
+    let glyphs = dict_offset(d, top, 17)
+    if glyphs == 0 { fail .Malformed }
+    let global_subrs = index_end(d, index_end(d, tops))
+    let fonts = dict_offset(d, top, 0x0c24)
+    if fonts == 0 { return CffFont { glyphs: at + glyphs, global_subrs, select: 0, local_subrs: [local_subrs_of(d, at, top)] } }
+    let local_subrs: Vec<u64> = []
+    for i in 0..index_count(d, at + fonts) {
+        local_subrs.push(if index_item(d, at + fonts, i) is .Some(dict) { local_subrs_of(d, at, dict) } else { 0 })
+    }
+    let select = dict_offset(d, top, 0x0c25)
+    CffFont { glyphs: at + glyphs, global_subrs, select: if select == 0 { 0 } else { at + select }, local_subrs }
+}
+
+priv fn CffFont.subrs_for(c: CffFont, d: [u8], gid: u64) -> u64 {
+    let which: u64 = 0
+    if c.select != 0 && read_u8(d, c.select) == 0 {
+        which = read_u8(d, c.select + 1 + gid)
+    } else if c.select != 0 {
+        let low: u64 = 0
+        let high = read_u16(d, c.select + 1)
+        while low + 1 < high {
+            let mid = (low + high) / 2
+            if read_u16(d, c.select + 3 + mid * 3) <= gid { low = mid } else { high = mid }
+        }
+        which = read_u8(d, c.select + 5 + low * 3)
+    }
+    if which < c.local_subrs.len() { c.local_subrs[which] } else { 0 }
+}
+
+/// A Type 2 charstring being drawn. Numbers are 16.16 font units.
+struct Pen {
+    stack: Vec<i64>
+    x: i64
+    y: i64
+    stems: u64
+    /// The width comes before the first operator's own operands.
+    width_read: bool
+    open: bool
+    done: bool
+    scale: i64
+    local_subrs: u64
+}
+
+pub fn CffFont.outline(c: CffFont, d: [u8], gid: u64, scale: i64, mut o: Outline) {
+    let .Some(code) = index_item(d, c.glyphs, gid) else { return }
+    let p = Pen { stack: [], x: 0, y: 0, stems: 0, width_read: false, open: false, done: false, scale, local_subrs: c.subrs_for(d, gid) }
+    c.run_code(d, code, 0, mut p, mut o)
+    p.close(mut o)
+}
+
+priv fn Pen.close(mut p: Pen, mut o: Outline) {
+    if p.open && o.xs.len() > 0 { o.ends.push(o.xs.len() - 1) }
+    p.open = false
+}
+
+priv fn Pen.put(p: Pen, mut o: Outline, kind: u8) { o.add((mul_fix(p.x, p.scale) + 0x8000) >> 16, (mul_fix(p.y, p.scale) + 0x8000) >> 16, kind) }
+
+priv fn Pen.move_by(mut p: Pen, mut o: Outline, dx: i64, dy: i64) {
+    p.close(mut o)
+    p.x += dx
+    p.y += dy
+}
+
+/// A path starts at the first line or curve after a move.
+priv fn Pen.begin(mut p: Pen, mut o: Outline) {
+    if p.open { return }
+    p.put(mut o, ON_CURVE)
+    p.open = true
+}
+
+priv fn Pen.line_by(mut p: Pen, mut o: Outline, dx: i64, dy: i64) {
+    p.begin(mut o)
+    p.x += dx
+    p.y += dy
+    p.put(mut o, ON_CURVE)
+}
+
+priv fn Pen.curve_by(mut p: Pen, mut o: Outline, a: (i64, i64), b: (i64, i64), c: (i64, i64)) {
+    p.begin(mut o)
+    p.x += a.0
+    p.y += a.1
+    p.put(mut o, CUBIC)
+    p.x += b.0
+    p.y += b.1
+    p.put(mut o, CUBIC)
+    p.x += c.0
+    p.y += c.1
+    p.put(mut o, ON_CURVE)
+}
+
+@inline
+priv fn Pen.arg(p: Pen, i: u64) -> i64 { if i < p.stack.len() { p.stack[i] } else { 0 } }
+
+/// Drops the width when the first operator has one operand more than it takes.
+priv fn Pen.skip_width(mut p: Pen, extra: bool) {
+    if !p.width_read && extra && !p.stack.is_empty() { let _ = p.stack.remove(0) ?? 0 }
+    p.width_read = true
+}
+
+priv fn Pen.add_stems(mut p: Pen) {
+    p.skip_width(p.stack.len() % 2 == 1)
+    p.stems += p.stack.len() / 2
+    p.stack.clear()
+}
+
+priv fn CffFont.call(c: CffFont, d: [u8], subrs: u64, depth: u64, mut p: Pen, mut o: Outline) {
+    let count = index_count(d, subrs)
+    let bias: i64 = if count < 1240 { 107 } else if count < 33900 { 1131 } else { 32768 }
+    if p.stack.is_empty() || depth >= MAX_SUBR_DEPTH { return }
+    let i = (p.stack[p.stack.len() - 1] >> 16) + bias
+    p.stack.truncate(p.stack.len() - 1)
+    if i < 0 { return }
+    if index_item(d, subrs, i.to_u64()) is .Some(code) { c.run_code(d, code, depth + 1, mut p, mut o) }
+}
+
+priv fn CffFont.run_code(c: CffFont, d: [u8], code: FontTable, depth: u64, mut p: Pen, mut o: Outline) {
+    let at = code.at
+    let end = code.at + code.len
+    while at < end && !p.done && o.xs.len() < MAX_OUTLINE_POINTS {
+        let b = read_u8(d, at)
+        at += 1
+        if b == 28 || b >= 32 {
+            if p.stack.len() >= MAX_STACK { return }
+            if b == 28 {
+                p.stack.push(read_i16(d, at) << 16)
+                at += 2
+            } else if b == 255 {
+                p.stack.push(read_u32(d, at).to_i32().to_i64())
+                at += 4
+            } else {
+                p.stack.push(short_operand(d, mut at, b) << 16)
+            }
+            continue
+        }
+        match b {
+            1 | 3 | 18 | 23 => p.add_stems(),
+            19 | 20 => {
+                p.add_stems()
+                at += (p.stems + 7) / 8
+            },
+            10 => c.call(d, p.local_subrs, depth, mut p, mut o),
+            29 => c.call(d, c.global_subrs, depth, mut p, mut o),
+            11 => { return },
+            12 => {
+                p.flex(mut o, read_u8(d, at))
+                p.stack.clear()
+                at += 1
+            },
+            14 => { p.done = true },
+            _ => {
+                p.draw(mut o, b)
+                p.stack.clear()
+            },
+        }
+    }
+}
+
+priv fn Pen.draw(mut p: Pen, mut o: Outline, op: u64) {
+    match op {
+        4 => {
+            p.skip_width(p.stack.len() > 1)
+            p.move_by(mut o, 0, p.arg(0))
+        },
+        21 => {
+            p.skip_width(p.stack.len() > 2)
+            p.move_by(mut o, p.arg(0), p.arg(1))
+        },
+        22 => {
+            p.skip_width(p.stack.len() > 1)
+            p.move_by(mut o, p.arg(0), 0)
+        },
+        5 => p.lines(mut o, 0, p.stack.len()),
+        6 => p.steps(mut o, true),
+        7 => p.steps(mut o, false),
+        8 => p.curves(mut o, 0, p.stack.len()),
+        24 => {
+            let split = p.stack.len() - std.num.min(p.stack.len(), 2)
+            p.curves(mut o, 0, split)
+            p.lines(mut o, split / 6 * 6, p.stack.len())
+        },
+        25 => {
+            let split = p.stack.len() - std.num.min(p.stack.len(), 6)
+            p.lines(mut o, 0, split)
+            p.curves(mut o, split / 2 * 2, p.stack.len())
+        },
+        26 => p.even_curves(mut o, false),
+        27 => p.even_curves(mut o, true),
+        30 => p.turning_curves(mut o, false),
+        31 => p.turning_curves(mut o, true),
+        _ => {},
+    }
+}
+
+priv fn Pen.lines(mut p: Pen, mut o: Outline, from: u64, to: u64) {
+    let i = from
+    while i + 2 <= to {
+        p.line_by(mut o, p.arg(i), p.arg(i + 1))
+        i += 2
+    }
+}
+
+/// Lines that alternate between the two axes.
+priv fn Pen.steps(mut p: Pen, mut o: Outline, across: bool) {
+    let flat = across
+    for i in 0..p.stack.len() {
+        let v = p.arg(i)
+        if flat { p.line_by(mut o, v, 0) } else { p.line_by(mut o, 0, v) }
+        flat = !flat
+    }
+}
+
+priv fn Pen.curves(mut p: Pen, mut o: Outline, from: u64, to: u64) {
+    let i = from
+    while i + 6 <= to {
+        p.curve_by(mut o, (p.arg(i), p.arg(i + 1)), (p.arg(i + 2), p.arg(i + 3)), (p.arg(i + 4), p.arg(i + 5)))
+        i += 6
+    }
+}
+
+/// Curves that start and end along the same axis.
+priv fn Pen.even_curves(mut p: Pen, mut o: Outline, across: bool) {
+    let i: u64 = p.stack.len() % 4 % 2
+    let cross = if i == 1 { p.arg(0) } else { 0 }
+    while i + 4 <= p.stack.len() {
+        let mid = (p.arg(i + 1), p.arg(i + 2))
+        if across {
+            p.curve_by(mut o, (p.arg(i), cross), mid, (p.arg(i + 3), 0))
+        } else {
+            p.curve_by(mut o, (cross, p.arg(i)), mid, (0, p.arg(i + 3)))
+        }
+        cross = 0
+        i += 4
+    }
+}
+
+/// Curves that start along one axis and end along the other.
+priv fn Pen.turning_curves(mut p: Pen, mut o: Outline, across: bool) {
+    let flat = across
+    let n = p.stack.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let last = if n - i == 5 { p.arg(i + 4) } else { 0 }
+        let mid = (p.arg(i + 1), p.arg(i + 2))
+        if flat {
+            p.curve_by(mut o, (p.arg(i), 0), mid, (last, p.arg(i + 3)))
+        } else {
+            p.curve_by(mut o, (0, p.arg(i)), mid, (p.arg(i + 3), last))
+        }
+        flat = !flat
+        i += 4
+    }
+}
+
+priv fn Pen.flex(mut p: Pen, mut o: Outline, op: u64) {
+    match op {
+        35 => p.curves(mut o, 0, 12),
+        34 => {
+            p.curve_by(mut o, (p.arg(0), 0), (p.arg(1), p.arg(2)), (p.arg(3), 0))
+            p.curve_by(mut o, (p.arg(4), 0), (p.arg(5), -p.arg(2)), (p.arg(6), 0))
+        },
+        36 => {
+            p.curve_by(mut o, (p.arg(0), p.arg(1)), (p.arg(2), p.arg(3)), (p.arg(4), 0))
+            p.curve_by(mut o, (p.arg(5), 0), (p.arg(6), p.arg(7)), (p.arg(8), -(p.arg(1) + p.arg(3) + p.arg(7))))
+        },
+        37 => {
+            let dx = p.arg(0) + p.arg(2) + p.arg(4) + p.arg(6) + p.arg(8)
+            let dy = p.arg(1) + p.arg(3) + p.arg(5) + p.arg(7) + p.arg(9)
+            let last = if dx.abs() > dy.abs() { (p.arg(10), -dy) } else { (-dx, p.arg(10)) }
+            p.curves(mut o, 0, 6)
+            p.curve_by(mut o, (p.arg(6), p.arg(7)), (p.arg(8), p.arg(9)), last)
+        },
+        _ => {},
+    }
+}

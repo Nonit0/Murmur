@@ -10,7 +10,6 @@ Package {
                 "host/wayland.c",
                 "host/audio.c",
                 "host/speech.c",
-                "host/text.c",
                 "host/type.c",
                 "host/protocols/xdg-shell.c",
                 "host/protocols/viewporter.c",
@@ -25,8 +24,6 @@ Package {
             c_flags: [
                 "-O2",
                 "-Wno-c23-extensions",
-                "-I/usr/include/freetype2",
-                "-I/usr/include/harfbuzz",
                 "-I/usr/include/pipewire-0.3",
                 "-I/usr/include/spa-0.2",
                 "-D_REENTRANT",
@@ -35,9 +32,6 @@ Package {
                 "wayland-client",
                 "xkbcommon",
                 "pipewire-0.3",
-                "freetype",
-                "harfbuzz",
-                "fontconfig",
                 "whisper",
                 "parakeet",
                 "ggml",
@@ -47,6 +41,7 @@ Package {
         }
     } }
     deps: [
+        Dep { name: "brotli", source: .Blood },
         Dep { name: "svg", source: .Blood },
         Dep { name: "image", source: .Blood },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },

@@ -1,0 +1,694 @@
+/// OpenType GSUB and GPOS lookups over a run of glyphs.
+namespace murmur
+
+/// One glyph while a run is shaped. Distances are 26.6 pixels.
+@derive(Copy)
+struct ShapeItem {
+    gid: u64
+    cp: u64
+    byte: u64
+    /// The GDEF class. 1 is a base, 2 a ligature and 3 a mark.
+    class: u8 = 0
+    /// The Unicode combining class.
+    order: u8 = 0
+    /// A character that shows nothing unless a lookup replaces it.
+    hidden: bool = false
+    /// Joins a ligature with the marks inside it. `part` counts from one.
+    ligature: u32 = 0
+    part: u16 = 0
+    advance: i64 = 0
+    x: i64 = 0
+    y: i64 = 0
+    /// How many glyphs back the glyph this mark sits on is, or zero.
+    host: u32 = 0
+}
+
+struct LookupStep {
+    at: u64
+    flags: u64
+    kind: u64
+    /// One bit for every glyph the lookup can start on.
+    starts: Vec<u64>
+}
+
+pub struct LayoutPlan { subs: Vec<LookupStep>, places: Vec<LookupStep>, use_kern: bool }
+
+/// Which table a lookup belongs to, and the pixel scale for placements.
+@derive(Copy)
+struct LayoutPass { placing: bool, lookups: u64, size: i64 }
+
+@derive(Copy)
+enum GlyphTest { Id, Class(u64), Coverage(u64) }
+
+priv const MARK_CLASS: u8 = 3
+priv const MAX_LOOKUP_DEPTH: u64 = 6
+/// Limits that sound fonts never reach, so that a damaged one cannot hold up a frame.
+priv const MAX_LOOKUPS: u64 = 1024
+priv const MAX_SUBTABLES: u64 = 1024
+priv const WORK_PER_GLYPH: u64 = 4096
+priv const MAX_ITEMS: u64 = 65_536
+priv const SUB_FEATURES: str = "ccmp locl rlig calt clig liga rclt rvrn"
+priv const PLACE_FEATURES: str = "kern mark mkmk abvm blwm dist curs"
+
+priv fn tag_of(name: str) -> u64 { read_u32(std.bytes.of_str(name), 0) }
+
+priv fn coverage_of(d: [u8], at: u64, gid: u64) -> Option<u64> {
+    let ranges = read_u16(d, at) == 2
+    let low: u64 = 0
+    let high = read_u16(d, at + 2)
+    while low < high {
+        let mid = (low + high) / 2
+        let row = at + 4 + mid * (if ranges { 6 } else { 2 })
+        let first = read_u16(d, row)
+        let last = if ranges { read_u16(d, row + 2) } else { first }
+        if gid < first {
+            high = mid
+        } else if gid > last {
+            low = mid + 1
+        } else {
+            return .Some(if ranges { read_u16(d, row + 4) + gid - first } else { mid })
+        }
+    }
+    .None
+}
+
+priv fn class_of(d: [u8], at: u64, gid: u64) -> u64 {
+    if read_u16(d, at) == 1 {
+        let first = read_u16(d, at + 2)
+        return if gid >= first && gid < first + read_u16(d, at + 4) { read_u16(d, at + 6 + (gid - first) * 2) } else { 0 }
+    }
+    let low: u64 = 0
+    let high = read_u16(d, at + 2)
+    while low < high {
+        let mid = (low + high) / 2
+        let row = at + 4 + mid * 6
+        if gid < read_u16(d, row) {
+            high = mid
+        } else if gid > read_u16(d, row + 2) {
+            low = mid + 1
+        } else {
+            return read_u16(d, row + 4)
+        }
+    }
+    0
+}
+
+/// The GDEF class of a glyph. Fonts without classes are judged by their characters.
+pub fn SfntFont.class_for(f: SfntFont, gid: u64, is_mark: bool) -> u8 {
+    let classes = read_u16(f.data, f.gdef.at + 4)
+    if f.gdef.len > 0 && classes != 0 { return class_of(f.data, f.gdef.at + classes, gid).to_u8() }
+    if is_mark { MARK_CLASS } else { 1 }
+}
+
+priv fn GlyphTest.accepts(t: GlyphTest, d: [u8], value: u64, gid: u64) -> bool {
+    match t {
+        .Id => gid == value,
+        .Class(at) => class_of(d, at, gid) == value,
+        .Coverage(base) => coverage_of(d, base + value, gid).is_some(),
+    }
+}
+
+/// Finds the script's features, or those of DFLT or latn, in one layout table.
+priv fn lang_features(d: [u8], table: FontTable, script: u64) -> Vec<u64> {
+    let list = table.at + read_u16(d, table.at + 4)
+    for wanted in [script, tag_of("DFLT"), tag_of("dflt"), tag_of("latn")] {
+        for i in 0..read_u16(d, list) {
+            let row = list + 2 + i * 6
+            if read_u32(d, row) != wanted { continue }
+            let found = list + read_u16(d, row + 4)
+            if read_u16(d, found) == 0 { return [] }
+            let lang = found + read_u16(d, found)
+            let out: Vec<u64> = []
+            if read_u16(d, lang + 2) != 0xffff { out.push(read_u16(d, lang + 2)) }
+            for k in 0..read_u16(d, lang + 4) { out.push(read_u16(d, lang + 6 + k * 2)) }
+            return out
+        }
+    }
+    []
+}
+
+/// The lookups of the wanted features in table order, and whether one of them is `kern`.
+priv fn plan_table(d: [u8], table: FontTable, script: u64, wanted: str, glyph_count: u64) -> (Vec<LookupStep>, bool) {
+    let steps: Vec<LookupStep> = []
+    if table.len == 0 { return (steps, false) }
+    let list = table.at + read_u16(d, table.at + 6)
+    let kern = false
+    let ids: Vec<u64> = []
+    let names = std.bytes.of_str(wanted)
+    for feature in lang_features(d, table, script) {
+        let row = list + 2 + feature * 6
+        let known = false
+        let k: u64 = 0
+        while k < names.len() {
+            if read_u32(names, k) == read_u32(d, row) { known = true }
+            k += 5
+        }
+        if !known { continue }
+        if read_u32(d, row) == tag_of("kern") { kern = true }
+        let at = list + read_u16(d, row + 4)
+        for i in 0..std.num.min(read_u16(d, at + 2), MAX_LOOKUPS - std.num.min(ids.len(), MAX_LOOKUPS)) { ids.push(read_u16(d, at + 4 + i * 2)) }
+    }
+    ids.sort()
+    let lookups = table.at + read_u16(d, table.at + 8)
+    for i in 0..ids.len() {
+        if i > 0 && ids[i] == ids[i - 1] { continue }
+        steps.push(plan_lookup(d, lookups + read_u16(d, lookups + 2 + ids[i] * 2), wanted == PLACE_FEATURES, glyph_count))
+    }
+    (steps, kern)
+}
+
+priv fn plan_lookup(d: [u8], at: u64, placing: bool, glyph_count: u64) -> LookupStep {
+    let starts = Vec.filled<u64>(glyph_count / 64 + 1, 0)
+    let last = 0u64
+    for i in 0..std.num.min(read_u16(d, at + 4), MAX_SUBTABLES) {
+        let (sub, kind) = open_subtable(d, at, i, placing)
+        last = kind
+        let context = kind == (if placing { 7 } else { 5 })
+        let chained = kind == (if placing { 8 } else { 6 })
+        let coverage = if read_u16(d, sub) != 3 || !(context || chained) {
+            read_u16(d, sub + 2)
+        } else if context {
+            read_u16(d, sub + 6)
+        } else {
+            read_u16(d, sub + 6 + read_u16(d, sub + 2) * 2)
+        }
+        mark_starts(d, sub + coverage, mut starts)
+    }
+    LookupStep { at, flags: read_u16(d, at + 2), kind: last, starts }
+}
+
+priv fn mark_starts(d: [u8], coverage: u64, mut starts: Vec<u64>) {
+    let ranges = read_u16(d, coverage) == 2
+    let next: u64 = 0
+    for i in 0..read_u16(d, coverage + 2) {
+        let row = coverage + 4 + i * (if ranges { 6 } else { 2 })
+        let first = read_u16(d, row)
+        let last = if ranges { read_u16(d, row + 2) } else { first }
+        // Coverage is sorted, so anything out of order is damage.
+        if first < next || last < first || last / 64 >= starts.len() { return }
+        for gid in first..(last + 1) { starts[gid / 64] |= 1u64 << (gid % 64) }
+        next = last + 1
+    }
+}
+
+/// Where a subtable sits and its lookup type, seen through an extension.
+priv fn open_subtable(d: [u8], lookup: u64, i: u64, placing: bool) -> (u64, u64) {
+    let kind = read_u16(d, lookup)
+    let at = lookup + read_u16(d, lookup + 6 + i * 2)
+    if kind == (if placing { 9 } else { 7 }) { (at + read_u32(d, at + 4), read_u16(d, at + 2)) } else { (at, kind) }
+}
+
+pub fn SfntFont.plan(f: SfntFont, script: str) -> LayoutPlan {
+    let tag = tag_of(script)
+    let (subs, _) = plan_table(f.data, f.gsub, tag, SUB_FEATURES, f.glyph_count)
+    let (places, kern) = plan_table(f.data, f.gpos, tag, PLACE_FEATURES, f.glyph_count)
+    LayoutPlan { subs, places, use_kern: !kern && f.kern.len > 0 }
+}
+
+@inline
+priv fn LookupStep.starts_on(s: LookupStep, gid: u64) -> bool { gid / 64 < s.starts.len() && (s.starts[gid / 64] >> (gid % 64)) & 1 != 0 }
+
+/// Replaces glyphs in place, lookup by lookup.
+pub fn SfntFont.substitute(f: SfntFont, plan: LayoutPlan, mut items: Vec<ShapeItem>) {
+    let pass = LayoutPass { placing: false, lookups: f.gsub.at + read_u16(f.data, f.gsub.at + 8), size: 0 }
+    f.run_steps(pass, plan.subs, mut items)
+}
+
+/// Kerns and stacks marks. Advances must already be set.
+pub fn SfntFont.place(f: SfntFont, plan: LayoutPlan, size: i64, mut items: Vec<ShapeItem>) {
+    let pass = LayoutPass { placing: true, lookups: f.gpos.at + read_u16(f.data, f.gpos.at + 8), size }
+    f.run_steps(pass, plan.places, mut items)
+    if plan.use_kern { f.kern_pairs(size, mut items) }
+}
+
+priv fn SfntFont.run_steps(f: SfntFont, pass: LayoutPass, steps: Vec<LookupStep>, mut items: Vec<ShapeItem>) {
+    let work = (items.len() + 4) * WORK_PER_GLYPH
+    for s in steps {
+        if s.kind == 8 && !pass.placing {
+            for back in 0..items.len() {
+                let i = items.len() - 1 - back
+                if s.starts_on(items[i].gid) { let _ = f.apply(pass, s.at, i, 0, mut work, mut items) }
+            }
+            continue
+        }
+        let i: u64 = 0
+        while i < items.len() && items.len() < MAX_ITEMS {
+            let next: Option<u64> = if s.starts_on(items[i].gid) { f.apply(pass, s.at, i, 0, mut work, mut items) } else { .None }
+            i = next ?? (i + 1)
+        }
+    }
+}
+
+/// Whether lookup flags tell a lookup to look past a glyph.
+priv fn SfntFont.ignores(f: SfntFont, lookup: u64, it: ShapeItem) -> bool {
+    let flags = read_u16(f.data, lookup + 2)
+    if flags & 0xff1e == 0 || it.class == 0 { return false }
+    if it.class <= 3 && flags & (1u64 << it.class) != 0 { return true }
+    if it.class != MARK_CLASS { return false }
+    if flags & 0x10 != 0 {
+        let sets = f.gdef.at + read_u16(f.data, f.gdef.at + 12)
+        let set = read_u16(f.data, lookup + 6 + read_u16(f.data, lookup + 4) * 2)
+        return coverage_of(f.data, sets + read_u32(f.data, sets + 4 + set * 4), it.gid).is_none()
+    }
+    if flags & 0xff00 == 0 { return false }
+    class_of(f.data, f.gdef.at + read_u16(f.data, f.gdef.at + 10), it.gid) != flags >> 8
+}
+
+/// Matches `count` glyphs onward from `from`, or backward, against 16-bit values at `values`.
+priv fn SfntFont.matches(f: SfntFont, lookup: u64, items: Vec<ShapeItem>, from: u64, backward: bool, count: u64, values: u64, by: GlyphTest, context: bool, mut found: Vec<u64>) -> bool {
+    let at = from
+    for k in 0..count {
+        loop {
+            if (if backward { at == 0 } else { at + 1 >= items.len() }) { return false }
+            at = if backward { at - 1 } else { at + 1 }
+            if f.ignores(lookup, items[at]) { continue }
+            if by.accepts(f.data, read_u16(f.data, values + k * 2), items[at].gid) { break }
+            if !items[at].hidden || (items[at].cp == 0x200c && !context) { return false }
+        }
+        found.push(at)
+    }
+    true
+}
+
+/// Takes one step off what a run may still do.
+@inline
+priv fn spend(mut work: u64) -> bool {
+    if work == 0 { return false }
+    work -= 1
+    true
+}
+
+/// Applies one lookup at glyph `i` and returns where to go on, or `.None` when nothing matched.
+priv fn SfntFont.apply(f: SfntFont, pass: LayoutPass, lookup: u64, i: u64, depth: u64, mut work: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    if i >= items.len() || depth > MAX_LOOKUP_DEPTH || f.ignores(lookup, items[i]) { return .None }
+    for k in 0..read_u16(f.data, lookup + 4) {
+        if !spend(mut work) { return .None }
+        let (sub, kind) = open_subtable(f.data, lookup, k, pass.placing)
+        let next = if pass.placing {
+            match kind {
+                1 => f.place_one(pass, sub, i, mut items),
+                2 => f.place_pair(pass, lookup, sub, i, mut items),
+                4 | 5 | 6 => f.place_mark(pass, lookup, sub, kind, i, mut items),
+                7 => f.apply_context(pass, lookup, sub, i, false, depth, mut work, mut items),
+                8 => f.apply_context(pass, lookup, sub, i, true, depth, mut work, mut items),
+                _ => Option<u64>.None,
+            }
+        } else {
+            match kind {
+                1 => f.replace_one(sub, i, mut items),
+                2 => f.replace_with_many(sub, i, mut items),
+                3 => f.replace_with_first(sub, i, mut items),
+                4 => f.join_ligature(lookup, sub, i, mut work, mut items),
+                5 => f.apply_context(pass, lookup, sub, i, false, depth, mut work, mut items),
+                6 => f.apply_context(pass, lookup, sub, i, true, depth, mut work, mut items),
+                8 => f.replace_reverse(lookup, sub, i, mut items),
+                _ => Option<u64>.None,
+            }
+        }
+        if next.is_some() { return next }
+    }
+    .None
+}
+
+priv fn SfntFont.set_glyph(f: SfntFont, mut it: ShapeItem, gid: u64) {
+    it.gid = gid
+    it.class = f.class_for(gid, it.class == MARK_CLASS)
+    it.hidden = false
+}
+
+priv fn SfntFont.replace_one(f: SfntFont, sub: u64, i: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let .Some(k) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let gid = if read_u16(d, sub) == 1 { (items[i].gid + read_u16(d, sub + 4)) & 0xffff } else { read_u16(d, sub + 6 + k * 2) }
+    f.set_glyph(mut items[i], gid)
+    .Some(i + 1)
+}
+
+priv fn remove_item(mut items: Vec<ShapeItem>, at: u64) {
+    for i in (at + 1)..items.len() { items[i - 1] = items[i] }
+    items.truncate(items.len() - 1)
+}
+
+priv fn insert_item(mut items: Vec<ShapeItem>, at: u64, it: ShapeItem) {
+    items.push(it)
+    let i = items.len() - 1
+    while i > at {
+        items.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+priv fn SfntFont.replace_with_many(f: SfntFont, sub: u64, i: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let .Some(k) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let row = sub + read_u16(d, sub + 6 + k * 2)
+    let count = read_u16(d, row)
+    if count == 0 {
+        remove_item(mut items, i)
+        return .Some(i)
+    }
+    for n in 1..count {
+        let extra = items[i]
+        f.set_glyph(mut extra, read_u16(d, row + 2 + n * 2))
+        insert_item(mut items, i + n, extra)
+    }
+    f.set_glyph(mut items[i], read_u16(d, row + 2))
+    .Some(i + count)
+}
+
+priv fn SfntFont.replace_with_first(f: SfntFont, sub: u64, i: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let .Some(k) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let row = sub + read_u16(d, sub + 6 + k * 2)
+    if read_u16(d, row) == 0 { return .None }
+    f.set_glyph(mut items[i], read_u16(d, row + 2))
+    .Some(i + 1)
+}
+
+priv fn SfntFont.replace_reverse(f: SfntFont, lookup: u64, sub: u64, i: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let .Some(k) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let before = read_u16(d, sub + 4)
+    let after_at = sub + 6 + before * 2
+    let after = read_u16(d, after_at)
+    let seen: Vec<u64> = []
+    if !f.matches(lookup, items, i, true, before, sub + 6, .Coverage(sub), true, mut seen) { return .None }
+    if !f.matches(lookup, items, i, false, after, after_at + 2, .Coverage(sub), true, mut seen) { return .None }
+    f.set_glyph(mut items[i], read_u16(d, after_at + 4 + after * 2 + k * 2))
+    .Some(i + 1)
+}
+
+priv fn SfntFont.join_ligature(f: SfntFont, lookup: u64, sub: u64, i: u64, mut work: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let .Some(k) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let set = sub + read_u16(d, sub + 6 + k * 2)
+    for n in 0..read_u16(d, set) {
+        if !spend(mut work) { return .None }
+        let row = set + read_u16(d, set + 2 + n * 2)
+        let count = read_u16(d, row + 2)
+        if count == 0 { continue }
+        let rest: Vec<u64> = []
+        if !f.matches(lookup, items, i, false, count - 1, row + 4, .Id, false, mut rest) { continue }
+        return .Some(f.merge(i, rest, read_u16(d, row), mut items))
+    }
+    .None
+}
+
+/// Joins the glyph at `i` with those at `rest`. Marks between them stay and remember their part.
+priv fn SfntFont.merge(f: SfntFont, i: u64, rest: Vec<u64>, gid: u64, mut items: Vec<ShapeItem>) -> u64 {
+    let last = if rest.is_empty() { i } else { rest[rest.len() - 1] }
+    let only_marks = true
+    for at in rest { if items[at].class != MARK_CLASS { only_marks = false } }
+    let id = if only_marks { 0u32 } else { (items[i].byte + 1).to_u32() }
+    let part: u64 = 1
+    for at in (i + 1)..(last + 1) {
+        items[at].byte = items[i].byte
+        if part <= rest.len() && rest[part - 1] == at {
+            part += 1
+        } else if id != 0 {
+            items[at].ligature = id
+            items[at].part = part.to_u16()
+        }
+    }
+    f.set_glyph(mut items[i], gid)
+    if id != 0 {
+        items[i].ligature = id
+        items[i].part = 0
+    }
+    for back in 0..rest.len() { remove_item(mut items, rest[rest.len() - 1 - back]) }
+    last + 1 - rest.len()
+}
+
+/// Contextual lookups, plain and chained, in all three formats.
+priv fn SfntFont.apply_context(f: SfntFont, pass: LayoutPass, lookup: u64, sub: u64, i: u64, chained: bool, depth: u64, mut work: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let format = read_u16(d, sub)
+    if format == 3 {
+        let at = sub + 2
+        if !chained {
+            let count = read_u16(d, at)
+            let inputs = at + 4
+            if coverage_of(d, sub + read_u16(d, inputs), items[i].gid).is_none() { return .None }
+            let rule = ContextRule { count, inputs: inputs + 2, records: read_u16(d, at + 2), records_at: inputs + count * 2 }
+            return f.apply_rule(pass, lookup, rule, [.Coverage(sub), .Coverage(sub), .Coverage(sub)], i, depth, mut work, mut items)
+        }
+        let before = read_u16(d, at)
+        let input_at = at + 2 + before * 2
+        let count = read_u16(d, input_at)
+        let after_at = input_at + 2 + count * 2
+        let after = read_u16(d, after_at)
+        let records_at = after_at + 2 + after * 2
+        if coverage_of(d, sub + read_u16(d, input_at + 2), items[i].gid).is_none() { return .None }
+        let rule = ContextRule { before, befores: at + 2, count, inputs: input_at + 4, after, afters: after_at + 2, records: read_u16(d, records_at), records_at: records_at + 2 }
+        return f.apply_rule(pass, lookup, rule, [.Coverage(sub), .Coverage(sub), .Coverage(sub)], i, depth, mut work, mut items)
+    }
+    let .Some(covered) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let tests: [GlyphTest; 3] = if format == 1 {
+        [.Id, .Id, .Id]
+    } else if chained {
+        [.Class(sub + read_u16(d, sub + 4)), .Class(sub + read_u16(d, sub + 6)), .Class(sub + read_u16(d, sub + 8))]
+    } else {
+        [.Id, .Class(sub + read_u16(d, sub + 4)), .Id]
+    }
+    let which = if tests[1] is .Class(at) { class_of(d, at, items[i].gid) } else { covered }
+    let sets = sub + (if format == 1 { 4 } else if chained { 10 } else { 6 })
+    if which >= read_u16(d, sets) || read_u16(d, sets + 2 + which * 2) == 0 { return .None }
+    let set = sub + read_u16(d, sets + 2 + which * 2)
+    for n in 0..read_u16(d, set) {
+        if !spend(mut work) { return .None }
+        let rule = read_rule(d, set + read_u16(d, set + 2 + n * 2), chained)
+        let next = f.apply_rule(pass, lookup, rule, tests, i, depth, mut work, mut items)
+        if next.is_some() { return next }
+    }
+    .None
+}
+
+/// Glyphs to match before, at and after the current one, and the lookups to run then.
+@derive(Copy)
+struct ContextRule {
+    before: u64 = 0
+    befores: u64 = 0
+    count: u64
+    inputs: u64
+    after: u64 = 0
+    afters: u64 = 0
+    records: u64
+    records_at: u64
+}
+
+priv fn read_rule(d: [u8], at: u64, chained: bool) -> ContextRule {
+    let count = read_u16(d, at)
+    if !chained { return ContextRule { count, inputs: at + 4, records: read_u16(d, at + 2), records_at: at + 2 + std.num.max<u64>(count, 1) * 2 } }
+    let input_at = at + 2 + count * 2
+    let inputs = read_u16(d, input_at)
+    let after_at = input_at + 2 + (std.num.max<u64>(inputs, 1) - 1) * 2
+    let after = read_u16(d, after_at)
+    let records_at = after_at + 2 + after * 2
+    ContextRule { before: count, befores: at + 2, count: inputs, inputs: input_at + 2, after, afters: after_at + 2, records: read_u16(d, records_at), records_at: records_at + 2 }
+}
+
+priv fn SfntFont.apply_rule(f: SfntFont, pass: LayoutPass, lookup: u64, rule: ContextRule, tests: [GlyphTest; 3], i: u64, depth: u64, mut work: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    if rule.count == 0 { return .None }
+    let at: Vec<u64> = [i]
+    if !f.matches(lookup, items, i, false, rule.count - 1, rule.inputs, tests[1], pass.placing, mut at) { return .None }
+    let last = at[at.len() - 1]
+    if rule.before > 0 || rule.after > 0 {
+        let seen: Vec<u64> = []
+        if !f.matches(lookup, items, i, true, rule.before, rule.befores, tests[0], true, mut seen) { return .None }
+        if !f.matches(lookup, items, last, false, rule.after, rule.afters, tests[2], true, mut seen) { return .None }
+    }
+    let end = last + 1
+    for n in 0..rule.records {
+        if !spend(mut work) { break }
+        let which = read_u16(f.data, rule.records_at + n * 4)
+        if which >= at.len() || at[which] >= items.len() { continue }
+        let had = items.len()
+        let nested = pass.lookups + read_u16(f.data, pass.lookups + 2 + read_u16(f.data, rule.records_at + n * 4 + 2) * 2)
+        let _ = f.apply(pass, nested, at[which], depth + 1, mut work, mut items)
+        if items.len() == had { continue }
+        end = std.num.max(end + items.len() - std.num.min(had, end + items.len()), at[which])
+        at = moved_positions(at, which, had, items.len())
+    }
+    .Some(std.num.max(end, i + 1))
+}
+
+/// Where matched glyphs sit after the lookup at `at[which]` added or removed some.
+priv fn moved_positions(at: Vec<u64>, which: u64, had: u64, have: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..(which + 1) { out.push(at[k]) }
+    if have > had {
+        for k in 1..(have - had + 1) { out.push(at[which] + k) }
+        for k in (which + 1)..at.len() { out.push(at[k] + have - had) }
+    } else {
+        for k in (which + 1 + had - have)..std.num.max(at.len(), which + 1 + had - have) { out.push(at[k] + have - had) }
+    }
+    out
+}
+
+@inline
+priv fn SfntFont.pixels(f: SfntFont, v: i64, size: i64) -> i64 { (v * ((size << 16) / f.units) + 0x8000) >> 16 }
+
+/// Reads the parts of a value record that move horizontal text.
+priv fn SfntFont.adjust(f: SfntFont, at: u64, format: u64, size: i64, mut it: ShapeItem) {
+    let p = at
+    if format & 1 != 0 {
+        it.x += f.pixels(read_i16(f.data, p), size)
+        p += 2
+    }
+    if format & 2 != 0 {
+        it.y += f.pixels(read_i16(f.data, p), size)
+        p += 2
+    }
+    if format & 4 != 0 { it.advance += f.pixels(read_i16(f.data, p), size) }
+}
+
+priv fn value_size(format: u64) -> u64 {
+    let bits: u64 = 0
+    for k in 0u64..8 { bits += (format >> k) & 1 }
+    bits * 2
+}
+
+priv fn SfntFont.place_one(f: SfntFont, pass: LayoutPass, sub: u64, i: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let .Some(k) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let format = read_u16(d, sub + 4)
+    let at = if read_u16(d, sub) == 1 { sub + 6 } else { sub + 8 + k * value_size(format) }
+    f.adjust(at, format, pass.size, mut items[i])
+    .Some(i + 1)
+}
+
+/// The next glyph a lookup does not look past, or the one before `i`.
+priv fn SfntFont.neighbor(f: SfntFont, lookup: u64, items: Vec<ShapeItem>, i: u64) -> Option<u64> {
+    let at = i + 1
+    while at < items.len() {
+        if !f.ignores(lookup, items[at]) && !items[at].hidden { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn SfntFont.place_pair(f: SfntFont, pass: LayoutPass, lookup: u64, sub: u64, i: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let .Some(k) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let .Some(j) = f.neighbor(lookup, items, i) else { return .None }
+    let first = read_u16(d, sub + 4)
+    let second = read_u16(d, sub + 6)
+    let sizes = (value_size(first), value_size(second))
+    let next = if second != 0 { j + 1 } else { j }
+    if read_u16(d, sub) == 2 {
+        let a = class_of(d, sub + read_u16(d, sub + 8), items[i].gid)
+        let b = class_of(d, sub + read_u16(d, sub + 10), items[j].gid)
+        let columns = read_u16(d, sub + 14)
+        if a >= read_u16(d, sub + 12) || b >= columns { return .None }
+        let at = sub + 16 + (a * columns + b) * (sizes.0 + sizes.1)
+        f.adjust(at, first, pass.size, mut items[i])
+        f.adjust(at + sizes.0, second, pass.size, mut items[j])
+        return .Some(next)
+    }
+    let set = sub + read_u16(d, sub + 10 + k * 2)
+    let low: u64 = 0
+    let high = read_u16(d, set)
+    while low < high {
+        let mid = (low + high) / 2
+        let row = set + 2 + mid * (2 + sizes.0 + sizes.1)
+        let gid = read_u16(d, row)
+        if gid == items[j].gid {
+            f.adjust(row + 2, first, pass.size, mut items[i])
+            f.adjust(row + 2 + sizes.0, second, pass.size, mut items[j])
+            return .Some(next)
+        }
+        if gid < items[j].gid { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// Finds the glyph a mark sits on. Marks attach past other marks, except in mark-to-mark lookups.
+priv fn SfntFont.mark_host(f: SfntFont, lookup: u64, kind: u64, items: Vec<ShapeItem>, i: u64) -> Option<u64> {
+    let at = i
+    while at > 0 {
+        at -= 1
+        let it = items[at]
+        if it.hidden { continue }
+        if kind != 6 {
+            if it.class != MARK_CLASS { return .Some(at) }
+            continue
+        }
+        if it.class != MARK_CLASS { return .None }
+        if f.ignores(lookup, it) { continue }
+        let me = items[i]
+        let together = if it.ligature == me.ligature { it.ligature == 0 || it.part == me.part } else { (it.ligature > 0 && it.part == 0) || (me.ligature > 0 && me.part == 0) }
+        return if together { .Some(at) } else { .None }
+    }
+    .None
+}
+
+priv fn SfntFont.place_mark(f: SfntFont, pass: LayoutPass, lookup: u64, sub: u64, kind: u64, i: u64, mut items: Vec<ShapeItem>) -> Option<u64> {
+    let d = f.data.view_of()
+    let .Some(k) = coverage_of(d, sub + read_u16(d, sub + 2), items[i].gid) else { return .None }
+    let .Some(j) = f.mark_host(lookup, kind, items, i) else { return .None }
+    let .Some(h) = coverage_of(d, sub + read_u16(d, sub + 4), items[j].gid) else { return .None }
+    let classes = read_u16(d, sub + 6)
+    let marks = sub + read_u16(d, sub + 8)
+    let class = read_u16(d, marks + 2 + k * 4)
+    let mark_anchor = marks + read_u16(d, marks + 4 + k * 4)
+    let hosts = sub + read_u16(d, sub + 10)
+    let table = hosts
+    let row = hosts + 2 + h * classes * 2
+    if kind == 5 {
+        table = hosts + read_u16(d, hosts + 2 + h * 2)
+        let parts = read_u16(d, table)
+        if parts == 0 { return .None }
+        let same = items[j].ligature != 0 && items[j].ligature == items[i].ligature && items[i].part > 0
+        let part = if same { std.num.min(items[i].part.to_u64(), parts) } else { parts }
+        row = table + 2 + (part - 1) * classes * 2
+    }
+    let offset = read_u16(d, row + class * 2)
+    if class >= classes || offset == 0 { return .None }
+    let scale = pass.size.to_f64() / f.units.to_f64()
+    let dx = read_i16(d, table + offset + 2) - read_i16(d, mark_anchor + 2)
+    let dy = read_i16(d, table + offset + 4) - read_i16(d, mark_anchor + 4)
+    items[i].x = std.f64.round(dx.to_f64() * scale).to_i64()
+    items[i].y = std.f64.round(dy.to_f64() * scale).to_i64()
+    items[i].host = (i - j).to_u32()
+    .Some(i + 1)
+}
+
+/// The older kern table, for fonts that have no kerning in GPOS.
+priv fn SfntFont.kern_pairs(f: SfntFont, size: i64, mut items: Vec<ShapeItem>) {
+    let d = f.data.view_of()
+    let at = f.kern.at + 4
+    if read_u16(d, f.kern.at) != 0 { return }
+    for _ in 0..read_u16(d, f.kern.at + 2) {
+        // Horizontal kerning in the pair-list format.
+        if read_u16(d, at + 4) & 0xff05 == 1 { f.kern_subtable(at + 6, size, mut items) }
+        at += read_u16(d, at + 2)
+    }
+}
+
+priv fn SfntFont.kern_subtable(f: SfntFont, at: u64, size: i64, mut items: Vec<ShapeItem>) {
+    let i: u64 = 0
+    while i < items.len() {
+        let j = i + 1
+        while j < items.len() && (items[j].class == MARK_CLASS || items[j].hidden) { j += 1 }
+        if j >= items.len() { return }
+        let v = f.pixels(kern_value(f.data, at, items[i].gid, items[j].gid), size)
+        items[i].advance += v >> 1
+        items[j].advance += v - (v >> 1)
+        items[j].x += v - (v >> 1)
+        i = j
+    }
+}
+
+priv fn kern_value(d: [u8], at: u64, left: u64, right: u64) -> i64 {
+    let wanted = (left << 16) | right
+    let low: u64 = 0
+    let high = read_u16(d, at)
+    while low < high {
+        let mid = (low + high) / 2
+        let row = at + 8 + mid * 6
+        let pair = read_u32(d, row)
+        if pair == wanted { return read_i16(d, row + 4) }
+        if pair < wanted { low = mid + 1 } else { high = mid }
+    }
+    0
+}

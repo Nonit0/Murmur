@@ -1,0 +1,339 @@
+/// TrueType and OpenType files: tables, character maps, metrics and outlines.
+namespace murmur
+
+@derive(Copy)
+struct FontTable { at: u64 = 0, len: u64 = 0 }
+
+pub struct SfntFont {
+    data: Vec<u8>
+    units: i64
+    ascent: i64
+    descent: i64
+    glyph_count: u64
+    measures: u64
+    long_loca: bool
+    chars: CharMap
+    hmtx: FontTable
+    loca: FontTable
+    glyf: FontTable
+    kern: FontTable
+    gdef: FontTable
+    gsub: FontTable
+    gpos: FontTable
+    cff: Option<CffFont>
+}
+
+/// A cmap subtable. A `format` of zero maps nothing.
+@derive(Copy)
+struct CharMap { at: u64 = 0, format: u64 = 0 }
+
+/// Points in 26.6 pixels, y up. `kinds` is 1 on the curve, 0 for a conic and 2 for a cubic control.
+pub struct Outline { xs: Vec<i64>, ys: Vec<i64>, kinds: Vec<u8>, ends: Vec<u64>, overlap: bool, parts: u64 }
+
+priv const ON_CURVE: u8 = 1
+priv const CONIC: u8 = 0
+priv const CUBIC: u8 = 2
+priv const MAX_COMPOSITE_DEPTH: u64 = 8
+priv const MAX_COMPOSITE_PARTS: u64 = 1024
+priv const MAX_OUTLINE_POINTS: u64 = 100_000
+
+pub fn Outline.new() -> Outline { Outline { xs: [], ys: [], kinds: [], ends: [], overlap: false, parts: 0 } }
+
+pub fn Outline.add(mut o: Outline, x: i64, y: i64, kind: u8) {
+    o.xs.push(x)
+    o.ys.push(y)
+    o.kinds.push(kind)
+}
+
+pub fn Outline.shift(mut o: Outline, from: u64, dx: i64, dy: i64) {
+    for i in from..o.xs.len() {
+        o.xs[i] += dx
+        o.ys[i] += dy
+    }
+}
+
+/// `a * b` where `b` is 16.16, rounded half away from zero as FreeType rounds.
+@inline
+priv fn mul_fix(a: i64, b: i64) -> i64 {
+    let p = a * b
+    (p + 0x8000 + (p >> 63)) >> 16
+}
+
+priv fn mul_div(a: i64, b: i64, c: i64) -> i64 {
+    if c == 0 { return 0 }
+    let p = a * b
+    let half = c.abs() / 2
+    let q = (p.abs() + half) / c.abs()
+    if (p < 0) != (c < 0) { -q } else { q }
+}
+
+/// The table directory of face `index`, in a single font or a collection.
+priv fn face_start(d: [u8], index: u64) -> u64 { if read_u32(d, 0) == 0x74746366 { read_u32(d, 12 + index * 4) } else { 0 } }
+
+priv fn find_table(d: [u8], face: u64, tag: u64) -> FontTable {
+    for i in 0..read_u16(d, face + 4) {
+        let row = face + 12 + i * 16
+        if read_u32(d, row) == tag {
+            let at = read_u32(d, row + 8)
+            let len = read_u32(d, row + 12)
+            return if at + len <= d.len() { FontTable { at, len } } else { FontTable {} }
+        }
+    }
+    FontTable {}
+}
+
+/// Prefers a map of all of Unicode over one of the first 65536 characters.
+priv fn find_char_map(d: [u8], face: u64) -> CharMap {
+    let cmap = find_table(d, face, 0x636d6170)
+    if cmap.len == 0 { return CharMap {} }
+    let best = CharMap {}
+    for i in 0..read_u16(d, cmap.at + 2) {
+        let row = cmap.at + 4 + i * 8
+        let platform = read_u16(d, row)
+        let encoding = read_u16(d, row + 2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let at = cmap.at + read_u32(d, row + 4)
+        let format = read_u16(d, at)
+        if (format == 4 || format == 12) && format > best.format { best = CharMap { at, format } }
+    }
+    best
+}
+
+pub fn CharMap.glyph(m: CharMap, d: [u8], cp: u64) -> u64 {
+    match m.format {
+        12 => char_in_groups(d, m.at, cp),
+        4 => char_in_segments(d, m.at, cp),
+        _ => 0,
+    }
+}
+
+priv fn char_in_groups(d: [u8], at: u64, cp: u64) -> u64 {
+    let low: u64 = 0
+    let high = read_u32(d, at + 12)
+    while low < high {
+        let mid = (low + high) / 2
+        let row = at + 16 + mid * 12
+        if cp < read_u32(d, row) {
+            high = mid
+        } else if cp > read_u32(d, row + 4) {
+            low = mid + 1
+        } else {
+            return read_u32(d, row + 8) + cp - read_u32(d, row)
+        }
+    }
+    0
+}
+
+priv fn char_in_segments(d: [u8], at: u64, cp: u64) -> u64 {
+    if cp > 0xffff { return 0 }
+    let size = read_u16(d, at + 6) & 0xfffe
+    let low: u64 = 0
+    let high = size / 2
+    while low < high {
+        let mid = (low + high) / 2
+        if read_u16(d, at + 14 + mid * 2) < cp { low = mid + 1 } else { high = mid }
+    }
+    if low >= size / 2 { return 0 }
+    let starts = at + 16 + size
+    let first = read_u16(d, starts + low * 2)
+    if cp < first { return 0 }
+    let delta = read_u16(d, starts + size + low * 2)
+    let offset_at = starts + size * 2 + low * 2
+    let offset = read_u16(d, offset_at)
+    if offset == 0 { return (cp + delta) & 0xffff }
+    let gid = read_u16(d, offset_at + offset + (cp - first) * 2)
+    if gid == 0 { 0 } else { (gid + delta) & 0xffff }
+}
+
+/// Opens face `index` of a font file held in memory.
+pub fn SfntFont.parse(move data: Vec<u8>, index: u64) -> SfntFont fails { FontError } {
+    let d = data.view_of()
+    let face = face_start(d, index)
+    let head = find_table(d, face, TAG_HEAD)
+    let hhea = find_table(d, face, TAG_HHEA)
+    let maxp = find_table(d, face, 0x6d617870)
+    let cff_table = find_table(d, face, TAG_CFF)
+    let units = read_u16(d, head.at + 18).to_i64()
+    if head.len < 54 || hhea.len < 36 || maxp.len < 6 || units < 16 || units > 16384 { fail .Malformed }
+    let (ascent, descent) = line_metrics(d, hhea, find_table(d, face, 0x4f532f32))
+    let cff: Option<CffFont> = if cff_table.len > 0 { .Some(CffFont.parse(d, cff_table.at)?) } else { .None }
+    SfntFont {
+        units,
+        ascent,
+        descent,
+        glyph_count: read_u16(d, maxp.at + 4),
+        measures: read_u16(d, hhea.at + 34),
+        long_loca: read_u16(d, head.at + 50) != 0,
+        chars: find_char_map(d, face),
+        hmtx: find_table(d, face, TAG_HMTX),
+        loca: find_table(d, face, TAG_LOCA),
+        glyf: find_table(d, face, TAG_GLYF),
+        kern: find_table(d, face, 0x6b65726e),
+        gdef: find_table(d, face, 0x47444546),
+        gsub: find_table(d, face, 0x47535542),
+        gpos: find_table(d, face, 0x47504f53),
+        cff,
+        data: move data,
+    }
+}
+
+/// Ascent and descent as FreeType chooses them. The hhea table wins unless it is blank or OS/2 says otherwise.
+priv fn line_metrics(d: [u8], hhea: FontTable, os2: FontTable) -> (i64, i64) {
+    let ascent = read_i16(d, hhea.at + 4)
+    let descent = read_i16(d, hhea.at + 6)
+    if os2.len < 78 { return (ascent, descent) }
+    let typo = (read_i16(d, os2.at + 68), read_i16(d, os2.at + 70))
+    let prefers_typo = read_u16(d, os2.at + 62) & 0x80 != 0
+    if prefers_typo { return typo }
+    if ascent != 0 || descent != 0 { return (ascent, descent) }
+    if typo.0 != 0 || typo.1 != 0 { return typo }
+    (read_u16(d, os2.at + 74).to_i64(), -(read_u16(d, os2.at + 76).to_i64()))
+}
+
+pub fn SfntFont.glyph_for(f: SfntFont, cp: u64) -> u64 { f.chars.glyph(f.data, cp) }
+
+/// Whether glyphs can be drawn at any size. Bitmap emoji fonts cannot.
+pub fn SfntFont.has_outlines(f: SfntFont) -> bool { f.glyf.len > 0 || f.cff.is_some() }
+
+/// Pixels per font unit in 16.16, for a size in 26.6 pixels.
+pub fn SfntFont.scale(f: SfntFont, size: i64) -> i64 { ((size << 16) + f.units / 2) / f.units }
+
+pub fn SfntFont.advance_units(f: SfntFont, gid: u64) -> i64 {
+    if f.measures == 0 { return 0 }
+    read_u16(f.data, f.hmtx.at + std.num.min(gid, f.measures - 1) * 4).to_i64()
+}
+
+priv fn SfntFont.left_units(f: SfntFont, gid: u64) -> i64 {
+    if gid < f.measures { return read_i16(f.data, f.hmtx.at + gid * 4 + 2) }
+    let at = f.measures * 4 + (gid - f.measures) * 2
+    if at + 2 <= f.hmtx.len { read_i16(f.data, f.hmtx.at + at) } else { 0 }
+}
+
+/// The outline of a glyph with no hinting, placed on its left side bearing.
+pub fn SfntFont.outline(f: SfntFont, gid: u64, size: i64) -> Outline {
+    let o = Outline.new()
+    if gid >= f.glyph_count { return o }
+    let scale = f.scale(size)
+    if f.cff is .Some(cff) {
+        cff.outline(f.data, gid, scale, mut o)
+    } else {
+        let origin = f.load_glyph(gid, scale, 0, mut o)
+        if origin != 0 { o.shift(0, -origin, 0) }
+    }
+    o
+}
+
+/// Appends a glyph and returns the x where its origin sits.
+priv fn SfntFont.load_glyph(f: SfntFont, gid: u64, scale: i64, depth: u64, mut o: Outline) -> i64 {
+    let d = f.data.view_of()
+    if gid >= f.glyph_count { return 0 }
+    let from = if f.long_loca { read_u32(d, f.loca.at + gid * 4) } else { read_u16(d, f.loca.at + gid * 2) * 2 }
+    let to = if f.long_loca { read_u32(d, f.loca.at + gid * 4 + 4) } else { read_u16(d, f.loca.at + gid * 2 + 2) * 2 }
+    if to < from + 10 || to > f.glyf.len { return 0 }
+    let at = f.glyf.at + from
+    let origin = mul_fix(read_i16(d, at + 2) - f.left_units(gid), scale)
+    let contours = read_i16(d, at)
+    if contours >= 0 {
+        load_simple(d[..f.glyf.at + to], at + 10, contours.to_u64(), scale, mut o)
+        return origin
+    }
+    f.load_composite(at + 10, scale, depth, origin, mut o)
+}
+
+priv fn load_simple(d: [u8], start: u64, contours: u64, scale: i64, mut o: Outline) {
+    if contours == 0 { return }
+    let base = o.xs.len()
+    let count = read_u16(d, start + contours * 2 - 2) + 1
+    if base + count > MAX_OUTLINE_POINTS { return }
+    for c in 0..contours { o.ends.push(base + std.num.min(read_u16(d, start + c * 2), count - 1)) }
+    let at = start + contours * 2
+    at += 2 + read_u16(d, at)
+    if read_u8(d, at) & 0x40 != 0 { o.overlap = true }
+    let flags: Vec<u64> = Vec.with_capacity(count)
+    while flags.len() < count {
+        let flag = read_u8(d, at)
+        let times: u64 = if flag & 8 != 0 { read_u8(d, at + 1) + 1 } else { 1 }
+        at += if flag & 8 != 0 { 2 } else { 1 }
+        for _ in 0..std.num.min(times, count - flags.len()) { flags.push(flag) }
+    }
+    let x: i64 = 0
+    for flag in flags {
+        x += read_step(d, mut at, flag & 2 != 0, flag & 16 != 0)
+        o.add(mul_fix(x, scale), 0, (flag & 1).to_u8())
+    }
+    let y: i64 = 0
+    for i in 0..count {
+        y += read_step(d, mut at, flags[i] & 4 != 0, flags[i] & 32 != 0)
+        o.ys[base + i] = mul_fix(y, scale)
+    }
+}
+
+/// One coordinate step. `same` is the sign of a short step, or marks a long step as zero.
+@inline
+priv fn read_step(d: [u8], mut at: u64, short: bool, same: bool) -> i64 {
+    if short {
+        at += 1
+        let v = read_u8(d, at - 1).to_i64()
+        return if same { v } else { -v }
+    }
+    if same { return 0 }
+    at += 2
+    read_i16(d, at - 2)
+}
+
+@inline
+priv fn read_f2dot14(d: [u8], at: u64) -> i64 { read_i16(d, at) * 4 }
+
+priv fn SfntFont.load_composite(f: SfntFont, start: u64, scale: i64, depth: u64, own: i64, mut o: Outline) -> i64 {
+    if depth >= MAX_COMPOSITE_DEPTH { return own }
+    let d = f.data.view_of()
+    let base = o.xs.len()
+    let origin = own
+    let at = start
+    while o.xs.len() < MAX_OUTLINE_POINTS && o.parts < MAX_COMPOSITE_PARTS {
+        o.parts += 1
+        let flags = read_u16(d, at)
+        let from = o.xs.len()
+        let part = f.load_glyph(read_u16(d, at + 2), scale, depth + 1, mut o)
+        if flags & 0x200 != 0 { origin = part }
+        if flags & 0x400 != 0 { o.overlap = true }
+        let wide = flags & 1 != 0
+        let m = read_transform(d, at + (if wide { 8 } else { 6 }), flags)
+        if flags & 0xc8 != 0 { transform_from(mut o, from, m) }
+        if flags & 2 != 0 {
+            let dx = if wide { read_i16(d, at + 4) } else { read_u8(d, at + 4).to_i8().to_i64() }
+            let dy = if wide { read_i16(d, at + 6) } else { read_u8(d, at + 5).to_i8().to_i64() }
+            if flags & 0x800 != 0 && flags & 0xc8 != 0 {
+                dx = mul_fix(dx, hypot_fix(m[0], m[1]))
+                dy = mul_fix(dy, hypot_fix(m[3], m[2]))
+            }
+            o.shift(from, mul_fix(dx, scale), mul_fix(dy, scale))
+        } else {
+            let to = base + (if wide { read_u16(d, at + 4) } else { read_u8(d, at + 4) })
+            let own_point = from + (if wide { read_u16(d, at + 6) } else { read_u8(d, at + 5) })
+            if to < from && own_point < o.xs.len() { o.shift(from, o.xs[to] - o.xs[own_point], o.ys[to] - o.ys[own_point]) }
+        }
+        if flags & COMPOSITE_MORE == 0 { break }
+        at += 4 + composite_args(flags)
+    }
+    origin
+}
+
+priv fn hypot_fix(a: i64, b: i64) -> i64 { std.f64.round(std.f64.sqrt((a * a + b * b).to_f64())).to_i64() }
+
+/// The 2 by 2 matrix of a composite part in 16.16, as xx, xy, yx, yy.
+priv fn read_transform(d: [u8], at: u64, flags: u64) -> [i64; 4] {
+    if flags & 0x08 != 0 { return [read_f2dot14(d, at), 0, 0, read_f2dot14(d, at)] }
+    if flags & 0x40 != 0 { return [read_f2dot14(d, at), 0, 0, read_f2dot14(d, at + 2)] }
+    if flags & 0x80 != 0 { return [read_f2dot14(d, at), read_f2dot14(d, at + 4), read_f2dot14(d, at + 2), read_f2dot14(d, at + 6)] }
+    [0x10000, 0, 0, 0x10000]
+}
+
+priv fn transform_from(mut o: Outline, from: u64, m: [i64; 4]) {
+    for i in from..o.xs.len() {
+        let x = o.xs[i]
+        let y = o.ys[i]
+        o.xs[i] = mul_fix(x, m[0]) + mul_fix(y, m[1])
+        o.ys[i] = mul_fix(x, m[2]) + mul_fix(y, m[3])
+    }
+}

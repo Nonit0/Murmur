@@ -1,0 +1,364 @@
+/// Exact area coverage for glyph outlines, with the arithmetic of FreeType's smooth rasterizer.
+namespace murmur
+
+pub struct GlyphImage { pub w: i64, pub h: i64, pub left: i64, pub top: i64, pub px: Vec<u8> }
+
+/// A pixel is 256 units wide and tall here.
+priv const PIXEL: i64 = 256
+priv const MAX_GLYPH_PIXELS: i64 = 16_777_216
+/// FreeType draws glyphs that mark overlapping contours at four times the size.
+priv const OVERLAP_SCALE: i64 = 4
+
+/// Signed area and height swept inside every pixel, bottom row first.
+struct Cells { w: i64, h: i64, area: Vec<i64>, cover: Vec<i64>, x: i64, y: i64 }
+
+@inline
+priv fn Cells.sweep(mut c: Cells, ex: i64, ey: i64, height: i64, width: i64) {
+    if height == 0 || ex >= c.w || ey < 0 || ey >= c.h { return }
+    let i = (ey * c.w + std.num.max(ex, 0)).to_u64()
+    c.cover[i] += height
+    c.area[i] += if ex < 0 { 0 } else { height * width }
+}
+
+/// FreeType divides by a 32-bit reciprocal, which can land one below the exact quotient.
+@inline
+priv fn divide(a: i64, b: i64) -> i64 { (a * (0xffffffffi64 / b)) >> 32 }
+
+priv fn Cells.line_to(mut c: Cells, to_x: i64, to_y: i64) {
+    let ex = c.x >> 8
+    let ey = c.y >> 8
+    let fx = c.x & 255
+    let fy = c.y & 255
+    let last_x = to_x >> 8
+    let last_y = to_y >> 8
+    let dx = to_x - c.x
+    let dy = to_y - c.y
+    c.x = to_x
+    c.y = to_y
+    if dy == 0 { return }
+    if dx == 0 {
+        while ey != last_y {
+            let edge = if dy > 0 { PIXEL } else { 0 }
+            c.sweep(ex, ey, edge - fy, fx * 2)
+            fy = PIXEL - edge
+            ey += if dy > 0 { 1 } else { -1 }
+        }
+    } else {
+        // The sign of this cross product tells which side of the pixel the line leaves through.
+        let side = dx * fy - dy * fx
+        while ex != last_x || ey != last_y {
+            if side <= 0 && side - dx * PIXEL > 0 {
+                let y = divide(-side, -dx)
+                side -= dy * PIXEL
+                c.sweep(ex, ey, y - fy, fx)
+                fx = PIXEL
+                fy = y
+                ex -= 1
+            } else if side - dx * PIXEL <= 0 && side - dx * PIXEL + dy * PIXEL > 0 {
+                side -= dx * PIXEL
+                let x = divide(-side, dy)
+                c.sweep(ex, ey, PIXEL - fy, fx + x)
+                fx = x
+                fy = 0
+                ey += 1
+            } else if side - dx * PIXEL + dy * PIXEL <= 0 && side + dy * PIXEL >= 0 {
+                side += dy * PIXEL
+                let y = divide(side, dx)
+                c.sweep(ex, ey, y - fy, fx + PIXEL)
+                fx = 0
+                fy = y
+                ex += 1
+            } else {
+                let x = divide(side, -dy)
+                side += dx * PIXEL
+                c.sweep(ex, ey, -fy, fx + x)
+                fx = x
+                fy = PIXEL
+                ey -= 1
+            }
+        }
+    }
+    c.sweep(ex, ey, (to_y & 255) - fy, fx + (to_x & 255))
+}
+
+priv fn Cells.conic_to(mut c: Cells, mid_x: i64, mid_y: i64, to_x: i64, to_y: i64) {
+    let bx = mid_x - c.x
+    let by = mid_y - c.y
+    let ax = to_x - mid_x - bx
+    let ay = to_y - mid_y - by
+    let bend = std.num.max(ax.abs(), ay.abs())
+    let shift: i64 = 0
+    while bend > PIXEL / 4 {
+        bend >>= 2
+        shift += 1
+    }
+    if shift == 0 {
+        c.line_to(to_x, to_y)
+        return
+    }
+    let rx = ax << (33 - 2 * shift)
+    let ry = ay << (33 - 2 * shift)
+    let qx = (bx << (33 - shift)) + (ax << (32 - 2 * shift))
+    let qy = (by << (33 - shift)) + (ay << (32 - 2 * shift))
+    let x = c.x << 32
+    let y = c.y << 32
+    for _ in 0..(1i64 << shift) {
+        x += qx
+        y += qy
+        qx += rx
+        qy += ry
+        c.line_to(x >> 32, y >> 32)
+    }
+}
+
+priv fn Cells.cubic_to(mut c: Cells, x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64, depth: u64) {
+    let x0 = c.x
+    let y0 = c.y
+    let flat = (2 * x3 - 3 * x2 + x0).abs() <= PIXEL / 2 && (2 * y3 - 3 * y2 + y0).abs() <= PIXEL / 2 &&
+        (x3 - 3 * x1 + 2 * x0).abs() <= PIXEL / 2 && (y3 - 3 * y1 + 2 * y0).abs() <= PIXEL / 2
+    if flat || depth >= 16 {
+        c.line_to(x3, y3)
+        return
+    }
+    let mid_x = (x0 + 3 * (x1 + x2) + x3) >> 3
+    let mid_y = (y0 + 3 * (y1 + y2) + y3) >> 3
+    c.cubic_to((x0 + x1) >> 1, (y0 + y1) >> 1, (x0 + 2 * x1 + x2) >> 2, (y0 + 2 * y1 + y2) >> 2, mid_x, mid_y, depth + 1)
+    c.cubic_to((x1 + 2 * x2 + x3) >> 2, (y1 + 2 * y2 + y3) >> 2, (x2 + x3) >> 1, (y2 + y3) >> 1, x3, y3, depth + 1)
+}
+
+/// Walks one closed contour. Coordinates are 26.6 pixels, four units short of a cell unit.
+priv fn Cells.contour(mut c: Cells, o: Outline, first: u64, last: u64) {
+    if last <= first { return }
+    let n = last - first + 1
+    let start: u64 = 0
+    let sx = o.xs[first]
+    let sy = o.ys[first]
+    if o.kinds[first] == ON_CURVE {
+        start = 1
+    } else if o.kinds[last] == ON_CURVE {
+        sx = o.xs[last]
+        sy = o.ys[last]
+        n -= 1
+    } else {
+        sx = (sx + o.xs[last]) / 2
+        sy = (sy + o.ys[last]) / 2
+    }
+    c.x = sx * 4
+    c.y = sy * 4
+    let k = start
+    while k < n {
+        let i = first + k
+        let x = o.xs[i]
+        let y = o.ys[i]
+        k += 1
+        if o.kinds[i] == ON_CURVE {
+            c.line_to(x * 4, y * 4)
+        } else if o.kinds[i] == CUBIC {
+            let j = std.num.min(i + 1, last)
+            let end = if k + 1 < n { (o.xs[i + 2], o.ys[i + 2]) } else { (sx, sy) }
+            c.cubic_to(x * 4, y * 4, o.xs[j] * 4, o.ys[j] * 4, end.0 * 4, end.1 * 4, 0)
+            k += 2
+        } else if k >= n {
+            c.conic_to(x * 4, y * 4, sx * 4, sy * 4)
+        } else if o.kinds[i + 1] == ON_CURVE {
+            c.conic_to(x * 4, y * 4, o.xs[i + 1] * 4, o.ys[i + 1] * 4)
+            k += 1
+        } else {
+            c.conic_to(x * 4, y * 4, (x + o.xs[i + 1]) / 2 * 4, (y + o.ys[i + 1]) / 2 * 4)
+        }
+    }
+    c.line_to(sx * 4, sy * 4)
+}
+
+/// Nonzero winding coverage, top row first.
+priv fn draw_cells(o: Outline, w: i64, h: i64) -> Vec<u8> {
+    let count = (w * h).to_u64()
+    let c = Cells { w, h, area: Vec.filled<i64>(count, 0), cover: Vec.filled<i64>(count, 0), x: 0, y: 0 }
+    let first: u64 = 0
+    for end in o.ends {
+        c.contour(o, first, end)
+        first = end + 1
+    }
+    let px: Vec<u8> = Vec.with_capacity(count)
+    let row = h - 1
+    while row >= 0 {
+        let cover: i64 = 0
+        let i = (row * w).to_u64()
+        for _ in 0..w {
+            cover += c.cover[i] * PIXEL * 2
+            let v = (cover - c.area[i]) >> 9
+            px.push(std.num.min(if v < 0 { ~v } else { v }, 255).to_u8())
+            i += 1
+        }
+        row -= 1
+    }
+    px
+}
+
+/// Averages a drawing made at `OVERLAP_SCALE`.
+priv fn average_down(big: Vec<u8>, w: i64, h: i64) -> Vec<u8> {
+    let out = Vec.filled<u8>((w * h).to_u64(), 0u8)
+    let across = (w * OVERLAP_SCALE).to_u64()
+    let factor = OVERLAP_SCALE.to_u64()
+    for i in 0..big.len() {
+        let at = i / across / factor * w.to_u64() + i % across / factor
+        let sum = out[at].to_u64() + (big[i].to_u64() + 8) / 16
+        out[at] = (sum - (sum >> 8)).to_u8()
+    }
+    out
+}
+
+/// The coverage of an outline and where it sits from the pen, in whole pixels.
+pub fn rasterize(move o: Outline) -> GlyphImage {
+    let blank = GlyphImage { w: 0, h: 0, left: 0, top: 0, px: [] }
+    if o.xs.is_empty() || o.ends.is_empty() { return blank }
+    let (left, right) = pixel_span(o.xs)
+    let (bottom, top) = pixel_span(o.ys)
+    let w = right - left
+    let h = top - bottom
+    if w <= 0 || h <= 0 || w > MAX_GLYPH_PIXELS / h / (OVERLAP_SCALE * OVERLAP_SCALE) { return blank }
+    o.shift(0, -left * 64, -bottom * 64)
+    let px = if o.overlap {
+        for i in 0..o.xs.len() {
+            o.xs[i] *= OVERLAP_SCALE
+            o.ys[i] *= OVERLAP_SCALE
+        }
+        average_down(draw_cells(o, w * OVERLAP_SCALE, h * OVERLAP_SCALE), w, h)
+    } else {
+        draw_cells(o, w, h)
+    }
+    GlyphImage { w, h, left, top, px }
+}
+
+/// The whole pixels that cover a run of 26.6 positions.
+priv fn pixel_span(at: Vec<i64>) -> (i64, i64) {
+    let low = at[0]
+    let high = at[0]
+    for v in at {
+        low = std.num.min(low, v)
+        high = std.num.max(high, v)
+    }
+    (low >> 6, (high + 63) >> 6)
+}
+
+/// A direction in 16.16 and a length.
+@derive(Copy)
+struct Heading { x: i64, y: i64, len: i64 }
+
+/// Integer square roots by Newton's method, step for step as FreeType takes them.
+priv fn heading(dx: i64, dy: i64) -> Heading {
+    let x = dx.abs()
+    let y = dy.abs()
+    if x == 0 && y == 0 { return Heading { x: 0, y: 0, len: 0 } }
+    if x == 0 { return Heading { x: 0, y: if dy < 0 { -0x10000 } else { 0x10000 }, len: y } }
+    if y == 0 { return Heading { x: if dx < 0 { -0x10000 } else { 0x10000 }, y: 0, len: x } }
+    let rough = rough_length(x, y)
+    let shift = rough.to_u64().to_u32().leading_zeros().to_i64()
+    shift -= 15 + (if rough >= (0xaaaaaaaai64 >> shift) { 1 } else { 0 })
+    if shift > 0 {
+        x <<= shift
+        y <<= shift
+        rough = rough_length(x, y)
+    } else {
+        x >>= -shift
+        y >>= -shift
+        rough >>= -shift
+    }
+    let b = 0x10000 - rough
+    let u: i64 = 0
+    let v: i64 = 0
+    loop {
+        u = x + ((x * b) >> 16)
+        v = y + ((y * b) >> 16)
+        let z = -(low_i32(u * u + v * v)) / 0x200
+        z = z * ((0x10000 + b) >> 8) / 0x10000
+        b += z
+        if z <= 0 { break }
+    }
+    let len = 0x10000 + low_i32(u * x + v * y) / 0x10000
+    len = if shift > 0 { (len + (1i64 << (shift - 1))) >> shift } else { len << -shift }
+    Heading { x: if dx < 0 { -u } else { u }, y: if dy < 0 { -v } else { v }, len }
+}
+
+@inline
+priv fn rough_length(x: i64, y: i64) -> i64 { if x > y { x + (y >> 1) } else { y + (x >> 1) } }
+
+@inline
+priv fn low_i32(v: i64) -> i64 { v.to_i32().to_i64() }
+
+/// Twice the signed area. TrueType outlines are filled to the right, so theirs is negative.
+priv fn turning(o: Outline) -> i64 {
+    let area: i64 = 0
+    let first: u64 = 0
+    for end in o.ends {
+        let before = end
+        for i in first..(end + 1) {
+            area += (o.ys[i] - o.ys[before]) * (o.xs[i] + o.xs[before])
+            before = i
+        }
+        first = end + 1
+    }
+    area
+}
+
+/// Grows an outline by `strength` in both directions, moving its left and bottom edges least.
+pub fn embolden(mut o: Outline, strength: i64) {
+    let half = strength / 2
+    let area = turning(o)
+    if half == 0 || area == 0 { return }
+    let first: u64 = 0
+    for end in o.ends {
+        embolden_contour(mut o.xs, mut o.ys, first, end, half, area < 0)
+        first = end + 1
+    }
+}
+
+priv fn embolden_contour(mut xs: Vec<i64>, mut ys: Vec<i64>, first: u64, last: u64, half: i64, right_filled: bool) {
+    if last <= first { return }
+    let arriving = Heading { x: 0, y: 0, len: 0 }
+    let anchor = arriving
+    let i = last
+    let j = first
+    let k: Option<u64> = .None
+    while j != i && k != .Some(i) {
+        let leaving = if k == .Some(j) { anchor } else { heading(xs[j] - xs[i], ys[j] - ys[i]) }
+        if leaving.len == 0 {
+            j = if j < last { j + 1 } else { first }
+            continue
+        }
+        if arriving.len != 0 {
+            if k.is_none() {
+                k = .Some(i)
+                anchor = arriving
+            }
+            let push = corner_push(arriving, leaving, half, right_filled)
+            while i != j {
+                xs[i] += half + push.0
+                ys[i] += half + push.1
+                i = if i < last { i + 1 } else { first }
+            }
+        } else {
+            i = j
+        }
+        arriving = leaving
+        j = if j < last { j + 1 } else { first }
+    }
+}
+
+/// How far a corner moves along the bisector of its two edges. Sharp reversals stay put.
+priv fn corner_push(a: Heading, b: Heading, half: i64, right_filled: bool) -> (i64, i64) {
+    let d = mul_fix(a.x, b.x) + mul_fix(a.y, b.y)
+    if d <= -0xf000 { return (0, 0) }
+    d += 0x10000
+    let cross = mul_fix(b.x, a.y) - mul_fix(b.y, a.x)
+    let x = a.y + b.y
+    let y = a.x + b.x
+    if right_filled {
+        x = -x
+        cross = -cross
+    } else {
+        y = -y
+    }
+    let len = std.num.min(a.len, b.len)
+    if mul_fix(half, cross) <= mul_fix(len, d) { (mul_div(x, half, d), mul_div(y, half, d)) } else { (mul_div(x, len, cross), mul_div(y, len, cross)) }
+}

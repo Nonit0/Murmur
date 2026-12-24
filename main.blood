@@ -43,7 +43,6 @@ priv fn number(args: [str], i: u64, otherwise: f64) -> f64 {
 }
 
 priv fn render_command(args: [str]) -> u8 needs { Platform } {
-    if Host.font_init() != 1 { return 1u8 }
     let job = RenderJob {
         view: args[1].clone(),
         path: args[2].clone(),
@@ -60,6 +59,7 @@ priv fn render_command(args: [str]) -> u8 needs { Platform } {
             log("cannot write $path")
             1u8
         },
+        FontError.Malformed | FontError.NoSystemFont => 1u8,
         _ => {
             log("cannot draw the artwork")
             1u8
@@ -275,7 +275,7 @@ priv fn background(move paths: Paths) -> u8 needs { Platform } {
 }
 
 priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { Platform } {
-    if Host.events_init() != 1 || Host.way_open() != 1 || Host.font_init() != 1 { return 1u8 }
+    if Host.events_init() != 1 || Host.way_open() != 1 { return 1u8 }
     try {
         let a = App.start(move paths)?
         let icon = a.tray_icon(64)
@@ -292,6 +292,7 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { 
             log("stopped: ${kind.message()} $path")
             1u8
         },
+        FontError.Malformed | FontError.NoSystemFont => 1u8,
         _ => {
             log("cannot read the built-in artwork")
             1u8
