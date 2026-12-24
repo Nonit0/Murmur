@@ -96,10 +96,28 @@ pub fn Fonts.fit(mut f: Fonts, t: Type, text: str, max: f64) -> str needs { Font
     "${text[..end]}…"
 }
 
+/// The place between two characters closest to `x`, as an offset into the text.
+pub fn Fonts.nearest(mut f: Fonts, t: Type, text: str, x: f64) -> u64 needs { FontHost } {
+    let run = f.shape(t, text)
+    let n = run.glyphs.len()
+    for i in 0..n {
+        let end = if i + 1 < n { run.glyphs[i + 1].x } else { run.width }
+        if x < (run.glyphs[i].x + end) * 0.5 { return run.glyphs[i].byte }
+    }
+    text.len()
+}
+
 /// Breaks text into lines no wider than `max`, at spaces when it can.
 pub fn Fonts.wrap(mut f: Fonts, t: Type, text: str, max: f64) -> Vec<str> needs { FontHost } {
-    let run = f.shape(t, text)
     let lines: Vec<str> = []
+    for s in f.wrap_at(t, text, max) { lines.push(text[s.0..s.1].clone()) }
+    lines
+}
+
+/// Where each wrapped line starts and ends in the text.
+pub fn Fonts.wrap_at(mut f: Fonts, t: Type, text: str, max: f64) -> Vec<(u64, u64)> needs { FontHost } {
+    let run = f.shape(t, text)
+    let lines: Vec<(u64, u64)> = []
     let from: u64 = 0
     let from_x = 0.0
     let space: Option<(u64, f64)> = .None
@@ -112,11 +130,11 @@ pub fn Fonts.wrap(mut f: Fonts, t: Type, text: str, max: f64) -> Vec<str> needs 
             space = .Some((p.byte, end))
         } else if end - from_x > max && p.byte > from {
             if space is .Some(s) {
-                lines.push(text[from..s.0].clone())
+                lines.push((from, s.0))
                 from = s.0 + 1
                 from_x = s.1
             } else {
-                lines.push(text[from..p.byte].clone())
+                lines.push((from, p.byte))
                 from = p.byte
                 from_x = p.x
             }
@@ -125,6 +143,6 @@ pub fn Fonts.wrap(mut f: Fonts, t: Type, text: str, max: f64) -> Vec<str> needs 
         }
         i += 1
     }
-    lines.push(text[from..].clone())
+    lines.push((from, text.len()))
     lines
 }

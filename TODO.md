@@ -1,9 +1,5 @@
 # Murmur TODO
 
-## 0.4 Everyday reliability
-
-- [ ] Learn dictionary words from corrections.
-
 ## 0.5 Developer dictation
 
 - [ ] Add per-app profiles with their own dictionary and cleanup.

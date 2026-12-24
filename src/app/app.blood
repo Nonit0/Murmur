@@ -412,6 +412,7 @@ pub fn App.pump_speech(mut a: App) needs { Platform } {
 
 /// Releases everything and puts Hyprland back as it was.
 pub fn App.finish(move a: App) needs { Platform } {
+    a.save_edit()
     a.speech.cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
     a.way.type_stop()
@@ -634,6 +635,7 @@ pub fn App.last_text(a: App) -> str {
 /// Types the last dictation into the focused app.
 priv fn App.paste_last(mut a: App) -> str needs { Platform } {
     if !(a.phase is .Idle) { return "error: busy\n" }
+    a.save_edit()
     let text = a.last_text()
     if text.is_empty() {
         a.notice("No recent dictation")
@@ -935,14 +937,68 @@ priv fn App.remember(mut a: App, text: str) needs { Platform } {
     a.history.insert(0, Entry { at, text: text.clone() }) ?? ()
     a.history.truncate(HISTORY_MAX)
     save_history(a.paths, a.history)
+    a.win.history_grew(a.history.len())
     a.win.revision += 1
     a.win.copied = .None
     a.win_dirty = true
 }
 
+/// Opens a dictation for correction, with the caret at the end until a click places it.
+priv fn App.begin_edit(mut a: App, i: u64) needs { Platform } {
+    if i >= a.history.len() { return }
+    debug("correcting a dictation")
+    a.win.offers.retain(|o| o.entry != i)
+    a.win.draft.text = a.history[i].text.clone()
+    a.win.draft.end()
+    a.win.edit = .Some(i)
+    a.win.focus = .Draft
+    a.win.reveal = .Some(i)
+    a.win.revision += 1
+}
+
+/// Closes the correction without keeping it.
+priv fn App.drop_edit(mut a: App) {
+    a.win.edit = .None
+    a.win.draft.clear()
+    a.win.point = .None
+    if a.win.focus is .Draft { a.win.focus = .None }
+    a.win.revision += 1
+    a.win_dirty = true
+}
+
+/// Keeps the correction and offers its changed phrases for the dictionary.
+priv fn App.save_edit(mut a: App) needs { Platform } {
+    let .Some(i) = a.win.edit else { return }
+    let text = typeable(a.win.draft.text)
+    a.drop_edit()
+    let before = a.history[i].text.clone()
+    if text.is_empty() || text == before {
+        debug("the correction changed nothing")
+        return
+    }
+    if a.phase is .Idle && i == 0 && a.said == before { a.said = text.clone() }
+    let learned = learn_words(before, text, a.settings.words)
+    log("corrected a dictation, ${learned.len()} phrases to learn")
+    if !learned.is_empty() { a.win.reveal = .Some(i) }
+    for word in move learned { a.win.offers.push(WordOffer { entry: i, word: move word, added: false }) }
+    a.history[i].text = move text
+    save_history(a.paths, a.history)
+}
+
+/// Adds an offered phrase to the dictionary.
+priv fn App.learn(mut a: App, j: u64) needs { Platform } {
+    if j >= a.win.offers.len() || a.win.offers[j].added { return }
+    teach(mut a.settings.words, a.win.offers[j].word)
+    a.win.offers[j].added = true
+    save_settings(a.paths, a.settings)
+    log("learned a phrase, ${a.settings.words.len()} in the dictionary")
+}
+
 pub fn App.forget(mut a: App) needs { Platform } {
     a.said = ""
     a.failed = []
+    a.drop_edit()
+    a.win.offers.clear()
     a.history.clear()
     save_history(a.paths, a.history)
     a.win.revision += 1
@@ -1047,6 +1103,8 @@ pub fn App.hide_window(mut a: App) needs { Platform } {
 }
 
 priv fn App.drop_window(mut a: App) needs { Platform } {
+    a.save_edit()
+    a.win.offers.retain(|o| !o.added)
     a.way.win_close()
     debug("window closed")
     a.win_open = false
@@ -1164,7 +1222,8 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
     let menu = a.win.menu
     a.win.menu = .None
     a.win_dirty = true
-    if what is .Hear | .Write | .Filter { a.win.focus = what }
+    if !(what is .Draft | .None | .Drag) { a.save_edit() }
+    if what is .Hear | .Write | .Filter | .Draft { a.win.focus = what }
     match what {
         .Minimize | .Close => a.hide_window(),
         .Tab(i) => a.open_tab(i),
@@ -1180,6 +1239,12 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
                 a.win.copied = .Some(i)
                 a.copied_until = now_ms() + COPIED_MS
             }
+        },
+        .Edit(i) => a.begin_edit(i),
+        .Learn(j) => a.learn(j),
+        .Skip(j) => {
+            let _ = a.win.offers.try_remove(j)
+            a.win.revision += 1
         },
         .Add => a.add_word(),
         .Remove(i) => {
@@ -1215,11 +1280,13 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .Hint => a.open_tab(TAB_SETTINGS),
         .Record => { let _ = a.listen(.Button) },
-        .None | .Drag | .Hear | .Write | .Filter => (),
+        .None | .Drag | .Hear | .Write | .Filter | .Draft | .Save => (),
     }
 }
 
 priv fn App.open_tab(mut a: App, i: u64) needs { Platform } {
+    a.save_edit()
+    a.win.offers.retain(|o| !o.added)
     a.win.tab = i
     if i == TAB_SETTINGS { a.mics = list_audio_sources() }
     a.win.search = false
@@ -1330,7 +1397,7 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
         4 | 8 => CUR_EW,
         5 | 10 => CUR_NWSE,
         6 | 9 => CUR_NESW,
-        _ => if t is .None | .Drag { CUR_DEFAULT } else if t is .Filter | .Hear | .Write { CUR_TEXT } else { CUR_POINTER },
+        _ => if t is .None | .Drag { CUR_DEFAULT } else if t is .Filter | .Hear | .Write | .Edit(_) | .Draft { CUR_TEXT } else { CUR_POINTER },
     })
 }
 
@@ -1374,7 +1441,10 @@ pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) ne
     }
     let same = t == a.win.down
     a.win.down = .None
-    if same { a.press(t) }
+    if same {
+        a.press(t)
+        if t is .Edit(_) | .Draft { a.win.point = .Some((x, y)) }
+    }
 }
 
 pub fn App.on_axis(mut a: App, surface: i32, delta: f64) {
@@ -1402,7 +1472,7 @@ priv const KEY_BACK_TAB: i32 = 0xfe20
 priv const KEY_SPACE: i32 = 0x20
 priv const KEY_V: i32 = 0x76
 
-priv fn App.in_field(a: App) -> bool { a.win.focus is .Filter | .Hear | .Write }
+priv fn App.in_field(a: App) -> bool { a.win.focus is .Filter | .Hear | .Write | .Draft }
 
 /// Changes the focused field and keeps the search results in step.
 priv fn App.edit(mut a: App, key: i32, text: str) {
@@ -1411,6 +1481,10 @@ priv fn App.edit(mut a: App, key: i32, text: str) {
         .Filter => edit_field(mut a.win.filter, key, text),
         .Hear => edit_field(mut a.win.hear, key, text),
         .Write => edit_field(mut a.win.write, key, text),
+        .Draft => {
+            edit_field(mut a.win.draft, key, text)
+            a.win.reveal = a.win.edit
+        },
         _ => (),
     }
     if a.win.focus is .Filter { a.win.scroll = 0.0 }
@@ -1441,23 +1515,32 @@ pub fn App.on_key(mut a: App, key: i32, ctrl: bool) needs { Platform } {
     match key {
         KEY_ESCAPE => {
             if !(a.win.menu is .None) { a.win.menu = .None }
+            else if a.win.edit.is_some() { a.drop_edit() }
             else if a.win.search { a.open_tab(TAB_HISTORY) }
             else { a.hide_window() }
         },
         KEY_TAB => a.move_focus(true),
         KEY_BACK_TAB => a.move_focus(false),
         KEY_ENTER | KEY_PAD_ENTER => {
-            if a.win.focus is .Hear | .Write { a.add_word() } else if !a.in_field() { a.press_focus() }
+            if a.win.focus is .Hear | .Write { a.add_word() } else if a.win.focus is .Draft { a.save_edit() } else if !a.in_field() { a.press_focus() }
         },
         KEY_SPACE => { if !a.in_field() { a.press_focus() } },
         KEY_BACKSPACE if ctrl => match a.win.focus {
             .Filter => a.win.filter.backspace_word(),
             .Hear => a.win.hear.backspace_word(),
             .Write => a.win.write.backspace_word(),
+            .Draft => {
+                a.win.draft.backspace_word()
+                a.win.reveal = a.win.edit
+            },
             _ => (),
         },
         KEY_BACKSPACE | KEY_DELETE | KEY_LEFT | KEY_RIGHT | KEY_HOME | KEY_END => a.edit(key, ""),
-        KEY_V if ctrl => { if a.in_field() { let text = a.paste_text(); a.edit(0, text) } },
+        KEY_V if ctrl => { if a.in_field() { let text = a.paste_text().replace("\n", " "); a.edit(0, text) } },
+        KEY_UP | KEY_DOWN if a.win.focus is .Draft => {
+            a.win.step += if key == KEY_UP { -1 } else { 1 }
+            a.win.reveal = a.win.edit
+        },
         KEY_UP => a.on_axis(SURF_WINDOW, -14.0),
         KEY_DOWN => a.on_axis(SURF_WINDOW, 14.0),
         KEY_PAGE_UP => a.on_axis(SURF_WINDOW, -80.0),

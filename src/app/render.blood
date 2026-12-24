@@ -36,11 +36,11 @@ pub fn write_png(path: str, c: Canvas) needs { std.sys.Fs } fails { image.Error,
     std.sys.Fs.write(path, image.png_encode(img)?)?
 }
 
-pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error, std.sys.IoError } {
-    let k = Kit { fonts: Fonts.new()?, art: Art.load()? }
+/// What the window shows in a sample frame.
+pub fn sample_scene() -> Scene {
     let languages: Vec<str> = []
     for l in language_choices() { languages.push(l.1.clone()) }
-    let s = Scene {
+    Scene {
         status: "Ready",
         model: "Whisper large-v3",
         gpu: "Automatic",
@@ -57,6 +57,11 @@ pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error,
         paste_shortcut: "Super+Alt+V",
         paste_shortcuts: ["Super+Alt+V", "Super+Shift+V", "Alt+Shift+V", "Off"],
     }
+}
+
+pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error, std.sys.IoError } {
+    let k = Kit { fonts: Fonts.new()?, art: Art.load()? }
+    let s = sample_scene()
     let c = Canvas.new(0, 0)
     if job.view == "recorder" || job.view == "thinking" || job.view == "notice" {
         let q = Capsule { ms: job.at * 1000.0, level: 1.0, thinking: job.view == "thinking" }
@@ -72,6 +77,13 @@ pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error,
     if job.view == "search" {
         v.search = true
         v.focus = .Filter
+    }
+    if job.view == "correction" {
+        v.edit = .Some(1)
+        v.draft.text = "Can you check the payments pod? It’s been restarting since the last rollout."
+        v.draft.end()
+        v.focus = .Draft
+        v.offers = [WordOffer { entry: 0, word: Word { hear: "lease notes", write: "release notes" }, added: false }, WordOffer { entry: 3, word: Word { hear: "hyper land", write: "Hyprland" }, added: true }]
     }
     v.draw(mut k, mut c, s, sample_settings(), sample_history(), job.at)
     write_png(job.path, c)?

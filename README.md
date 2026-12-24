@@ -63,6 +63,8 @@ A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut st
 
 Click the tray drop to open the window. In Dictionary, pair what Murmur hears with what you want it to write.
 
+To fix a dictation, click its text in History, edit it, and press Enter. Escape keeps the old text. Murmur then lists the phrases you changed, and **Add to dictionary** makes it write them your way from then on. The text you already typed into another app does not change.
+
 | Dictionary | Settings |
 |---|---|
 | ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, and recording bar](docs/settings.png) |

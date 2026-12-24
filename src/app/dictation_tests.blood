@@ -259,6 +259,94 @@ priv fn tap_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     r.close()
 }
 
+/// Draws the window and answers the middle of a control, 3 pixels from its left edge.
+priv fn Rig.find(mut r: Rig, what: Target) -> (f64, f64) needs { DictationTest } {
+    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, sample_scene(), r.a.settings, r.a.history, 1.0)
+    for h in r.a.win.hits { if h.what == what { return (h.r.x + 3.0, h.r.cy()) } }
+    assert false
+    (0.0, 0.0)
+}
+
+priv fn Rig.click(mut r: Rig, what: Target) needs { DictationTest } {
+    let at = r.find(what)
+    r.a.on_button(SURF_WINDOW, true, at.0, at.1)
+    r.a.on_button(SURF_WINDOW, false, at.0, at.1)
+    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, sample_scene(), r.a.settings, r.a.history, 1.0)
+}
+
+priv fn correction_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let enter = 0xff0d
+    let escape = 0xff1b
+    let down = 0xff54
+    r.a.settings.keep_history = true
+    r.a.history = [Entry { at: 2, text: "I use hyper land daily." }, Entry { at: 1, text: "Second one." }]
+    r.a.said = "I use hyper land daily."
+
+    // A click places the caret, and Escape keeps the old text.
+    r.click(.Edit(0))
+    assert r.a.win.edit == .Some(0)
+    assert r.a.win.draft.caret == 0
+    r.a.on_text(0x58)
+    assert r.a.win.draft.text == "XI use hyper land daily."
+    r.a.on_key(escape, false)
+    assert r.a.win.edit.is_none()
+    assert r.a.history[0].text == "I use hyper land daily."
+
+    // Arrow keys move through the lines of a long draft, and the caret stays in view.
+    r.click(.Edit(1))
+    r.a.win.draft.text = std.text.repeat("word ", 400)
+    r.a.win.draft.home()
+    for _ in 0..30 { r.a.on_key(down, false) }
+    let _ = r.find(.Draft)
+    assert r.a.win.draft.caret > 1000
+    assert r.a.win.scroll > 0.0
+    r.a.on_key(escape, false)
+    r.a.win.scroll = 0.0
+
+    r.click(.Edit(0))
+    r.a.win.draft.text = "I use  Hyprland daily. "
+    r.a.on_key(enter, false)
+    assert r.a.history[0].text == "I use Hyprland daily."
+    assert r.a.last_text() == "I use Hyprland daily."
+    assert load_history(r.a.paths)[0].text == "I use Hyprland daily."
+    assert r.a.win.offers.len() == 1
+
+    // A new dictation moves the open correction and the offer down with their entries.
+    r.click(.Edit(1))
+    r.dictate(0.1)
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "newest" })
+    r.a.cancel()
+    assert r.a.history.len() == 3
+    assert r.a.win.edit == .Some(2)
+    assert r.a.win.offers[0].entry == 1
+
+    // Any other control keeps the correction.
+    r.a.win.draft.text = "Second won."
+    r.click(.Learn(0))
+    assert r.a.history[2].text == "Second won."
+    assert r.a.settings.words == [Word { hear: "hyper land", write: "Hyprland" }]
+    assert load_settings(r.a.paths).words == r.a.settings.words
+    assert r.a.win.offers.len() == 2
+    r.click(.Skip(1))
+    assert r.a.win.offers.len() == 1
+
+    // An empty draft changes nothing, and clear leaves no text behind.
+    r.click(.Edit(0))
+    r.a.win.draft.clear()
+    r.a.on_key(enter, false)
+    assert r.a.history[0].text == "Newest"
+    r.click(.Edit(0))
+    assert r.a.command("clear") == "ok\n"
+    assert r.a.win.edit.is_none()
+    assert r.a.win.draft.text.is_empty()
+    assert r.a.win.offers.is_empty()
+    r.close()
+}
+
 test "a failed dictation is kept until a retry succeeds" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
@@ -304,6 +392,19 @@ test "a double tap listens until the next press" {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try tap_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a correction in History updates the dictation and offers its words" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try correction_story(dir.path())
                 dir.close()?
                 ran?
             }

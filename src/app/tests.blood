@@ -45,6 +45,43 @@ test "um stays a word outside English" {
     assert finish_text("um carro", true, "pt", []) == "Um carro"
 }
 
+priv fn learned(before: str, after: str) -> str {
+    let out = ""
+    for w in learn_words(before, after, [Word { hear: "blood line", write: "Bloodline" }]) { out.push("${w.hear}>${w.write};") }
+    out
+}
+
+test "a correction teaches the phrases it changed" {
+    assert learned("I use hyper land and cube control daily.", "I use Hyprland and kubectl daily.") == "hyper land>Hyprland;cube control>kubectl;"
+    assert learned("Hyper land, please", "Hyprland please") == "Hyper land>Hyprland;"
+    assert learned("push it to github", "push it to GitHub") == "github>GitHub;"
+    assert learned("I like Hyperland's bar", "I like Hyprland's bar") == "Hyperland>Hyprland;"
+    assert learned("café owe lay", "café olé") == "owe lay>olé;"
+    // The same mistake twice is one phrase.
+    assert learned("jason in, jason out", "JSON in, JSON out") == "jason>JSON;"
+}
+
+test "a correction that is not a spelling teaches nothing" {
+    assert learned("same words", "same words") == ""
+    assert learned("wait, the pods are fine", "Wait. The pods are fine!") == ""
+    assert learned("Run It", "Run it") == ""
+    assert learned("go to far", "go too far") == ""
+    assert learned("the pods", "the new pods") == ""
+    assert learned("the the pods", "the pods") == ""
+    assert learned("open blood line", "open Bloodline") == ""
+    assert learned("we could maybe look at this one tomorrow", "it can wait") == ""
+    assert learned("", "words") == ""
+}
+
+test "a learned phrase fixes the next dictation" {
+    let words: Vec<Word> = [Word { hear: "hyper land", write: "Hyprland" }]
+    teach(mut words, Word { hear: "Hyprland lock", write: "Hyprlock" })
+    assert finish_text("open hyper land lock", false, "en", words) == "open Hyprlock"
+    teach(mut words, Word { hear: "Hyper  Land", write: "Hyperland" })
+    assert words.len() == 2
+    assert words[0].write == "Hyperland"
+}
+
 test "every language in Settings is one that Whisper knows" {
     let vocab = Vocab.new(MULTILINGUAL_VOCAB)
     for c in language_choices() { assert c.0.is_empty() || vocab.language(c.0).is_some() }
