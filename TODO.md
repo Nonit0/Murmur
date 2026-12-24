@@ -1,6 +1,6 @@
 # Murmur TODO
 
-Murmur now contains 20,271 lines of Blood, zero C files, zero external helper programs, and links only `libc.so.6`. Remaining items cover pure Blood Parakeet inference and product features.
+Murmur now contains 23,416 lines of Blood, zero C files, zero external helper programs, and links only `libc.so.6`. Every item in the zero-C roadmap is complete, leaving only product and desktop features below.
 
 ## Drop external helper programs
 
@@ -28,7 +28,7 @@ This is the final stage that removes `host/speech.c` (354 lines), `whisper`, `pa
 - [x] Build the 16 kilohertz log-mel spectrogram front end in Blood with a Fast Fourier Transform and Hann window.
 - [x] Implement the Whisper encoder, cross-attention decoder, and token search loop in Blood on the CPU as a verified reference path.
 - [x] Build a GPU compute backend in Blood using direct PTX execution through `libcuda.so.1` so transcription matches `whisper.cpp` speed on NVIDIA cards.
-- [ ] Port Parakeet FastConformer inference and decoding to the same Blood tensor runtime.
+- [x] Port Parakeet FastConformer inference and decoding to Blood on CPU and CUDA PTX.
 
 ## Product and desktop goals
 

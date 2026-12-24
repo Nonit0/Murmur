@@ -46,8 +46,8 @@ pub linear struct Speech {
     request: i32
 }
 
-/// Parakeet needs an engine of its own, which does not exist yet.
-pub fn Speech.parakeet_ok() -> bool { false }
+/// Both Whisper and Parakeet run in pure Blood.
+pub fn Speech.parakeet_ok() -> bool { true }
 
 /// Opens the engine. Nothing runs until a task runs `run_speech_worker`.
 pub fn Speech.start(verbose: bool) -> Speech needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
@@ -187,6 +187,18 @@ pub fn SpeechError.message(e: SpeechError) -> str {
 /// The requests waiting for the worker. A newer one replaces an older one of its kind.
 priv linear struct SpeechTodo { load: Option<(SpeechModel, i32)>, run: Option<SpeechRun>, unload: bool }
 
+priv linear enum LoadedEngine {
+    Whisper { model: Whisper }
+    Parakeet { model: ParakeetModel }
+}
+
+priv fn LoadedEngine.close(move e: LoadedEngine) needs { SpeechHost } {
+    match move e {
+        .Whisper { model } => model.close(),
+        .Parakeet { model } => model.close(),
+    }
+}
+
 /// What the worker keeps between jobs.
 priv linear struct SpeechWorker {
     cuda: Option<CudaApi>
@@ -194,7 +206,7 @@ priv linear struct SpeechWorker {
     /// The model from the last load request, and that request.
     wanted: Option<(SpeechModel, i32)>
     loaded: Option<SpeechModel>
-    whisper: Option<Whisper>
+    engine: Option<LoadedEngine>
     gpu: i32
 }
 
@@ -237,7 +249,7 @@ priv fn serve_speech(jobs: std.sync.Receiver<SpeechJob>, port: SpeechPort) needs
         list.push(Gpu { id: c.id.clone(), name: c.name.clone() })
     }
     port.tell(.Gpus { list: move list })
-    let w = SpeechWorker { cuda, cards: move cards, wanted: .None, loaded: .None, whisper: .None, gpu: -1 }
+    let w = SpeechWorker { cuda, cards: move cards, wanted: .None, loaded: .None, engine: .None, gpu: -1 }
     loop {
         let got = try jobs.recv()
         let .Ok(first) = move got else { break }
@@ -246,8 +258,8 @@ priv fn serve_speech(jobs: std.sync.Receiver<SpeechJob>, port: SpeechPort) needs
         while jobs.try_recv() is .Ok(job) { todo.add(move job) }
         w.work(port, move todo)
     }
-    let SpeechWorker { whisper, cuda: driver, .. } = move w
-    if move whisper is .Some(last) { last.close() }
+    let SpeechWorker { engine, cuda: driver, .. } = move w
+    if move engine is .Some(last) { last.close() }
     if driver is .Some(api) { api.close() }
     if port.verbose { log("speech worker ends") }
 }
@@ -292,7 +304,7 @@ priv fn SpeechWorker.holds(w: SpeechWorker, model: SpeechModel) -> bool {
 
 priv fn SpeechWorker.unload(mut w: SpeechWorker) needs { SpeechPlatform } {
     w.loaded = .None
-    let before = std.mem.replace(mut w.whisper, .None)
+    let before = std.mem.replace(mut w.engine, .None)
     if move before is .Some(old) {
         old.close()
         log("model unloaded")
@@ -316,11 +328,25 @@ priv fn SpeechWorker.place(w: SpeechWorker, port: SpeechPort, preference: str, b
 }
 
 priv fn SpeechWorker.load(mut w: SpeechWorker, port: SpeechPort, model: SpeechModel) -> bool needs { SpeechPlatform } {
-    if model.engine != ENGINE_WHISPER {
-        log("loading failed: Parakeet models are not supported")
-        return false
-    }
     let start = std.sys.Clock.now()
+    if model.engine == ENGINE_PARAKEET {
+        log("loading ${model.path} (Parakeet)")
+        match ParakeetModel.load(model.path, model.gpu) {
+            .Ok(pk) => {
+                let note = pk.device_note()
+                if !note.is_empty() { log("Parakeet GPU note: $note") }
+                w.gpu = pk.device_index()
+                w.keep(.Parakeet { model: move pk })
+                w.loaded = .Some(model.clone())
+                log("model ready in ${since(start)} ms")
+                return true
+            },
+            .Err(err) => {
+                log("loading failed: $err")
+                return false
+            },
+        }
+    }
     let mapped = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model.path))
     let map = match move mapped {
         .Ok(m) => move m,
@@ -336,7 +362,7 @@ priv fn SpeechWorker.load(mut w: SpeechWorker, port: SpeechPort, model: SpeechMo
     match move opened {
         .Ok(whisper) => {
             w.gpu = if whisper.on_gpu() { (place ?? 0).to_i32() } else { -1 }
-            w.keep(move whisper)
+            w.keep(.Whisper { model: move whisper })
             w.loaded = .Some(model.clone())
             log("model ready in ${since(start)} ms")
             true
@@ -358,19 +384,50 @@ priv fn hum() -> Vec<f32> {
     out
 }
 
-/// Stores `whisper` as the loaded model and closes the one it replaces.
-priv fn SpeechWorker.keep(mut w: SpeechWorker, move whisper: Whisper) needs { SpeechPlatform } {
-    let before = std.mem.replace(mut w.whisper, .Some(move whisper))
+/// Stores `engine` as the loaded model and closes the one it replaces.
+priv fn SpeechWorker.keep(mut w: SpeechWorker, move engine: LoadedEngine) needs { SpeechPlatform } {
+    let before = std.mem.replace(mut w.engine, .Some(move engine))
     if move before is .Some(old) { old.close() }
 }
 
 /// Runs the loaded model, or answers `.None` without one.
 priv fn SpeechWorker.hear(mut w: SpeechWorker, pcm: [f32], prompt: str, lang: str, abort: AbortFlag) -> Option<std.Result<str, SpeechError>> needs { SpeechPlatform } {
-    let taken = std.mem.replace(mut w.whisper, .None)
-    let .Some(whisper) = move taken else { return .None }
-    let said = try whisper.transcribe(pcm, prompt, lang, abort)
-    w.keep(move whisper)
-    .Some(move said)
+    let taken = std.mem.replace(mut w.engine, .None)
+    let .Some(engine) = move taken else { return .None }
+    match move engine {
+        .Whisper { model: whisper } => {
+            let said = try whisper.transcribe(pcm, prompt, lang, abort)
+            w.keep(.Whisper { model: move whisper })
+            .Some(move said)
+        },
+        .Parakeet { model: pk } => {
+            let pk_abort = std.sync.Atomic.new(abort.is_set())
+            let done = std.sync.Atomic.new(false)
+            let watch = abort.cell_share()
+            let raw = scope {
+                let poller = fork {
+                    while !done.load(.Acquire) {
+                        if std.sync.Shared.with(watch, |c| c.load(.Acquire)) {
+                            pk_abort.store(true, .Release)
+                            break
+                        }
+                        std.sys.Clock.sleep(std.time.millis(5))
+                    }
+                }
+                let res = pk.transcribe(pcm, pk_abort)
+                done.store(true, .Release)
+                std.tasks.Task.join_ok(move poller)
+                res
+            }
+            std.sync.Shared.release_atomic(move watch)
+            w.keep(.Parakeet { model: move pk })
+            let mapped: std.Result<str, SpeechError> = match move raw {
+                .Ok(text) => .Ok(move text),
+                .Err(msg) => if abort.is_set() { .Err(.Cancelled) } else { .Err(.Malformed { what: move msg }) },
+            }
+            .Some(move mapped)
+        },
+    }
 }
 
 /// The driver finishes setting up kernels on their first launch. The CPU has nothing to set up.

@@ -347,7 +347,7 @@ priv fn run(args: [str]) -> u8 needs { Platform } {
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { http.Client.Host, std.os.Libc, http.Client.Redirects(http.RedirectConfig {}), ClipOs, WayOs, CudaOs } {
+        provide { http.Client.Host, std.os.Libc, http.Client.Redirects(http.RedirectConfig {}), ClipOs, WayOs, CudaOs, ParakeetCudaOs } {
             run(std.os.args())
         }
     }

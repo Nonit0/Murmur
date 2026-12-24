@@ -1,0 +1,260 @@
+/// Parakeet model files, in the GGML container that whisper.cpp converts and quantizes.
+namespace murmur
+
+pub enum ParakeetError {
+    Malformed { what: str }
+    Device { call: str, code: i32 }
+    Cancelled
+}
+
+pub fn ParakeetError.message(e: ParakeetError) -> str {
+    match e {
+        .Malformed(what) => "bad model file: $what",
+        .Device { call, code } => "$call failed with CUDA error $code",
+        .Cancelled => "cancelled",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ParakeetKind { F32, F16, Q8_0 }
+
+pub const PK_BLOCK: u64 = 32
+/// A Q8_0 block is a half float scale and 32 signed bytes.
+pub const PK_BLOCK_BYTES: u64 = 34
+priv const PK_MAGIC: u32 = 0x67676d6cu32
+
+/// The GGML type number, or `.None` for a format this engine does not read.
+pub fn ParakeetKind.from_ggml(id: u32) -> Option<ParakeetKind> {
+    match id {
+        0 => .Some(.F32),
+        1 => .Some(.F16),
+        8 => .Some(.Q8_0),
+        _ => .None,
+    }
+}
+
+pub fn ParakeetKind.byte_len(k: ParakeetKind, elements: u64) -> u64 {
+    match k {
+        .F32 => elements * 4,
+        .F16 => elements * 2,
+        .Q8_0 => elements / PK_BLOCK * PK_BLOCK_BYTES,
+    }
+}
+
+/// Where one tensor sits in the file. `cols` is the dimension that varies fastest, and `rows`
+/// multiplies the other ones.
+@derive(Copy)
+pub struct ParakeetTensor {
+    pub kind: ParakeetKind
+    pub cols: u64
+    pub rows: u64
+    pub at: u64
+}
+
+pub fn ParakeetTensor.elements(t: ParakeetTensor) -> u64 { t.cols * t.rows }
+
+pub fn ParakeetTensor.row_bytes(t: ParakeetTensor) -> u64 { t.kind.byte_len(t.cols) }
+
+pub fn ParakeetTensor.bytes(t: ParakeetTensor, file: [u8]) -> [u8] from { file } {
+    file[t.at..t.at + t.rows * t.row_bytes()]
+}
+
+/// The whole tensor as floats.
+pub fn ParakeetTensor.floats(t: ParakeetTensor, file: [u8]) -> Vec<f32> {
+    let out = Vec.filled<f32>(t.elements(), 0.0f32)
+    pk_dequantize(t.kind, t.bytes(file), mut out)
+    out
+}
+
+pub struct ParakeetShape {
+    pub vocab: u64
+    pub state: u64
+    pub heads: u64
+    pub layers: u64
+    pub mels: u64
+    pub fft: u64
+    pub channels: u64
+    pub kernel: u64
+    pub predictor: u64
+    pub predictor_layers: u64
+    /// Tokens one encoder frame may emit before the decoder moves on.
+    pub burst: u64
+}
+
+/// A mel filterbank with `bins` weights per band, and the analysis window.
+pub struct ParakeetFilters { pub bins: u64, pub weights: Vec<f32>, pub window: Vec<f32> }
+
+pub struct ParakeetFile {
+    pub shape: ParakeetShape
+    pub filters: ParakeetFilters
+    pub durations: Vec<u64>
+    pub pieces: Vec<Vec<u8>>
+    pub tensors: Map<str, ParakeetTensor>
+}
+
+priv fn pk_need<T>(move got: Option<T>) -> T fails { ParakeetError } {
+    match move got {
+        .Some(v) => v,
+        .None => fail ParakeetError.Malformed { what: "the file ends early" },
+    }
+}
+
+/// Reads a size and checks that it lies between 1 and `most`.
+priv fn pk_size(mut r: std.bytes.Reader, most: u64, what: str) -> u64 fails { ParakeetError } {
+    let n = pk_need(r.u32_le())?.to_u64()
+    if n == 0 || n > most { fail ParakeetError.Malformed { what: "$what is out of range" } }
+    n
+}
+
+priv fn pk_floats(mut r: std.bytes.Reader, count: u64) -> Vec<f32> fails { ParakeetError } {
+    let out = Vec.filled<f32>(count, 0.0f32)
+    pk_dequantize(.F32, pk_need(r.take(count * 4))?, mut out)
+    out
+}
+
+/// The limits match whisper.cpp, which refuses larger values too.
+pub fn ParakeetFile.parse(file: [u8]) -> ParakeetFile fails { ParakeetError } {
+    let r = std.bytes.Reader.new(file)
+    if pk_need(r.u32_le())? != PK_MAGIC { fail ParakeetError.Malformed { what: "not a GGML model" } }
+    let vocab = pk_size(mut r, 8192, "the vocabulary size")?
+    let _ = pk_size(mut r, 5000, "the audio context")?
+    let state = pk_size(mut r, 1024, "the encoder width")?
+    let heads = pk_size(mut r, 8, "the head count")?
+    let layers = pk_size(mut r, 24, "the layer count")?
+    let mels = pk_size(mut r, 128, "the mel band count")?
+    let _ = pk_need(r.u32_le())?
+    let fft = pk_size(mut r, 512, "the FFT size")?
+    let factor = pk_size(mut r, 8, "the subsampling factor")?
+    let channels = pk_size(mut r, 256, "the subsampling width")?
+    let kernel = pk_size(mut r, 9, "the convolution length")?
+    let predictor = pk_size(mut r, 640, "the predictor width")?
+    let predictor_layers = pk_size(mut r, 2, "the predictor depth")?
+    let steps = pk_size(mut r, 5, "the duration count")?
+    let burst = pk_size(mut r, 10, "the token limit")?
+    let shape = ParakeetShape { vocab, state, heads, layers, mels, fft, channels, kernel, predictor, predictor_layers, burst }
+    let even = state % (heads * PK_BLOCK) == 0 && channels % PK_BLOCK == 0 && predictor % PK_BLOCK == 0 && mels % 8 == 0
+    if !even || factor != 8 || kernel % 2 == 0 || fft < 2 || fft & (fft - 1) != 0 {
+        fail ParakeetError.Malformed { what: "the model has an unsupported shape" }
+    }
+    let bands = pk_size(mut r, mels, "the filterbank")?
+    let bins = pk_size(mut r, fft, "the filterbank")?
+    if bands != mels || bins != fft / 2 + 1 { fail ParakeetError.Malformed { what: "the filterbank has the wrong shape" } }
+    let weights = pk_floats(mut r, bands * bins)?
+    let window_len = pk_size(mut r, fft, "the window")?
+    let window = pk_floats(mut r, window_len)?
+    let durations: Vec<u64> = []
+    for _ in 0..steps { durations.push(pk_need(r.u32_le())?.to_u64()) }
+    let pieces: Vec<Vec<u8>> = []
+    for _ in 0..pk_size(mut r, vocab, "the vocabulary")? {
+        let len = pk_need(r.u32_le())?.to_u64()
+        pieces.push(pk_need(r.take(len))?.to_vec())
+    }
+    let tensors: Map<str, ParakeetTensor> = Map.new()
+    while !r.is_empty() {
+        let (name, t) = pk_read_tensor(mut r)?
+        tensors.insert(move name, t)
+    }
+    ParakeetFile { shape, filters: ParakeetFilters { bins, weights: move weights, window: move window }, durations: move durations, pieces: move pieces, tensors: move tensors }
+}
+
+priv fn pk_read_tensor(mut r: std.bytes.Reader) -> (str, ParakeetTensor) fails { ParakeetError } {
+    let dims = pk_need(r.u32_le())?.to_u64()
+    let name_len = pk_need(r.u32_le())?.to_u64()
+    let format = pk_need(r.u32_le())?
+    if dims > 4 { fail ParakeetError.Malformed { what: "a tensor has too many dimensions" } }
+    let cols: u64 = 1
+    let rows: u64 = 1
+    for i in 0..dims {
+        let n = pk_size(mut r, 1048576, "a tensor dimension")?
+        if i == 0 { cols = n } else { rows *= n }
+        if rows > 1048576 { fail ParakeetError.Malformed { what: "a tensor is too large" } }
+    }
+    let name = std.text.from_utf8_slice(pk_need(r.take(name_len))?) ?? ""
+    let .Some(kind) = ParakeetKind.from_ggml(format) else {
+        fail ParakeetError.Malformed { what: "$name uses unsupported format $format" }
+    }
+    if kind == .Q8_0 && cols % PK_BLOCK != 0 { fail ParakeetError.Malformed { what: "$name has a partial block" } }
+    let t = ParakeetTensor { kind, cols, rows, at: r.pos() }
+    pk_need(r.skip(rows * t.row_bytes()))?
+    (move name, t)
+}
+
+/// Finds a tensor and gives it the layout the engine expects, `rows` rows of `cols` values.
+pub fn ParakeetFile.tensor(f: ParakeetFile, name: str, cols: u64, rows: u64) -> ParakeetTensor fails { ParakeetError } {
+    let .Some(t) = f.tensors.get_cloned(name) else { fail ParakeetError.Malformed { what: "$name is missing" } }
+    if t.elements() != cols * rows || (t.kind == .Q8_0 && t.cols != cols) {
+        fail ParakeetError.Malformed { what: "$name has the wrong shape" }
+    }
+    ParakeetTensor { cols, rows, ..t }
+}
+
+priv fn pk_u16(src: [u8], at: u64) -> u16 { src[at].to_u16() | (src[at + 1].to_u16() << 8u16) }
+
+priv fn pk_f16(src: [u8], at: u64) -> f32 { std.f16.from_bits(pk_u16(src, at)).to_f32() }
+
+/// Expands `src` into `out.len()` floats. Q8_0 input covers whole blocks of 32 values.
+pub fn pk_dequantize(kind: ParakeetKind, src: [u8], mut out: [f32]) {
+    match kind {
+        .F32 => {
+            for i in 0..out.len() {
+                out[i] = std.f32.from_bits(pk_u16(src, i * 4).to_u32() | (pk_u16(src, i * 4 + 2).to_u32() << 16u32))
+            }
+        },
+        .F16 => { for i in 0..out.len() { out[i] = pk_f16(src, i * 2) } },
+        .Q8_0 => {
+            for b in 0..out.len() / PK_BLOCK {
+                let at = b * PK_BLOCK_BYTES
+                let scale = std.simd.f32x8.splat(pk_f16(src, at))
+                for half in 0..2u64 {
+                    let (low, high) = pk_widen(src, at + 2 + half * 16)
+                    let to = b * PK_BLOCK + half * 16
+                    std.simd.f32x8.store_slice(low * scale, mut out, to)
+                    std.simd.f32x8.store_slice(high * scale, mut out, to + 8)
+                }
+            }
+        },
+    }
+}
+
+/// Sixteen signed bytes as floats.
+@inline(always)
+pub fn pk_widen(src: [u8], at: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    let wide = std.simd.i16x16.to_array(std.simd.i16x16.widen_i8(std.simd.i8x16.load(src, at)))
+    (
+        std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(wide, 0))),
+        std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(wide, 8))),
+    )
+}
+
+/// The three bytes that stand for a space in SentencePiece vocabularies.
+priv const PK_SPACE: [u8; 3] = [0xE2u8, 0x96u8, 0x81u8]
+
+/// Markup such as `<unk>` or `<|pnc|>`, which is never part of what someone said.
+priv fn pk_is_control(piece: [u8]) -> bool {
+    let n = piece.len()
+    if n < 3 || piece[0] != '<' || piece[n - 1] != '>' { return false }
+    if piece[1] == '|' { return piece[n - 2] == '|' }
+    for name in ["<unk>", "<s>", "</s>", "<pad>"] { if piece.eq(std.bytes.of_str(name)) { return true } }
+    false
+}
+
+/// Joins token pieces into text. The space before the first word goes away.
+pub fn pk_detokenize(pieces: [Vec<u8>], tokens: [u64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for id in tokens {
+        if id >= pieces.len() { continue }
+        let piece = pieces[id].view_of()
+        if pk_is_control(piece) { continue }
+        let i: u64 = 0
+        while i < piece.len() {
+            if i + 3 <= piece.len() && piece[i..i + 3].eq(PK_SPACE) {
+                if !out.is_empty() { out.push_byte(' ') }
+                i += 3
+            } else {
+                out.push_byte(piece[i])
+                i += 1
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

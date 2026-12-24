@@ -77,10 +77,10 @@ Run `murmur help` for the full list. Other compositors have no hold shortcut, so
 | Model | Download | Notes |
 |---|---|---|
 | Whisper large-v3 | 1.08 GB | Default. The most accurate. |
-| Parakeet | 669 MB | The fastest. Needs whisper.cpp 1.9.6 or newer, because 1.9.5 crashes while loading it. |
+| Parakeet | 669 MB | The fastest. Runs in pure Blood on CPU and NVIDIA GPUs. |
 | Whisper small | 190 MB | For modest hardware. |
 
-On an RTX 2080 Ti, a 6 second clip takes about 390 ms in Whisper large-v3 and about 35 ms in Parakeet. The text lands about 0.4 seconds after you release the key. Murmur frees the model after 10 idle minutes.
+On an RTX 2080 Ti, a 6 second clip takes about 325 ms in Whisper large-v3, 70 ms in Whisper small, and 55 ms in Parakeet. The text lands about 0.4 seconds after you release the key. Murmur frees the model after 10 idle minutes.
 
 Murmur downloads models with Blood's built-in HTTP and TLS 1.3 client. That client uses IPv4 only, ignores `HTTPS_PROXY`, and relies on early pre-alpha TLS. Every download is verified against its pinned SHA-256 hash before Murmur installs it.
 
@@ -111,7 +111,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 ## How it is built
 
-Blood runs the entire app with zero C files and zero external libraries: state, drawing, layout, text cleanup, settings, HTTPS downloads, SHA-256 checks, the control socket, D-Bus tray, Wayland surfaces and clipboard, virtual keyboard typing, XKB keymaps, WOFF2 and TrueType font rasterization, PipeWire audio capture, Hyprland shortcuts, and Whisper speech inference with CUDA PTX kernels loaded directly via `libcuda.so.1`.
+Blood runs the entire app with zero C files and zero external libraries: state, drawing, layout, text cleanup, settings, HTTPS downloads, SHA-256 checks, the control socket, D-Bus tray, Wayland surfaces and clipboard, virtual keyboard typing, XKB keymaps, WOFF2 and TrueType font rasterization, PipeWire audio capture, Hyprland shortcuts, and Whisper plus Parakeet speech inference with CUDA PTX kernels loaded directly via `libcuda.so.1`.
 
 Render any view to a file to check a design change.
 

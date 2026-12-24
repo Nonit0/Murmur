@@ -1,0 +1,489 @@
+namespace murmur
+
+/// A block and its expansion that ggml's own quantizer made from the same 32 values.
+priv const PK_GGML_BLOCK: str = "161e000ff2d3e9ce0344e7e1191205d1ff23bce9a0bfa3f4c00e08f781e5fe06b3e8"
+priv const PK_GGML_VALUES: str = "000000000094b63d0068aabd00ef88be00fa0bbe002698be0010923c00ecce3e002618be00aa3cbe0026183e0018db3d0070f33c00058fbe00c0c2bb0002553e00eccebe00fa0bbe001012bf00cbc5be807f0dbf001092bd00c0c2be0068aa3d00c0423d00185bbd803a41bf005224be00c042bc0010123d004feabe001012be"
+priv const PK_TURN: f64 = 6.283185307179586
+
+priv fn pk_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s) ?? 0
+    out
+}
+
+priv fn pk_expand(kind: ParakeetKind, raw: [u8], count: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(count, 9.0f32)
+    pk_dequantize(kind, raw, mut out)
+    out
+}
+
+/// The largest difference between two lists, or infinity when their lengths differ.
+priv fn pk_gap(a: [f32], b: [f32]) -> f32 {
+    if a.len() != b.len() { return std.f32.INFINITY }
+    let worst = 0.0f32
+    for i in 0..a.len() { worst = std.num.max(worst, (a[i] - b[i]).abs()) }
+    worst
+}
+
+/// Repeatable numbers between -1 and 1.
+priv fn pk_wobble(count: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..count { out.push(((i * 7919 + seed * 104729) % 2003).to_f32() / 1001.0f32 - 1.0f32) }
+    out
+}
+
+priv fn pk_push_floats(mut out: std.bytes.Bytes, values: [f32]) { for v in values { out.push_u32_le(v.to_bits()) } }
+
+test "parakeet blocks expand exactly as ggml expands them" {
+    assert pk_expand(.Q8_0, pk_hex("$PK_GGML_BLOCK$PK_GGML_BLOCK"), 64) == pk_expand(.F32, pk_hex("$PK_GGML_VALUES$PK_GGML_VALUES"), 64)
+}
+
+test "parakeet half floats expand, down to the smallest" {
+    let got = pk_expand(.F16, pk_hex("003c00c00000ff7b0100007c"), 6)
+    assert got == [1.0f32, -2.0f32, 0.0f32, 65504.0f32, 0.000000059604645f32, std.f32.INFINITY]
+}
+
+test "parakeet tensor formats know their size and their ggml number" {
+    assert ParakeetKind.from_ggml(0) == .Some(.F32)
+    assert ParakeetKind.from_ggml(1) == .Some(.F16)
+    assert ParakeetKind.from_ggml(8) == .Some(.Q8_0)
+    assert ParakeetKind.from_ggml(6) == .None
+    assert ParakeetKind.Q8_0.byte_len(64) == 68
+    assert ParakeetKind.F16.byte_len(3) == 6
+}
+
+/// Writes a model file one tensor at a time. Matrices take the Q8_0 format when a row is whole blocks.
+priv struct ParakeetForge { out: std.bytes.Bytes, seed: u64 }
+
+priv fn ParakeetForge.head(mut f: ParakeetForge, name: str, kind: u32, dims: [u64]) {
+    f.out.push_u32_le(dims.len().to_u32())
+    f.out.push_u32_le(name.len().to_u32())
+    f.out.push_u32_le(kind)
+    for d in dims { f.out.push_u32_le(d.to_u32()) }
+    f.out.push_bytes(std.bytes.of_str(name))
+    f.seed += 1
+}
+
+priv fn ParakeetForge.floats(mut f: ParakeetForge, name: str, values: [f32]) {
+    f.head(name, 0, [values.len()])
+    pk_push_floats(mut f.out, values)
+}
+
+priv fn ParakeetForge.matrix(mut f: ParakeetForge, name: str, cols: u64, rows: u64) {
+    if cols % PK_BLOCK != 0 {
+        f.head(name, 0, [cols, rows])
+        pk_push_floats(mut f.out, pk_wobble(cols * rows, f.seed))
+        return
+    }
+    f.head(name, 8, [cols, rows])
+    for b in 0..cols * rows / PK_BLOCK {
+        f.out.push_u16_le(0x1400u16)
+        for i in 0..PK_BLOCK { f.out.push_byte((((b * PK_BLOCK + i) * 7919 + f.seed * 31) % 251).to_u8()) }
+    }
+}
+
+priv fn ParakeetForge.linear(mut f: ParakeetForge, name: str, cols: u64, rows: u64) {
+    f.matrix("$name.weight", cols, rows)
+    f.floats("$name.bias", pk_wobble(rows, f.seed))
+}
+
+priv fn ParakeetForge.norm(mut f: ParakeetForge, name: str, width: u64) {
+    f.floats("$name.weight", Vec.filled<f32>(width, 1.0f32))
+    f.floats("$name.bias", pk_wobble(width, f.seed))
+}
+
+/// Everything before the tensors of a model with 3 words, 8 mel bands and one layer of width 64.
+priv fn pk_tiny_header() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for n in [0x67676d6cu32, 3u32, 5000u32, 64u32, 2u32, 1u32, 8u32, 7u32, 16u32, 8u32, 32u32, 3u32, 32u32, 1u32, 3u32, 4u32, 8u32, 9u32] { out.push_u32_le(n) }
+    pk_push_floats(mut out, Vec.filled<f32>(72, 0.25f32))
+    out.push_u32_le(8)
+    pk_push_floats(mut out, Vec.filled<f32>(8, 1.0f32))
+    for n in [0u32, 1u32, 3u32] { out.push_u32_le(n) }
+    out.push_u32_le(3)
+    for piece in ["\u{2581}a", "b", "\u{2581}c"] {
+        out.push_u32_le(piece.len().to_u32())
+        out.push_bytes(std.bytes.of_str(piece))
+    }
+    out
+}
+
+/// A whole model with made-up weights.
+priv fn pk_tiny_model() -> Vec<u8> {
+    let f = ParakeetForge { out: pk_tiny_header(), seed: 1 }
+    let conv = "encoder.pre_encode.conv"
+    for at in [0u64, 2, 5] { f.linear("$conv.$at", 9, 32) }
+    for at in [3u64, 6] { f.linear("$conv.$at", 32, 32) }
+    f.linear("encoder.pre_encode.out", 32, 64)
+    let block = "encoder.layers.0"
+    for name in ["norm_feed_forward1", "norm_feed_forward2", "norm_self_att", "norm_conv", "norm_out", "conv.batch_norm"] { f.norm("$block.$name", 64) }
+    for i in 1..3u64 {
+        f.matrix("$block.feed_forward$i.linear1.weight", 64, 256)
+        f.matrix("$block.feed_forward$i.linear2.weight", 256, 64)
+    }
+    for name in ["q", "k", "v", "out", "pos"] { f.matrix("$block.self_attn.linear_$name.weight", 64, 64) }
+    for name in ["u", "v"] { f.floats("$block.self_attn.pos_bias_$name", pk_wobble(64, f.seed)) }
+    f.matrix("$block.conv.pointwise_conv1.weight", 64, 128)
+    f.matrix("$block.conv.depthwise_conv.weight", 3, 64)
+    f.matrix("$block.conv.pointwise_conv2.weight", 64, 64)
+    f.floats("$block.conv.batch_norm.running_mean", pk_wobble(64, 5))
+    f.floats("$block.conv.batch_norm.running_var", Vec.filled<f32>(64, 4.0f32))
+    f.linear("joint.enc", 64, 32)
+    f.matrix("decoder.prediction.embed.weight", 32, 4)
+    let lstm = "decoder.prediction.dec_rnn.lstm"
+    f.matrix("$lstm.weight_ih_l0", 32, 128)
+    f.matrix("$lstm.weight_hh_l0", 32, 128)
+    f.floats("$lstm.bias_h_l0", pk_wobble(128, 6))
+    f.linear("joint.pred", 32, 32)
+    f.linear("joint.joint_net.2", 32, 7)
+    let ParakeetForge { out, .. } = move f
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A header followed by one tensor.
+priv fn pk_one_tensor(kind: u32, dims: [u64], payload: u64) -> Vec<u8> {
+    let f = ParakeetForge { out: pk_tiny_header(), seed: 1 }
+    f.head("x", kind, dims)
+    f.out.push_bytes(Vec.filled<u8>(payload, 0u8))
+    let ParakeetForge { out, .. } = move f
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Why a file does not parse, or an empty string when it does.
+priv fn pk_complaint(file: [u8]) -> str {
+    let parsed = try ParakeetFile.parse(file)
+    match move parsed {
+        .Ok(_) => "",
+        .Err(e) => e.message(),
+    }
+}
+
+test "the parakeet parser reads sizes, filters, durations, pieces and tensors" {
+    let raw = pk_tiny_model()
+    let file = ParakeetFile.parse(raw)?
+    assert file.shape.state == 64
+    assert file.shape.burst == 4
+    assert file.filters.bins == 9
+    assert file.filters.window.len() == 8
+    assert file.durations == [0, 1, 3]
+    assert pk_detokenize(file.pieces, [0, 1, 2]) == "ab c"
+    assert file.tensor("joint.enc.weight", 64, 32)?.kind == .Q8_0
+    assert (try file.tensor("joint.enc.weight", 32, 64)).is_err()
+    assert (try file.tensor("joint.missing", 64, 32)).is_err()
+    assert file.encoder()?.blocks.len() == 1
+    assert file.decoder()?.logits.weight.rows == 7
+}
+
+test "the parakeet parser refuses damaged files" {
+    let good = pk_one_tensor(8, [64, 3], 204)
+    assert pk_complaint(good) == ""
+    for cut in [0u64, 3, 40, 200, 380, good.len() - 1] { assert pk_complaint(good[..cut]) == "bad model file: the file ends early" }
+    let other = good.clone()
+    other[0] = 0u8
+    assert pk_complaint(other) == "bad model file: not a GGML model"
+    // Byte 32 holds the FFT size.
+    for size in [0u8, 1u8, 12u8] {
+        other = good.clone()
+        other[32] = size
+        assert pk_complaint(other) != ""
+    }
+    assert pk_complaint(pk_one_tensor(2, [64, 3], 204)) == "bad model file: x uses unsupported format 2"
+    assert pk_complaint(pk_one_tensor(8, [33], 34)) == "bad model file: x has a partial block"
+    assert pk_complaint(pk_one_tensor(0, [0], 0)) == "bad model file: a tensor dimension is out of range"
+    assert pk_complaint(pk_one_tensor(0, [2, 1048576, 1048576], 8)) == "bad model file: a tensor is too large"
+    assert pk_complaint(pk_one_tensor(0, [1, 1, 1, 1, 1], 4)) == "bad model file: a tensor has too many dimensions"
+}
+
+test "pieces join into text, even when a character spans two of them" {
+    let pieces = [std.bytes.of_str(p) for p in ["<unk>", "\u{2581}And", "\u{2581}s", "o", "<|pnc|>", ",", "<b", "\u{2581}"]]
+    pieces.push([0xC3u8])
+    pieces.push([0xA9u8])
+    assert pk_detokenize(pieces, [1, 2, 3, 5]) == "And so,"
+    assert pk_detokenize(pieces, [0, 4, 1, 4]) == "And"
+    assert pk_detokenize(pieces, [6, 7, 8, 9]) == "<b \u{e9}"
+    assert pk_detokenize(pieces, [99]) == ""
+    assert pk_detokenize(pieces, []) == ""
+}
+
+test "the parakeet transform matches a plain Fourier sum" {
+    let samples = pk_wobble(64, 3)
+    let fft = ParakeetFft.new(64)
+    let re = [samples[i] for i in fft.order]
+    let im = Vec.filled<f32>(64, 0.0f32)
+    fft.run(mut re, mut im)
+    for bin in 0..64u64 {
+        let want_re = 0.0
+        let want_im = 0.0
+        for n in 0..64u64 {
+            let (s, c) = std.f64.sin_cos(PK_TURN * (bin * n % 64).to_f64() / 64.0)
+            want_re += samples[n].to_f64() * c
+            want_im -= samples[n].to_f64() * s
+        }
+        assert std.f64.abs(re[bin].to_f64() - want_re) < 0.0001
+        assert std.f64.abs(im[bin].to_f64() - want_im) < 0.0001
+    }
+}
+
+test "each mel band ends up with zero mean and unit deviation" {
+    let mel = pk_wobble(40, 9)
+    for t in 0..10u64 { mel[t * 4 + 2] = 3.0f32 }
+    pk_normalize_bands(mut mel, 4, 9)
+    for b in 0..4u64 {
+        let sum = 0.0f32
+        let squares = 0.0f32
+        for t in 0..9u64 {
+            sum += mel[t * 4 + b]
+            squares += mel[t * 4 + b] * mel[t * 4 + b]
+        }
+        assert sum.abs() < 0.001f32
+        assert (squares / 8.0f32 - if b == 2 { 0.0f32 } else { 1.0f32 }).abs() < 0.001f32
+    }
+}
+
+/// Two bands that pass bins 4 and 20 of a 64-point transform.
+priv fn pk_two_bands() -> ParakeetFilters {
+    let weights = Vec.filled<f32>(66, 0.0f32)
+    weights[4] = 1.0f32
+    weights[33 + 20] = 1.0f32
+    ParakeetFilters { bins: 33, weights: move weights, window: Vec.filled<f32>(40, 1.0f32) }
+}
+
+test "a tone lifts its own mel band while it plays" {
+    let pcm = Vec.filled<f32>(PK_HOP * 20, 0.0f32)
+    for i in PK_HOP * 10..PK_HOP * 20 { pcm[i] = std.f64.sin(PK_TURN * i.to_f64() * 4.0 / 64.0).to_f32() }
+    provide { std.tasks.PoolTasks } {
+        let mel = pk_log_mel(pcm, pk_two_bands())
+        assert mel.len() == pk_mel_frames(pcm.len()) * 2
+        for t in 1..9u64 {
+            assert mel[t * 2] < -0.9f32
+            assert mel[(t + 10) * 2] > 0.9f32
+        }
+    }
+}
+
+test "silence gives flat mel frames" {
+    provide { std.tasks.PoolTasks } {
+        for len in [PK_HOP, PK_HOP * 10 + 1] {
+            let mel = pk_log_mel(Vec.filled<f32>(len, 0.0f32), pk_two_bands())
+            assert pk_gap(mel, Vec.filled<f32>(pk_mel_frames(len) * 2, 0.0f32)) < 0.05f32
+        }
+    }
+}
+
+test "one LSTM step follows the gate equations" {
+    let gates = [0.0f32, 100.0f32, -100.0f32, 0.0f32, 100.0f32, 0.0f32, 1.0f32, -1.0f32]
+    let hidden = [9.0f32, 9.0f32]
+    let cell = [2.0f32, 3.0f32]
+    pk_lstm_step(gates, mut hidden, mut cell)
+    // Cell 0 forgets everything and takes half of the new value. Cell 1 keeps half and takes it all.
+    let first = 0.5f32 * std.f32.tanh(1.0f32)
+    let second = 1.5f32 - std.f32.tanh(1.0f32)
+    assert pk_gap(cell, [first, second]) < 0.000001f32
+    assert pk_gap(hidden, [std.f32.tanh(first), 0.5f32 * std.f32.tanh(second)]) < 0.000001f32
+}
+
+test "the decoder moves by the predicted duration and never stalls" {
+    let start = ParakeetCursor { frame: 7, emitted: 0 }
+    assert start.advance(true, 0, 10) == ParakeetCursor { frame: 8, emitted: 0 }
+    assert start.advance(true, 4, 10) == ParakeetCursor { frame: 11, emitted: 0 }
+    assert start.advance(false, 2, 10) == ParakeetCursor { frame: 9, emitted: 0 }
+    assert start.advance(false, 0, 10) == ParakeetCursor { frame: 7, emitted: 1 }
+    let at = start
+    for _ in 0..10 { at = at.advance(false, 0, 10) }
+    assert at == ParakeetCursor { frame: 8, emitted: 0 }
+    assert pk_largest([1.0f32, 3.0f32, 3.0f32, 2.0f32]) == 1
+}
+
+test "layer norm centers a row, then scales and shifts it" {
+    let x = pk_wobble(32, 4)
+    let out = Vec.filled<f32>(32, 0.0f32)
+    pk_normalize_row(x, Vec.filled<f32>(32, 2.0f32), Vec.filled<f32>(32, 5.0f32), mut out)
+    let mean = 0.0f32
+    for v in x { mean += v / 32.0f32 }
+    let spread = 0.0f32
+    for v in x { spread += (v - mean) * (v - mean) / 32.0f32 }
+    let want = [(v - mean) / (spread + 0.00001f32).sqrt() * 2.0f32 + 5.0f32 for v in x]
+    assert pk_gap(out, want) < 0.0001f32
+}
+
+test "softmax matches the definition, also past whole registers" {
+    for count in [1u64, 8, 13] {
+        let x = [v * 6.0f32 for v in pk_wobble(count, 2)]
+        let total = 0.0f32
+        for v in x { total += std.f32.exp(v) }
+        let want = [std.f32.exp(v) / total for v in x]
+        pk_softmax(mut x)
+        assert pk_gap(x, want) < 0.00001f32
+    }
+}
+
+/// The product that `pk_multiply` and `pk_project` must match, one value at a time.
+priv fn pk_plain_product(weights: [f32], cols: u64, x: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for r in 0..x.len() / cols {
+        for m in 0..weights.len() / cols {
+            let sum = 0.0f32
+            for k in 0..cols { sum += x[r * cols + k] * weights[m * cols + k] }
+            out.push(sum)
+        }
+    }
+    out
+}
+
+test "matrix products match plain sums for every leftover row" {
+    let raw = pk_tiny_model()
+    let file = ParakeetFile.parse(raw)?
+    provide { std.tasks.PoolTasks } {
+        let t = file.tensor("encoder.layers.0.self_attn.linear_q.weight", 64, 64)?
+        for rows in [1u64, 5, 6, 13] {
+            let x = pk_wobble(rows * 64, rows)
+            assert pk_gap(pk_multiply(raw, t, x), pk_plain_product(t.floats(raw), 64, x)) < 0.0005f32
+        }
+        let x = pk_wobble(32, 8)
+        for name in ["joint.pred.weight", "joint.joint_net.2.weight"] {
+            let w = file.tensor(name, 32, if name == "joint.pred.weight" { 32 } else { 7 })?
+            let bias = pk_wobble(w.rows, 3)
+            let want = pk_plain_product(w.floats(raw), 32, x)
+            assert pk_gap(pk_project(raw, w, x, []), want) < 0.0005f32
+            for i in 0..want.len() { want[i] += bias[i] }
+            assert pk_gap(pk_project(raw, w, x, bias), want) < 0.0005f32
+        }
+    }
+}
+
+test "attention scores each key at its own relative position" {
+    let frames: u64 = 5
+    let views = ParakeetViews {
+        query: pk_wobble(frames * 32, 1), key: pk_wobble(frames * 32, 2), value: pk_wobble(frames * 32, 3),
+        position: pk_wobble((frames * 2 - 1) * 32, 4), content: pk_wobble(32, 5), place: pk_wobble(32, 6),
+    }
+    for (q, reach) in [(0u64, 4u64), (2, 4), (4, 4), (0, 1), (3, 1)] {
+        let out = Vec.filled<f32>(32, 9.0f32)
+        pk_attend_frame(views, q, 2, reach, mut out)
+        let want = Vec.filled<f32>(32, 0.0f32)
+        for h in 0..2u64 {
+            let weights: Vec<f32> = []
+            let total = 0.0f32
+            for k in 0..frames {
+                let sum = 0.0f32
+                let near = k + reach >= q && k <= q + reach
+                if near {
+                    for i in h * 16..h * 16 + 16 {
+                        let asked = views.query[q * 32 + i]
+                        sum += (asked + views.content[i]) * views.key[k * 32 + i] + (asked + views.place[i]) * views.position[(reach + k - q) * 32 + i]
+                    }
+                }
+                weights.push(if near { std.f32.exp(sum / 4.0f32) } else { 0.0f32 })
+                total += weights[k]
+            }
+            for k in 0..frames { for i in h * 16..h * 16 + 16 { want[i] += weights[k] / total * views.value[k * 32 + i] } }
+        }
+        assert pk_gap(out, want) < 0.0001f32
+    }
+}
+
+test "relative positions run from the farthest past frame to the farthest future one" {
+    let p = pk_positions(3, 4)
+    assert p.len() == 28
+    assert pk_gap(p[12..16], [0.0f32, 1.0f32, 0.0f32, 1.0f32]) < 0.000001f32
+    assert pk_gap(p[0..2], [std.f32.sin(3.0f32), std.f32.cos(3.0f32)]) < 0.000001f32
+    assert pk_gap(p[24..26], [0.0f32 - std.f32.sin(3.0f32), std.f32.cos(3.0f32)]) < 0.000001f32
+    assert pk_reach(PK_FULL_ATTENTION) == PK_FULL_ATTENTION - 1
+    assert pk_reach(PK_FULL_ATTENTION + 1) == PK_NEAR
+}
+
+test "a batch of queries finds every key at the right position" {
+    for (frames, reach) in [(1u64, 0u64), (100, 99), (3000, 2999), (9000, 128)] {
+        for first in [0u64, 1024, 2048] {
+            if first >= frames { continue }
+            let count = std.num.min(frames - first, 1024)
+            let span = pk_span(first, count, frames, reach)
+            assert span.first_key % 32 == 0
+            assert span.first_place + span.places <= reach * 2 + 1
+            for q in [first, first + count / 2, first + count - 1] {
+                for k in [q - std.num.min(q, reach), q, std.num.min(frames - 1, q + reach)] {
+                    assert k >= span.first_key && k < span.first_key + span.keys
+                    let place = span.offset.wrapping_add((k - span.first_key).to_u32()).wrapping_sub((q - first).to_u32())
+                    assert place.to_u64() + span.first_place == reach + k - q
+                }
+            }
+        }
+    }
+}
+
+test "batch norm folds into the depthwise taps" {
+    let raw = pk_tiny_model()
+    let file = ParakeetFile.parse(raw)?
+    let m = file.encoder()?.blocks[0].mixer.clone()
+    let folded = pk_fold_batch_norm(raw, m)
+    let taps = m.depthwise.floats(raw)
+    let mean = m.mean.floats(raw)
+    let shift = m.batch.bias.floats(raw)
+    // The forged gain is 1 and the variance is 4, so every weight halves.
+    for c in 0..64u64 {
+        for k in 0..3u64 { assert (folded[k * 64 + c] - taps[c * 3 + k] / 2.0f32).abs() < 0.000001f32 }
+        assert (folded[3 * 64 + c] - (shift[c] - mean[c] / 2.0f32)).abs() < 0.000001f32
+    }
+}
+
+test "a halving convolution pads with zeros and keeps every second place" {
+    let taps = Vec.filled<f32>(72, 1.0f32)
+    let bias = Vec.filled<f32>(8, 0.5f32)
+    let out = pk_halve(Vec.filled<f32>(12, 1.0f32), 4, 1, taps, bias)
+    assert out.len() == 2 * 2 * 8
+    assert out[0] == 4.5f32
+    assert out[8] == 6.5f32
+    assert out[16] == 4.5f32
+    assert out[24] == 6.5f32
+}
+
+test "cutting a clip into convolution tasks changes nothing" {
+    let raw = pk_tiny_model()
+    let file = ParakeetFile.parse(raw)?
+    let stem = file.encoder()?.stem
+    let mel = pk_wobble(8 * 8 * 40 + 8 * 3, 7)
+    provide { std.tasks.PoolTasks } {
+        let whole = pk_subsample(raw, stem, mel, 8)
+        assert whole.len() == 41 * 64
+        // The first 16 frames come from one task, so a shorter clip ends in the same place.
+        let head = pk_subsample(raw, stem, mel[0..8 * 8 * 16], 8)
+        assert pk_gap(whole[0..15 * 64], head[0..15 * 64]) < 0.000001f32
+        // Frames 16 and up match a clip that starts 8 encoder frames later and has no cut there.
+        let tail = pk_subsample(raw, stem, mel[8 * 8 * 8..], 8)
+        assert pk_gap(whole[16 * 64..24 * 64], tail[8 * 64..16 * 64]) < 0.000001f32
+    }
+    assert pk_cut(0, 16, 1000) == ParakeetCut { from: 0, to: 128, dropped: 0 }
+    assert pk_cut(16, 16, 200) == ParakeetCut { from: 120, to: 200, dropped: 1 }
+}
+
+test "a whole tiny model encodes, decodes and stops when asked" {
+    let raw = pk_tiny_model()
+    let file = ParakeetFile.parse(raw)?
+    let encoder = file.encoder()?
+    let decoder = file.decoder()?
+    let mel = pk_wobble(8 * 8 * 20, 7)
+    let go = std.sync.Atomic.new(false)
+    let stop = std.sync.Atomic.new(true)
+    provide { std.tasks.PoolTasks } {
+        let frames = pk_cpu_encode(raw, encoder, file.shape, mel, go)?
+        assert frames.len() == 20 * 32
+        for v in frames { assert v.is_finite() }
+        let tokens = pk_decode(raw, decoder, file.durations, file.shape.burst, frames, go)?
+        assert tokens.len() <= 20 * file.shape.burst
+        for token in tokens { assert token < 3 }
+        assert (try pk_cpu_encode(raw, encoder, file.shape, mel, stop)) is .Err(.Cancelled)
+        assert (try pk_decode(raw, decoder, file.durations, file.shape.burst, frames, stop)) is .Err(.Cancelled)
+    }
+}
+
+test "parakeet weights keep their values on the way to the card" {
+    let packed = pk_word_blocks(pk_hex(PK_GGML_BLOCK))
+    assert packed.len() == 36
+    assert packed[0..2] == pk_hex("161e")
+    assert packed[4..36] == pk_hex(PK_GGML_BLOCK)[2..34]
+    assert pk_half_bytes([1.0f32, -2.0f32]) == pk_hex("003c00c0")
+    assert pk_float_bytes([1.0f32]) == pk_hex("0000803f")
+    let taps = pk_turn_taps(pk_wobble(18, 1))
+    assert taps[1] == pk_wobble(18, 1)[9]
+    assert pk_turn_flat([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32], 2, 3) == [1.0f32, 4.0f32, 2.0f32, 5.0f32, 3.0f32, 6.0f32]
+}

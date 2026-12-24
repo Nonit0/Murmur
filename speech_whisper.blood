@@ -8,6 +8,8 @@ pub fn AbortFlag.new() -> AbortFlag { AbortFlag { cell: std.sync.Shared.new_atom
 
 pub fn AbortFlag.share(a: AbortFlag) -> AbortFlag { AbortFlag { cell: a.cell.share() } }
 
+pub fn AbortFlag.cell_share(a: AbortFlag) -> std.sync.Shared<std.sync.Atomic<bool>> { a.cell.share() }
+
 pub fn AbortFlag.set(a: AbortFlag, on: bool) { std.sync.Shared.with(a.cell, |c| c.store(on, .Release)) }
 
 pub fn AbortFlag.is_set(a: AbortFlag) -> bool { std.sync.Shared.with(a.cell, |c| c.load(.Acquire)) }
@@ -17,7 +19,7 @@ pub fn AbortFlag.close(move a: AbortFlag) {
     std.sync.Shared.release_atomic(move cell)
 }
 
-pub bundle SpeechHost = { CudaOs, std.Unsafe, std.tasks.Tasks }
+pub bundle SpeechHost = { CudaOs, ParakeetCudaOs, std.Unsafe, std.tasks.Tasks }
 
 /// Audio shorter than this gets no timestamps. Longer audio needs them to place the next window.
 priv const UNTIMED_SAMPLES: u64 = 28 * SAMPLE_RATE

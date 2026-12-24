@@ -92,8 +92,8 @@ priv fn check_engine(mut s: Speech, live: LiveSetup) needs { LiveSpeech, std.tes
 }
 
 test "live engine loads, transcribes, cancels, switches and recovers" {
-    provide { std.Unsafe } { provide { CudaOs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
-        assert !Speech.parakeet_ok()
+    provide { std.Unsafe } { provide { CudaOs, ParakeetCudaOs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        assert Speech.parakeet_ok()
         let .Some(live) = live_setup() else { return }
         let s = Speech.start(true)?
         let jobs = s.jobs()

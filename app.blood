@@ -87,7 +87,7 @@ pub linear struct App {
     copied_until: f64
 }
 
-pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ClipOs, WayOs, CudaOs, std.Unsafe }
+pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ClipOs, WayOs, CudaOs, ParakeetCudaOs, std.Unsafe }
 
 pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
