@@ -2,13 +2,9 @@
 
 Murmur is background dictation for Hyprland, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
 
-![Murmur window with a crimson audio splatter and recent dictations](docs/window.png)
+![Murmur on Hyprland with Dictionary, History, and Settings side by side and the active recorder below](docs/overview.png)
 
-A small drop sits in the tray. While you speak, a recorder capsule floats at the bottom of the screen.
-
-<img src="docs/recorder.png" alt="Recorder capsule with a cancel button, red sound bars, a timer, and a confirm button" width="541">
-
-The window holds your history, dictionary, and settings, and you rarely need to open it.
+While you speak, the [recorder](docs/recorder.png) floats at the bottom of the screen. Click the red drop in the tray to open your [dictation history](docs/window.png), dictionary, and settings.
 
 Speech recognition runs on your computer. Audio is never written to disk, and neither audio nor text leaves the machine. Murmur uses the network only to download a speech model.
 
