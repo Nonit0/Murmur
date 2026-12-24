@@ -14,11 +14,10 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 - [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer, to build from source
 - whisper.cpp and ggml, plus the ggml CUDA backend to use an NVIDIA GPU
 - FreeType, HarfBuzz, Fontconfig, xkbcommon, and the Wayland client library
-- `wl-clipboard`
 
 Install the packages on Arch Linux.
 
-	sudo pacman -S clang whisper-cpp ggml-cuda freetype2 harfbuzz fontconfig libxkbcommon wayland pipewire wl-clipboard
+	sudo pacman -S clang whisper-cpp ggml-cuda freetype2 harfbuzz fontconfig libxkbcommon wayland pipewire
 
 ## Install
 

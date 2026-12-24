@@ -1,0 +1,614 @@
+/// Wayland clipboard over ext_data_control_v1 or zwlr_data_control_v1, speaking the wire protocol directly in Blood.
+namespace murmur
+
+priv const WL_DISPLAY: u32 = 1
+priv const WL_REGISTRY: u32 = 2
+
+priv const SOL_SOCKET: i32 = 1
+priv const SCM_RIGHTS: i32 = 1
+priv const MSG_NOSIGNAL: i32 = 0x4000
+priv const MSG_DONTWAIT: i32 = 0x40
+priv const MSG_CMSG_CLOEXEC: i32 = 0x40000000
+priv const O_CLOEXEC: i32 = 0x80000
+priv const O_NONBLOCK: i32 = 0x800
+
+priv const IO_BUF_CAP: u64 = 16384
+priv const CMSG_BUF_CAP: u64 = 256
+priv const MAX_PASTE_BYTES: u64 = 1048576
+
+@repr(C) @derive(Copy)
+priv struct IoVec {
+    base: u64
+    len: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct MsgHdr {
+    name: u64
+    namelen: u32
+    _pad0: u32
+    iov: u64
+    iovlen: u64
+    control: u64
+    controllen: u64
+    flags: i32
+    _pad1: i32
+}
+
+@repr(C) @derive(Copy)
+priv struct PipeFds {
+    r: i32
+    w: i32
+}
+
+pub extern service ClipOs {
+    fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn pipe2(mut fds: PipeFds, flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn read_fd(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write_fd(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn close_fd(fd: i32) -> i32 = "close"
+    fn malloc(size: u64) -> std.ffi.MutPtr<u8> = "malloc"
+    fn free(ptr: std.ffi.MutPtr<u8>) = "free"
+}
+
+/// Encodes one Wayland wire message with 32-bit aligned payload and NUL-terminated strings.
+pub struct WlMsg {
+    pub bytes: std.bytes.Bytes
+}
+
+pub fn WlMsg.new(obj: u32, opcode: u16) -> WlMsg {
+    let bytes = std.bytes.Bytes.with_capacity(64)
+    bytes.push_u32_le(obj)
+    bytes.push_u32_le(opcode.to_u64().to_u32())
+    WlMsg { bytes: move bytes }
+}
+
+pub fn WlMsg.put_u32(mut m: WlMsg, v: u32) { m.bytes.push_u32_le(v) }
+
+pub fn WlMsg.put_str(mut m: WlMsg, s: str) {
+    let raw = std.bytes.of_str(s)
+    let total = raw.len() + 1
+    m.bytes.push_u32_le(total.to_u32())
+    m.bytes.push_bytes(raw)
+    m.bytes.push_byte(0u8)
+    let rem = total % 4
+    if rem != 0 {
+        for _ in 0..(4 - rem) { m.bytes.push_byte(0u8) }
+    }
+}
+
+pub fn WlMsg.finish(move m: WlMsg) -> Vec<u8> {
+    let len = m.bytes.len().to_u32()
+    let header = m.bytes.slice_mut(4, 8)
+    let opcode = header[0].to_u64() | (header[1].to_u64() << 8)
+    let word = (len.to_u64() << 16) | opcode
+    header[0] = (word & 255).to_u8()
+    header[1] = ((word >> 8) & 255).to_u8()
+    header[2] = ((word >> 16) & 255).to_u8()
+    header[3] = ((word >> 24) & 255).to_u8()
+    std.bytes.Bytes.into_vec(move m.bytes)
+}
+
+pub fn wl_u32(data: [u8], at: u64) -> u32 {
+    let b0 = data[at].to_u64()
+    let b1 = data[at + 1].to_u64()
+    let b2 = data[at + 2].to_u64()
+    let b3 = data[at + 3].to_u64()
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32()
+}
+
+pub fn wl_str(data: [u8], mut at: u64) -> Option<str> {
+    if at + 4 > data.len() { return .None }
+    let n = wl_u32(data, at).to_u64()
+    at += 4
+    let padded = (n + 3) / 4 * 4
+    if n == 0 || at + padded > data.len() { return .None }
+    let text = std.text.from_utf8_slice(data[at..at + n - 1]) ?? ""
+    at += padded
+    .Some(move text)
+}
+
+priv fn wl_put_u32_ptr(p: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    p.byte_add(off).write((v & 255u32).to_u8())
+    p.byte_add(off + 1).write(((v >> 8) & 255u32).to_u8())
+    p.byte_add(off + 2).write(((v >> 16) & 255u32).to_u8())
+    p.byte_add(off + 3).write(((v >> 24) & 255u32).to_u8())
+}
+
+priv fn wl_put_u64_ptr(p: std.ffi.MutPtr<u8>, off: u64, v: u64) needs { std.Unsafe } {
+    wl_put_u32_ptr(p, off, (v & 0xffffffffu64).to_u32())
+    wl_put_u32_ptr(p, off + 4, ((v >> 32) & 0xffffffffu64).to_u32())
+}
+
+priv fn wl_get_u32_ptr(p: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    let b0 = p.byte_add(off).read().to_u64()
+    let b1 = p.byte_add(off + 1).read().to_u64()
+    let b2 = p.byte_add(off + 2).read().to_u64()
+    let b3 = p.byte_add(off + 3).read().to_u64()
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32()
+}
+
+priv fn wl_get_u64_ptr(p: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
+    wl_get_u32_ptr(p, off).to_u64() | (wl_get_u32_ptr(p, off + 4).to_u64() << 32)
+}
+
+/// Live Wayland data-control clipboard connection.
+pub linear struct Clipboard {
+    sock: std.os.Fd
+    io_buf: std.ffi.MutPtr<u8>
+    cmsg_buf: std.ffi.MutPtr<u8>
+    iov_buf: std.ffi.MutPtr<u8>
+    rx: Vec<u8>
+    rx_fds: Vec<i32>
+    next_id: u32
+    seat_name: u32
+    seat_ver: u32
+    mgr_name: u32
+    mgr_iface: str
+    mgr_ver: u32
+    mgr_id: u32
+    device_id: u32
+    sync_id: u32
+    sync_done: bool
+    active_source: u32
+    sources: Map<u32, str>
+    pending_offers: Map<u32, Vec<str>>
+    current_offer: u32
+    current_mimes: Vec<str>
+    closed: bool
+}
+
+pub fn Clipboard.connect(runtime_dir: str, display: str) -> Option<Clipboard> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    if display.is_empty() { return .None }
+    let path = if display.starts_with("/") { display.clone() } else { std.path.join(runtime_dir, display) }
+    let .Some(sock) = (try std.sys.Unix.connect(path)).ok() else { return .None }
+    let io_buf = ClipOs.malloc(IO_BUF_CAP)
+    let cmsg_buf = ClipOs.malloc(CMSG_BUF_CAP)
+    let iov_buf = ClipOs.malloc(16)
+    if io_buf.is_null() || cmsg_buf.is_null() || iov_buf.is_null() {
+        if !io_buf.is_null() { ClipOs.free(io_buf) }
+        if !cmsg_buf.is_null() { ClipOs.free(cmsg_buf) }
+        if !iov_buf.is_null() { ClipOs.free(iov_buf) }
+        std.sys.Net.close(move sock) ?? ()
+        return .None
+    }
+    let c = Clipboard {
+        sock: move sock,
+        io_buf,
+        cmsg_buf,
+        iov_buf,
+        rx: [],
+        rx_fds: [],
+        next_id: 3,
+        seat_name: 0,
+        seat_ver: 0,
+        mgr_name: 0,
+        mgr_iface: "",
+        mgr_ver: 0,
+        mgr_id: 0,
+        device_id: 0,
+        sync_id: 0,
+        sync_done: false,
+        active_source: 0,
+        sources: Map.new<u32, str>(),
+        pending_offers: Map.new<u32, Vec<str>>(),
+        current_offer: 0,
+        current_mimes: [],
+        closed: false,
+    }
+    let reg = WlMsg.new(WL_DISPLAY, 1u16)
+    reg.put_u32(WL_REGISTRY)
+    if !c.send_msg(reg.finish(), -1) || !c.roundtrip(500) {
+        c.close()
+        return .None
+    }
+    if c.seat_name == 0 || c.mgr_name == 0 {
+        c.close()
+        return .None
+    }
+    let seat_id = c.alloc_id()
+    c.bind_global(c.seat_name, "wl_seat", 1u32, seat_id)
+    let mgr_id = c.alloc_id()
+    c.bind_global(c.mgr_name, c.mgr_iface, 1u32, mgr_id)
+    let dev_id = c.alloc_id()
+    let get_dev = WlMsg.new(mgr_id, 1u16)
+    get_dev.put_u32(dev_id)
+    get_dev.put_u32(seat_id)
+    c.mgr_id = mgr_id
+    c.device_id = dev_id
+    if !c.send_msg(get_dev.finish(), -1) || !c.roundtrip(500) {
+        c.close()
+        return .None
+    }
+    .Some(move c)
+}
+
+pub fn Clipboard.fd(c: Clipboard) -> i32 { c.sock.borrow().raw_fd() }
+pub fn Clipboard.is_open(c: Clipboard) -> bool { !c.closed }
+
+pub fn Clipboard.close(move c: Clipboard) needs { std.sys.Net, ClipOs } {
+    let Clipboard { sock, io_buf, cmsg_buf, iov_buf, rx_fds, .. } = move c
+    for fd in rx_fds { let _ = ClipOs.close_fd(fd) }
+    ClipOs.free(io_buf)
+    ClipOs.free(cmsg_buf)
+    ClipOs.free(iov_buf)
+    std.sys.Net.close(move sock) ?? ()
+}
+
+priv fn Clipboard.alloc_id(mut c: Clipboard) -> u32 {
+    let id = c.next_id
+    c.next_id += 1
+    id
+}
+
+priv fn Clipboard.bind_global(mut c: Clipboard, name: u32, iface: str, version: u32, new_id: u32) needs { ClipOs, std.Unsafe } {
+    let m = WlMsg.new(WL_REGISTRY, 0u16)
+    m.put_u32(name)
+    m.put_str(iface)
+    m.put_u32(version)
+    m.put_u32(new_id)
+    let _ = c.send_msg(m.finish(), -1)
+}
+
+priv fn Clipboard.send_msg(mut c: Clipboard, data: [u8], fd: i32) -> bool needs { ClipOs, std.Unsafe } {
+    if c.closed || data.len() == 0 || data.len() > IO_BUF_CAP { return false }
+    let sock_fd = c.sock.borrow().raw_fd()
+    let sent: u64 = 0
+    let pass_fd = fd
+    while sent < data.len() {
+        let chunk = data.len() - sent
+        for i in 0..chunk { c.io_buf.byte_add(i).write(data[sent + i]) }
+        wl_put_u64_ptr(c.iov_buf, 0, c.io_buf.raw())
+        wl_put_u64_ptr(c.iov_buf, 8, chunk)
+        let ctrl: u64 = 0
+        let ctrl_len: u64 = 0
+        if pass_fd >= 0 {
+            for i in 0..24 { c.cmsg_buf.byte_add(i).write(0u8) }
+            wl_put_u64_ptr(c.cmsg_buf, 0, 20)
+            wl_put_u32_ptr(c.cmsg_buf, 8, SOL_SOCKET.to_u64().to_u32())
+            wl_put_u32_ptr(c.cmsg_buf, 12, SCM_RIGHTS.to_u64().to_u32())
+            wl_put_u32_ptr(c.cmsg_buf, 16, pass_fd.to_u64().to_u32())
+            ctrl = c.cmsg_buf.raw()
+            ctrl_len = 24
+        }
+        let hdr = MsgHdr {
+            name: 0,
+            namelen: 0,
+            _pad0: 0,
+            iov: c.iov_buf.raw(),
+            iovlen: 1,
+            control: ctrl,
+            controllen: ctrl_len,
+            flags: 0,
+            _pad1: 0,
+        }
+        let res = try ClipOs.sendmsg(sock_fd, hdr, MSG_NOSIGNAL)
+        match res {
+            .Ok(n) if n > 0 => {
+                sent += n.to_u64()
+                pass_fd = -1
+            },
+            .Err(err) if err.code == std.os.EINTR => (),
+            _ => {
+                c.closed = true
+                return false
+            },
+        }
+    }
+    true
+}
+
+priv fn Clipboard.recv_once(mut c: Clipboard, nonblock: bool) -> i64 needs { ClipOs, std.Unsafe } {
+    if c.closed { return -1 }
+    let sock_fd = c.sock.borrow().raw_fd()
+    let flags = MSG_CMSG_CLOEXEC | if nonblock { MSG_DONTWAIT } else { 0 }
+    wl_put_u64_ptr(c.iov_buf, 0, c.io_buf.raw())
+    wl_put_u64_ptr(c.iov_buf, 8, IO_BUF_CAP)
+    let hdr = MsgHdr {
+        name: 0,
+        namelen: 0,
+        _pad0: 0,
+        iov: c.iov_buf.raw(),
+        iovlen: 1,
+        control: c.cmsg_buf.raw(),
+        controllen: CMSG_BUF_CAP,
+        flags: 0,
+        _pad1: 0,
+    }
+    let res = try ClipOs.recvmsg(sock_fd, mut hdr, flags)
+    match res {
+        .Ok(n) => {
+            if n == 0 {
+                c.closed = true
+                return 0
+            }
+            let got = n.to_u64()
+            c.rx.reserve(got)
+            for i in 0..got { c.rx.push(c.io_buf.byte_add(i).read()) }
+            let off: u64 = 0
+            while off + 16 <= hdr.controllen {
+                let clen = wl_get_u64_ptr(c.cmsg_buf, off)
+                if clen < 16 || off + clen > hdr.controllen { break }
+                let level = wl_get_u32_ptr(c.cmsg_buf, off + 8).to_i64().to_i32()
+                let ctype = wl_get_u32_ptr(c.cmsg_buf, off + 12).to_i64().to_i32()
+                if level == SOL_SOCKET && ctype == SCM_RIGHTS {
+                    let pos = off + 16
+                    while pos + 4 <= off + clen {
+                        c.rx_fds.push(wl_get_u32_ptr(c.cmsg_buf, pos).to_i64().to_i32())
+                        pos += 4
+                    }
+                }
+                off += (clen + 7) / 8 * 8
+            }
+            n
+        },
+        .Err(err) if err.code == std.os.EAGAIN || err.code == std.os.EINTR => -2,
+        .Err(_) => {
+            c.closed = true
+            -1
+        },
+    }
+}
+
+priv fn Clipboard.dispatch(mut c: Clipboard) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    let at: u64 = 0
+    while at + 8 <= c.rx.len() {
+        let obj = wl_u32(c.rx, at)
+        let word = wl_u32(c.rx, at + 4).to_u64()
+        let opcode = (word & 0xffff).to_u16()
+        let size = word >> 16
+        if size < 8 || at + size > c.rx.len() { break }
+        c.handle_event(obj, opcode, c.rx[at + 8..at + size])
+        at += size
+    }
+    if at > 0 {
+        let rest: Vec<u8> = []
+        let remain = c.rx.len() - at
+        rest.reserve(remain)
+        for i in at..c.rx.len() { rest.push(c.rx[i]) }
+        c.rx = move rest
+    }
+}
+
+priv fn Clipboard.destroy_offer(mut c: Clipboard, id: u32) needs { ClipOs, std.Unsafe } {
+    if id == 0 { return }
+    let m = WlMsg.new(id, 1u16)
+    let _ = c.send_msg(m.finish(), -1)
+}
+
+priv fn Clipboard.write_peer_fd(fd: i32, text: str) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, ClipOs } {
+    let data = std.bytes.of_str(text)
+    let guard = (try std.sys.ignore_sigpipe_scoped()).ok()
+    let sent: u64 = 0
+    let deadline = std.sys.Clock.now() + 250000000
+    while sent < data.len() {
+        let res = try ClipOs.write_fd(fd, data[sent..])
+        match res {
+            .Ok(n) if n > 0 => sent += n.to_u64(),
+            .Err(err) if err.code == std.os.EINTR => (),
+            .Err(err) if err.code == std.os.EAGAIN => {
+                let now = std.sys.Clock.now()
+                if now >= deadline { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+            _ => break,
+        }
+    }
+    let _ = ClipOs.close_fd(fd)
+    if move guard is .Some(g) { g.restore() }
+}
+
+priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload: [u8]) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    if obj == WL_DISPLAY {
+        if opcode == 0u16 && payload.len() >= 8 {
+            let err_obj = wl_u32(payload, 0)
+            let code = wl_u32(payload, 4)
+            let at: u64 = 8
+            let msg = wl_str(payload, mut at) ?? ""
+            log("clipboard Wayland error on $err_obj ($code): $msg")
+            c.closed = true
+        }
+        return
+    }
+    if obj == WL_REGISTRY {
+        if opcode == 0u16 && payload.len() >= 8 {
+            let name = wl_u32(payload, 0)
+            let at: u64 = 4
+            let .Some(iface) = wl_str(payload, mut at) else { return }
+            if at + 4 > payload.len() { return }
+            let ver = wl_u32(payload, at)
+            if iface == "wl_seat" && c.seat_name == 0 {
+                c.seat_name = name
+                c.seat_ver = ver
+            } else if iface == "ext_data_control_manager_v1" {
+                c.mgr_name = name
+                c.mgr_iface = iface
+                c.mgr_ver = ver
+            } else if iface == "zwlr_data_control_manager_v1" && c.mgr_iface != "ext_data_control_manager_v1" {
+                c.mgr_name = name
+                c.mgr_iface = iface
+                c.mgr_ver = ver
+            }
+        }
+        return
+    }
+    if obj == c.sync_id && opcode == 0u16 {
+        c.sync_done = true
+        return
+    }
+    if obj == c.device_id {
+        if opcode == 0u16 && payload.len() >= 4 {
+            let offer_id = wl_u32(payload, 0)
+            c.pending_offers.insert(offer_id, [])
+        } else if opcode == 1u16 && payload.len() >= 4 {
+            let offer_id = wl_u32(payload, 0)
+            if c.current_offer != 0 && c.current_offer != offer_id { c.destroy_offer(c.current_offer) }
+            c.current_offer = offer_id
+            c.current_mimes = if offer_id != 0 { c.pending_offers.remove(offer_id) ?? [] } else { [] }
+        } else if opcode == 2u16 {
+            c.closed = true
+        } else if opcode == 3u16 && payload.len() >= 4 {
+            let offer_id = wl_u32(payload, 0)
+            if offer_id != 0 && offer_id != c.current_offer {
+                let _ = c.pending_offers.remove(offer_id)
+                c.destroy_offer(offer_id)
+            }
+        }
+        return
+    }
+    if c.sources.get_view(obj) is .Some(t) {
+        if opcode == 0u16 {
+            let fd = c.rx_fds.try_remove(0) ?? -1
+            if fd >= 0 { Clipboard.write_peer_fd(fd, t.clone()) }
+        } else if opcode == 1u16 {
+            let _ = c.sources.remove(obj)
+            if c.active_source == obj { c.active_source = 0 }
+            let m = WlMsg.new(obj, 1u16)
+            let _ = c.send_msg(m.finish(), -1)
+        }
+        return
+    }
+    if opcode == 0u16 {
+        let at: u64 = 0
+        let .Some(mime) = wl_str(payload, mut at) else { return }
+        if obj == c.current_offer {
+            c.current_mimes.push(move mime)
+        } else if c.pending_offers.contains(obj) {
+            let list = c.pending_offers.remove(obj) ?? []
+            list.push(move mime)
+            c.pending_offers.insert(obj, move list)
+        }
+    }
+}
+
+/// Processes all pending Wayland clipboard events without blocking.
+pub fn Clipboard.pump(mut c: Clipboard) needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    loop {
+        let n = c.recv_once(true)
+        if n <= 0 { break }
+        c.dispatch()
+    }
+}
+
+priv fn Clipboard.roundtrip(mut c: Clipboard, timeout_ms: u64) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    let cb = c.alloc_id()
+    c.sync_id = cb
+    c.sync_done = false
+    let sync = WlMsg.new(WL_DISPLAY, 0u16)
+    sync.put_u32(cb)
+    if !c.send_msg(sync.finish(), -1) { return false }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
+    let p = (try std.sys.Poll.open()).ok()
+    let .Some(poller) = move p else { return false }
+    if (try std.sys.Poll.register(mut poller, c.fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok() {
+        let events: Vec<std.sys.PollEvent> = []
+        while !c.sync_done && !c.closed {
+            c.pump()
+            if c.sync_done || c.closed { break }
+            let now = std.sys.Clock.now()
+            if now >= deadline { break }
+            events.clear()
+            if (try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))).is_err() { break }
+        }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    c.sync_done
+}
+
+/// Claims the Wayland clipboard selection and serves `text` to apps that paste it.
+pub fn Clipboard.write_text(mut c: Clipboard, text: str) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    if c.closed || c.mgr_id == 0 || c.device_id == 0 { return false }
+    c.pump()
+    let source_id = c.alloc_id()
+    let make = WlMsg.new(c.mgr_id, 0u16)
+    make.put_u32(source_id)
+    if !c.send_msg(make.finish(), -1) { return false }
+    let mimes: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+    for mime in mimes {
+        let offer = WlMsg.new(source_id, 0u16)
+        offer.put_str(mime)
+        if !c.send_msg(offer.finish(), -1) { return false }
+    }
+    let set = WlMsg.new(c.device_id, 0u16)
+    set.put_u32(source_id)
+    if !c.send_msg(set.finish(), -1) { return false }
+    c.sources.insert(source_id, text.clone())
+    c.active_source = source_id
+    c.roundtrip(250)
+}
+
+pub fn pick_text_mime(mimes: [str]) -> Option<str> {
+    let preferred: [str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"]
+    for want in preferred {
+        for m in mimes { if m == want { return .Some(m.clone()) } }
+    }
+    for m in mimes { if m.starts_with("text/") { return .Some(m.clone()) } }
+    .None
+}
+
+/// Reads the current clipboard text as one line.
+pub fn Clipboard.paste(mut c: Clipboard) -> str needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    if c.closed { return "" }
+    c.pump()
+    if c.active_source != 0 {
+        if c.sources.get_view(c.active_source) is .Some(t) { return one_line(t.clone()) }
+    }
+    if c.current_offer == 0 { return "" }
+    let .Some(mime) = pick_text_mime(c.current_mimes) else { return "" }
+    let fds = PipeFds { r: -1, w: -1 }
+    if (try ClipOs.pipe2(mut fds, O_CLOEXEC | O_NONBLOCK)).is_err() { return "" }
+    let recv = WlMsg.new(c.current_offer, 0u16)
+    recv.put_str(mime)
+    let sent = c.send_msg(recv.finish(), fds.w)
+    let _ = ClipOs.close_fd(fds.w)
+    if !sent {
+        let _ = ClipOs.close_fd(fds.r)
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    let scratch = Vec.filled<u8>(4096, 0u8)
+    let deadline = std.sys.Clock.now() + 500000000
+    let p = (try std.sys.Poll.open()).ok()
+    if move p is .Some(poller) {
+        let reg1 = (try std.sys.Poll.register(mut poller, fds.r, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
+        let reg2 = (try std.sys.Poll.register(mut poller, c.fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))).is_ok()
+        if reg1 && reg2 {
+            let events: Vec<std.sys.PollEvent> = []
+            let done = false
+            while !done && out.len() < MAX_PASTE_BYTES {
+                let now = std.sys.Clock.now()
+                if now >= deadline { break }
+                events.clear()
+                if (try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))).is_err() { break }
+                c.pump()
+                loop {
+                    let res = try ClipOs.read_fd(fds.r, mut scratch)
+                    match res {
+                        .Ok(n) if n > 0 => {
+                            let take = std.num.min(n.to_u64(), MAX_PASTE_BYTES - out.len())
+                            out.push_bytes(scratch[..take])
+                            if out.len() >= MAX_PASTE_BYTES {
+                                done = true
+                                break
+                            }
+                        },
+                        .Ok(_) => {
+                            done = true
+                            break
+                        },
+                        .Err(err) if err.code == std.os.EINTR => (),
+                        .Err(err) if err.code == std.os.EAGAIN => break,
+                        .Err(_) => {
+                            done = true
+                            break
+                        },
+                    }
+                }
+            }
+        }
+        std.sys.Poll.close(mut poller) ?? ()
+    }
+    let _ = ClipOs.close_fd(fds.r)
+    one_line(out.to_str() ?? "")
+}

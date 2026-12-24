@@ -8,6 +8,7 @@ priv const T_BUS: u64 = 3
 priv const T_SIGNAL: u64 = 4
 priv const T_CONTROL: u64 = 5
 priv const T_HYPR: u64 = 6
+priv const T_CLIPBOARD: u64 = 7
 
 priv fn usage() -> str {
     """
@@ -132,6 +133,8 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register(mut p, fd.raw_fd(), std.sys.Token { raw: T_SIGNAL }, read)? }
     std.sys.Poll.register(mut p, control.borrow().raw_fd(), std.sys.Token { raw: T_CONTROL }, read)?
     if hypr is .Some(fd) { std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: T_HYPR }, read)? }
+    let clip_fd = a.clipboard_fd()
+    if clip_fd >= 0 { std.sys.Poll.register(mut p, clip_fd, std.sys.Token { raw: T_CLIPBOARD }, read)? }
 
     let ready: Vec<std.sys.PollEvent> = []
     let event: Vec<i32> = [0, 0, 0, 0, 0]
@@ -159,6 +162,13 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
                         if hypr is .Some(fd) { std.sys.Poll.deregister(mut p, fd.borrow().raw_fd())? }
                     } else if says_reload(text.to_str() ?? "") {
                         a.bind()
+                    }
+                },
+                T_CLIPBOARD => {
+                    if !a.pump_clipboard() && clip_fd >= 0 {
+                        std.sys.Poll.deregister(mut p, clip_fd)?
+                        a.drop_clipboard()
+                        clip_fd = -1
                     }
                 },
                 _ => (),
@@ -248,5 +258,5 @@ priv fn run(args: [str]) -> u8 needs { Platform } {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, http.Client.Redirects(http.RedirectConfig {}), Host } { run(std.os.args()) }
+    provide { http.Client.Host, http.Client.Redirects(http.RedirectConfig {}), Host, ClipOs, std.Unsafe } { run(std.os.args()) }
 }

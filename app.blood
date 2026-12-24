@@ -53,6 +53,7 @@ pub linear struct App {
     gpus: Vec<Gpu>
     reload_pending: bool
     active_device: str
+    clipboard: Option<Clipboard>
     fetcher: Option<FetchQueue>
     fetch: Option<Fetch>
     fetch_seen: u64
@@ -82,7 +83,7 @@ pub linear struct App {
     copied_until: f64
 }
 
-pub bundle Platform = { std.sys.Host, std.tasks.Tasks, http.Client, Host }
+pub bundle Platform = { std.sys.Host, std.tasks.Tasks, http.Client, Host, ClipOs, std.Unsafe }
 
 pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
@@ -122,6 +123,7 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
         gpus: [],
         reload_pending: false,
         active_device: "",
+        clipboard: Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? ""),
         fetcher: .None,
         fetch: .None,
         fetch_seen: 0,
@@ -150,6 +152,48 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
     }
 }
 
+pub fn App.clipboard_fd(a: App) -> i32 {
+    if a.clipboard is .Some(c) { c.fd() } else { -1 }
+}
+
+priv fn App.set_clipboard(mut a: App, move next: Option<Clipboard>) needs { Platform } {
+    let old = std.mem.replace(mut a.clipboard, move next)
+    if move old is .Some(c) { c.close() }
+}
+
+pub fn App.pump_clipboard(mut a: App) -> bool needs { Platform } {
+    let taken = std.mem.replace(mut a.clipboard, .None)
+    if move taken is .Some(c) {
+        c.pump()
+        let open = c.is_open()
+        a.set_clipboard(.Some(move c))
+        return open
+    }
+    false
+}
+
+pub fn App.drop_clipboard(mut a: App) needs { Platform } { a.set_clipboard(.None) }
+
+priv fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
+    let taken = std.mem.replace(mut a.clipboard, .None)
+    if move taken is .Some(c) {
+        let ok = c.write_text(text)
+        a.set_clipboard(.Some(move c))
+        return ok
+    }
+    false
+}
+
+priv fn App.paste_text(mut a: App) -> str needs { Platform } {
+    let taken = std.mem.replace(mut a.clipboard, .None)
+    if move taken is .Some(c) {
+        let text = c.paste()
+        a.set_clipboard(.Some(move c))
+        return text
+    }
+    ""
+}
+
 pub fn App.set_fetcher(mut a: App, move queue: FetchQueue) {
     let old = std.mem.replace(mut a.fetcher, .Some(move queue))
     if move old is .Some(q) { q.close() }
@@ -161,7 +205,8 @@ pub fn App.finish(move a: App) needs { Platform } {
     Host.speech_cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
     Host.type_stop()
-    let App { fetch, fetcher, .. } = move a
+    let App { clipboard, fetch, fetcher, .. } = move a
+    if move clipboard is .Some(c) { c.close() }
     if move fetch is .Some(f) { f.stop() }
     if move fetcher is .Some(q) { q.close() }
 }
@@ -440,7 +485,7 @@ pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32, gpu: i32) needs {
     a.said = text.clone()
     a.phase = .Typing
     // Pasting lands in one go, and leaves the text on the clipboard to paste again elsewhere.
-    a.pasting = (try copy_text("$text ")).is_ok() && Host.type_paste() == 1
+    a.pasting = a.copy_text("$text ") && Host.type_paste() == 1
     if a.pasting { return }
     let keys: Vec<u32> = []
     for c: u32 in "$text ".chars() { keys.push(c) }
@@ -461,7 +506,7 @@ priv fn App.step_typing(mut a: App) needs { Platform } {
 
 /// The way out when typing fails: the text waits on the clipboard.
 priv fn App.offer_copy(mut a: App, text: str) needs { Platform } {
-    let copied = (try copy_text(text)).is_ok()
+    let copied = a.copy_text(text)
     a.settle()
     a.notice(if copied { "Copied. Press Ctrl+V to paste" } else { "Could not type the text" })
 }
@@ -681,7 +726,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .CloseFind => a.open_tab(TAB_HISTORY),
         .Copy(i) => {
-            if i < a.history.len() && (try copy_text(a.history[i].text)).is_ok() {
+            if i < a.history.len() && a.copy_text(a.history[i].text.clone()) {
                 a.win.copied = .Some(i)
                 a.copied_until = now_ms() + COPIED_MS
             }
@@ -918,7 +963,7 @@ pub fn App.on_key(mut a: App, key: i32, ctrl: bool) needs { Platform } {
             _ => (),
         },
         KEY_BACKSPACE | KEY_DELETE | KEY_LEFT | KEY_RIGHT | KEY_HOME | KEY_END => a.edit(key, ""),
-        KEY_V if ctrl => { if a.in_field() { a.edit(0, paste_text()) } },
+        KEY_V if ctrl => { if a.in_field() { let text = a.paste_text(); a.edit(0, text) } },
         KEY_UP => a.on_axis(SURF_WINDOW, -14.0),
         KEY_DOWN => a.on_axis(SURF_WINDOW, 14.0),
         KEY_PAGE_UP => a.on_axis(SURF_WINDOW, -80.0),

@@ -85,6 +85,23 @@ test "opaque and half-covered pixels blend as CSS does" {
     assert c.px[2] == 0xff000000u32
 }
 
+test "Wayland wire messages encode headers, padded strings, and MIME selection" {
+    let m = WlMsg.new(5u32, 0u16)
+    m.put_u32(7u32)
+    m.put_str("text/plain")
+    let raw = m.finish()
+    assert raw.len() == 28
+    assert wl_u32(raw, 0) == 5u32
+    assert wl_u32(raw, 4) == (28u32 << 16)
+    assert wl_u32(raw, 8) == 7u32
+    let at: u64 = 12
+    assert wl_str(raw, mut at) == .Some("text/plain")
+    assert at == 28
+    assert pick_text_mime(["image/png", "text/plain", "text/plain;charset=utf-8"]) == .Some("text/plain;charset=utf-8")
+    assert pick_text_mime(["image/png", "text/html"]) == .Some("text/html")
+    assert pick_text_mime(["image/png"]) == .None
+}
+
 test "streaming SHA-256 matches known digests across chunk boundaries" {
     let empty = std.crypto.Sha256.new()
     assert sha256_hex(empty.finish()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

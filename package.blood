@@ -3,7 +3,7 @@ Package {
     version: "0.1.1"
     entry: "murmur.main"
     ffi: .Some { value: Ffi {
-        symbols: ["murmur_*"]
+        symbols: ["murmur_*", "sendmsg", "recvmsg", "pipe2", "read", "write", "close", "malloc", "free"]
         linux: Link {
             c_sources: [
                 "host/events.c",

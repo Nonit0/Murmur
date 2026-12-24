@@ -6,7 +6,7 @@ Murmur currently contains 3,757 lines of Blood, 1,904 lines of handwritten C in 
 
 - [x] Replace `sha256sum` in `engine.blood` with a pure Blood SHA-256 stream over `std.sys.Fs` so model checks run in process.
 - [x] Replace `curl` in `engine.blood` with Blood's `http` package (using `tls` 1.3), keeping resumable downloads and hash verification.
-- [ ] Replace `wl-copy` and `wl-paste` in `desktop.blood` by speaking `zwlr_data_control_manager_v1` or `ext_data_control_manager_v1` over the Wayland socket.
+- [x] Replace `wl-copy` and `wl-paste` in `desktop.blood` by speaking `zwlr_data_control_manager_v1` or `ext_data_control_manager_v1` over the Wayland socket.
 
 ## Rewrite the C host in Blood
 
