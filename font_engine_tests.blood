@@ -1,4 +1,4 @@
-/// The expected positions and checksums come from FreeType 2.14 and HarfBuzz 15.2 through host/text.c.
+/// The expected positions and checksums match FreeType 2.14 and HarfBuzz 15.2.
 namespace murmur
 
 priv const LIBERATION: str = "/usr/share/fonts/liberation/LiberationSans-Regular.ttf"

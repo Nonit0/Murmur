@@ -111,7 +111,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 ## How it is built
 
-Blood runs the entire app with zero C files and zero external libraries: state, drawing, layout, text cleanup, settings, HTTPS downloads, SHA-256 checks, the control socket, D-Bus tray, Wayland surfaces and clipboard, virtual keyboard typing, XKB keymaps, WOFF2 and TrueType font rasterization, PipeWire audio capture, Hyprland shortcuts, and Whisper plus Parakeet speech inference with CUDA PTX kernels loaded directly via `libcuda.so.1`.
+Murmur is pure Blood from top to bottom and links only `libc.so.6`. Blood handles state, drawing, layout, text cleanup, settings, HTTPS downloads, SHA-256 checks, the control socket, D-Bus tray, Wayland surfaces and clipboard, virtual keyboard typing, XKB keymaps, WOFF2 and TrueType font rasterization, PipeWire audio capture, Hyprland shortcuts, and Whisper plus Parakeet speech inference with CUDA PTX kernels loaded directly via `libcuda.so.1`.
 
 Render any view to a file to check a design change.
 

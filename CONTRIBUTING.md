@@ -10,7 +10,7 @@ Keep code self-explanatory through names, types, and tests instead of prose.
 - Keep comments only for license headers, public API contracts, or non-obvious behavior forced by a speech engine, a desktop protocol, Blood, or the operating system.
 - When code in this repository feels surprising enough to need a comment, rename, extract, or type it instead.
 - Do not add lint suppressions that hide correctness or safety checks.
-- Write app logic in Blood. Keep `host/` for libraries that only offer a C interface.
+- Write everything in Blood. Do not add C files or link external libraries beyond `libc.so.6`.
 
 ## Design and privacy
 

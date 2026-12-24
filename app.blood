@@ -938,7 +938,7 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         let all = models()
         if i >= all.len() || all[i].id == a.settings.model { return }
         if !can_run(all[i]) {
-            a.notice("${all[i].name} needs whisper.cpp 1.9.6")
+            a.notice("${all[i].name} is not supported")
             return
         }
         a.settings.model = all[i].id.clone()
