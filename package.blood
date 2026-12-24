@@ -1,7 +1,7 @@
 Package {
     name: "murmur"
     version: "0.4.0"
-    toolchain: "0.0.20"
+    toolchain: "0.0.22"
     entry: "murmur.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     ffi: .Some { value: Ffi {

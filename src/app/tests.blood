@@ -263,11 +263,7 @@ test "non-blocking clipboard peer writes never stall the main thread and finish 
                 let t0 = std.sys.Clock.now()
                 assert test_wl_send_fd(srv_raw, send_ev.finish(), p.w)
                 let _ = ClipOs.close_fd(p.w)
-                for _ in 0..20 {
-                    c.pump()
-                    if c.has_writes() { break }
-                    std.sys.Clock.sleep(std.time.millis(5))
-                }
+                c.pump()
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
                 assert elapsed_ms < 200
                 assert c.has_writes()
@@ -294,11 +290,7 @@ test "non-blocking clipboard peer writes never stall the main thread and finish 
                 assert c.is_open()
                 let bad_hdr: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8]
                 assert test_wl_send_fd(srv_raw, bad_hdr, -1)
-                for _ in 0..20 {
-                    c.pump()
-                    if !c.is_open() { break }
-                    std.sys.Clock.sleep(std.time.millis(5))
-                }
+                c.pump()
                 assert !c.is_open()
                 c.close()
                 passed = true
@@ -469,7 +461,10 @@ test "cancelling a stalled HTTP download aborts immediately instead of waiting f
                 let dl_progress = progress.share()
                 let dl_checking = checking.share()
                 let dl = fork { run_cancellable_download(paths, model, dl_cancel, dl_progress, dl_checking, 0) }
-                std.sys.Clock.sleep(std.time.millis(120))
+                // Cancel once the first bytes are in, so the download is stuck waiting for more.
+                for _ in 0..2000 {
+                    if std.sync.Shared.with(progress, |a| a.load(.Relaxed)) == 3 || srv_stop.token().wait_timeout(1000000) { break }
+                }
                 cancel.cancel()
                 let result = std.tasks.Task.join_ok(move dl)
                 stop_srv.cancel()

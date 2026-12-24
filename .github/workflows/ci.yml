@@ -20,17 +20,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Blood 0.0.20
+      - name: Install Blood 0.0.22
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          archive=blood-0.0.20-linux-x86_64.tar.gz
+          archive=blood-0.0.22-linux-x86_64.tar.gz
           curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/anomalyco/blood/releases/download/v0.0.20/$archive" -o "$archive"
-          echo "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7  $archive" | sha256sum --check
-          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/toolchains/v0.0.20"
-          tar -xzf "$archive" -C "$HOME/.blood/toolchains/v0.0.20"
-          ln -s ../toolchains/v0.0.20/blood "$HOME/.blood/bin/blood"
+            "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive" -o "$archive"
+          echo "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  $archive" | sha256sum --check
+          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/toolchains/v0.0.22"
+          tar -xzf "$archive" -C "$HOME/.blood/toolchains/v0.0.22"
+          ln -s ../toolchains/v0.0.22/blood "$HOME/.blood/bin/blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, lint, and audit
