@@ -419,11 +419,22 @@ test "batch norm folds into the depthwise taps" {
     let taps = m.depthwise.floats(raw)
     let mean = m.mean.floats(raw)
     let shift = m.batch.bias.floats(raw)
-    // The forged gain is 1 and the variance is 4, so every weight halves.
+    let g = 1.0f32 / (4.0f32 + PK_NORM_EPSILON).sqrt()
     for c in 0..64u64 {
-        for k in 0..3u64 { assert (folded[k * 64 + c] - taps[c * 3 + k] / 2.0f32).abs() < 0.000001f32 }
-        assert (folded[3 * 64 + c] - (shift[c] - mean[c] / 2.0f32)).abs() < 0.000001f32
+        for k in 0..3u64 { assert (folded[k * 64 + c] - taps[c * 3 + k] * g).abs() < 0.000001f32 }
+        assert (folded[3 * 64 + c] - (shift[c] - mean[c] * g)).abs() < 0.000001f32
     }
+    // Near-zero running variance still stays bounded by PK_NORM_EPSILON.
+    let tiny = raw.clone()
+    let at = m.variance.at
+    let small = 0.0000005f32.to_bits()
+    tiny[at] = (small & 255u32).to_u8()
+    tiny[at + 1] = ((small >> 8u32) & 255u32).to_u8()
+    tiny[at + 2] = ((small >> 16u32) & 255u32).to_u8()
+    tiny[at + 3] = ((small >> 24u32) & 255u32).to_u8()
+    let bounded = pk_fold_batch_norm(tiny, m)
+    let want_g = 1.0f32 / (0.0000005f32 + PK_NORM_EPSILON).sqrt()
+    assert (bounded[0] - taps[0] * want_g).abs() < 0.001f32
 }
 
 test "a halving convolution pads with zeros and keeps every second place" {

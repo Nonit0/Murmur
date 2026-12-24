@@ -3,7 +3,10 @@ namespace murmur
 
 priv const RATE: u64 = 16000
 priv const TAP_MS: f64 = 300.0
-priv const TAIL_MS: f64 = 120.0
+priv const TAIL_MS: f64 = 220.0
+priv const TAIL_QUIET_MS: f64 = 120.0
+priv const TAIL_MAX_MS: f64 = 450.0
+priv const TAIL_SPEECH_RMS: f64 = 0.012
 priv const DEAF_MS: f64 = 1500.0
 priv const NOTICE_MS: f64 = 2100.0
 priv const OPEN_MS: f64 = 350.0
@@ -42,6 +45,7 @@ pub linear struct App {
     held: bool
     began: f64
     ended: f64
+    tail_speech: f64
     level: f64
     pcm: Vec<f32>
     chunk: Vec<f32>
@@ -133,6 +137,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         held: false,
         began: 0.0,
         ended: 0.0,
+        tail_speech: 0.0,
         level: 0.0,
         pcm: [],
         chunk: Vec.filled<f32>(65536, 0.0),
@@ -481,6 +486,7 @@ pub fn App.accept(mut a: App) needs { Platform } {
     }
     a.phase = .Ending
     a.ended = now
+    a.tail_speech = 0.0
     a.capsule.thinking = true
 }
 
@@ -507,8 +513,16 @@ priv fn App.settle(mut a: App) needs { Platform } {
     a.tell_tray()
 }
 
+/// Whether the post-release tail has waited long enough for delayed Bluetooth and PipeWire audio.
+pub fn tail_done(ended: f64, last_speech: f64, now: f64) -> bool {
+    let elapsed = now - ended
+    if elapsed >= TAIL_MAX_MS { return true }
+    if elapsed < TAIL_MS { return false }
+    last_speech <= ended || now - last_speech >= TAIL_QUIET_MS
+}
+
 /// Takes new samples and measures how loud they are.
-priv fn App.hear(mut a: App, dt: f64) needs { Platform } {
+priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
     let n = a.mic.take(mut a.chunk).to_u64()
     if n > 0 {
         let sum = 0.0
@@ -517,6 +531,8 @@ priv fn App.hear(mut a: App, dt: f64) needs { Platform } {
             sum += s.to_f64() * s.to_f64()
             a.pcm.push(s)
         }
+        let rms = std.f64.sqrt(sum / n.to_f64())
+        if a.phase is .Ending && rms >= TAIL_SPEECH_RMS { a.tail_speech = now }
         let db = 10.0 * std.f64.log10(sum / n.to_f64() + 0.0000000001)
         // -52 dB is a quiet room and -20 dB is close speech.
         let goal = clamp01((db + 52.0) / 32.0)
@@ -1175,7 +1191,7 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
 /// Advances whatever depends on time and draws what changed.
 pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
     if a.phase is .Listening | .Ending {
-        a.hear(dt)
+        a.hear(now, dt)
         let ms = now - a.began
         if a.mic.take_error() || (a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty()) {
             a.mic.stop()
@@ -1183,7 +1199,7 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
             a.notice("No microphone")
         } else if a.phase is .Listening && ms > LONGEST_MS {
             a.accept()
-        } else if a.phase is .Ending && now - a.ended >= TAIL_MS {
+        } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, now) {
             a.transcribe()
         }
     }

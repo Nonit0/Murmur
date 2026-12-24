@@ -383,7 +383,7 @@ pub fn pk_fold_batch_norm(file: [u8], m: ParakeetMixer) -> Vec<f32> {
     let variance = m.variance.floats(file)
     let out = Vec.filled<f32>((kernel + 1) * state, 0.0f32)
     for c in 0..state {
-        let g = gain[c] / variance[c].sqrt()
+        let g = gain[c] / (variance[c] + PK_NORM_EPSILON).sqrt()
         for k in 0..kernel { out[k * state + c] = taps[c * kernel + k] * g }
         out[kernel * state + c] = shift[c] - mean[c] * g
     }
