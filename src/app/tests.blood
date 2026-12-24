@@ -474,5 +474,5 @@ test "unbinding the dictation key leaves cancellation available" {
     assert bind_lua("Control_R").contains(release_hold_lua())
     assert hold_lua("Control_R", true) == bind_lua("Control_R")
     assert hold_lua("Alt_R", false) == bind_lua("Alt_R")
-    assert hold_lua("Alt_R", true) == release_hold_lua()
+    assert hold_lua("Alt_R", true) == "hl.unbind(\"ALT + Alt_R\") ${bind_lua("Alt_R")}"
 }

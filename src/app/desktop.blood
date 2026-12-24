@@ -53,9 +53,10 @@ pub fn bind_lua(key: str) -> str {
     """
 }
 
-/// The hold key next to Omarchy's own dictation keys. Omarchy already binds Right Alt, so a second bind would start twice.
+/// The hold key next to Omarchy's own dictation keys. Omarchy also binds Right Alt, and two binds would start twice, so
+/// ours replaces that one. Omarchy's comes back when Hyprland reloads its configuration.
 pub fn hold_lua(key: str, omarchy: bool) -> str {
-    if omarchy && key == "Alt_R" { release_hold_lua() } else { bind_lua(key) }
+    if omarchy && key == "Alt_R" { "hl.unbind(\"ALT + Alt_R\") ${bind_lua(key)}" } else { bind_lua(key) }
 }
 
 /// Binds the keys that paste the last dictation, replacing an earlier bind of ours. An empty chord only removes it.

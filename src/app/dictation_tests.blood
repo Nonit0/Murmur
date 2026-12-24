@@ -224,6 +224,41 @@ priv fn answer_key_queries(listener: std.os.Fd) -> u64 needs { std.sys.Unix, std
     seen
 }
 
+/// Presses the hold key `gap` ms after the last tap and lets it go again.
+priv fn Rig.tap(mut r: Rig, gap: f64) needs { DictationTest } {
+    r.a.phase = .Listening
+    r.a.held = true
+    r.a.began = now_ms() - 50.0
+    r.a.tapped = r.a.began - gap
+    r.a.on_event([EV_SHORTCUT, 0, 0, 0, 0])
+}
+
+priv fn tap_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.tap(5000.0)
+    assert r.a.phase is .Idle
+    assert now_ms() - r.a.tapped < 1000.0
+    r.tap(400.0)
+    assert r.a.phase is .Idle
+
+    r.tap(200.0)
+    assert r.a.phase is .Listening
+    r.a.began = now_ms() - 5000.0
+    r.a.on_event([EV_SHORTCUT, 0, 1, 0, 0])
+    assert r.a.phase is .Ending
+    r.a.on_event([EV_SHORTCUT, 0, 0, 0, 0])
+    assert r.a.phase is .Ending
+    r.a.cancel()
+
+    r.tap(200.0)
+    r.a.on_event([EV_SHORTCUT, 1, 1, 0, 0])
+    assert r.a.phase is .Idle
+    r.close()
+}
+
 test "a failed dictation is kept until a retry succeeds" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
@@ -256,6 +291,19 @@ test "paste-last types the latest dictation once the keys are up" {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try paste_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a double tap listens until the next press" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try tap_story(dir.path())
                 dir.close()?
                 ran?
             }

@@ -53,6 +53,7 @@ To start it with Hyprland, add this line to `~/.config/hypr/hyprland.lua` with t
 
 1. Hold Right Ctrl and speak.
 2. Release the key. Murmur types the text into the focused app.
+   To talk without holding the key, tap it twice quickly, speak, and press it once to finish.
 3. Press Escape to cancel.
 4. Press Super+Alt+V to type your last dictation again.
 

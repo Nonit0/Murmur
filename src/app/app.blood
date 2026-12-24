@@ -3,6 +3,8 @@ namespace murmur
 
 priv const RATE: u64 = 16000
 priv const TAP_MS: f64 = 300.0
+/// The longest gap between the two taps that keep the microphone on.
+priv const DOUBLE_TAP_MS: f64 = 300.0
 priv const TAIL_MS: f64 = 220.0
 priv const TAIL_QUIET_MS: f64 = 120.0
 priv const TAIL_MAX_MS: f64 = 450.0
@@ -50,6 +52,8 @@ pub linear struct App {
 
     phase: Phase
     held: bool
+    /// When the last tap of the hold key ended.
+    tapped: f64
     began: f64
     ended: f64
     tail_speech: f64
@@ -154,6 +158,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         still: false,
         phase: .Idle,
         held: false,
+        tapped: 0.0,
         began: 0.0,
         ended: 0.0,
         tail_speech: 0.0,
@@ -675,8 +680,7 @@ pub fn App.accept(mut a: App) needs { Platform } {
     if !(a.phase is .Listening) { return }
     let now = now_ms()
     if now - a.began < TAP_MS {
-        debug("tap ignored")
-        a.cancel()
+        a.on_tap(now)
         return
     }
     a.focus_changed = false
@@ -684,6 +688,18 @@ pub fn App.accept(mut a: App) needs { Platform } {
     a.ended = now
     a.tail_speech = 0.0
     a.capsule.thinking = true
+}
+
+/// The second of two quick taps of the hold key keeps the microphone on until the next press. Any other tap is dropped.
+priv fn App.on_tap(mut a: App, now: f64) needs { Platform } {
+    if a.held && a.began - a.tapped <= DOUBLE_TAP_MS {
+        debug("double tap, listening until the next press")
+        a.held = false
+        return
+    }
+    debug("tap ignored")
+    if a.held { a.tapped = now }
+    a.cancel()
 }
 
 pub fn App.cancel(mut a: App) needs { Platform } {
@@ -1495,7 +1511,7 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
             } else if e[1] == 2 {
                 if e[2] == 1 { let _ = a.paste_last() }
             } else if e[2] == 1 {
-                // Pressing the key also ends a dictation that began with a click.
+                // Pressing the key also ends a dictation that began with a click or a double tap.
                 if a.phase is .Listening && !a.held { a.accept() } else { let _ = a.listen(.Hold) }
             } else if a.held {
                 a.accept()
