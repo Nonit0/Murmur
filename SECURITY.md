@@ -2,7 +2,9 @@
 
 ## Reporting a problem
 
-If you have a private way to reach the maintainer, use it. Otherwise, open a [contact request](https://github.com/mattmartinez/Murmur/issues/new) asking for a private channel. Keep sensitive details, recordings, transcripts, and settings out of public issues.
+[Report it privately on GitHub](https://github.com/mattmartinez/Murmur/security/advisories/new). Only you and the maintainer can see the report. Please do not open a public issue for a security problem.
+
+Leave recordings, transcripts, and personal settings out of the report unless they are needed to show the problem.
 
 ## What the checks cover
 
