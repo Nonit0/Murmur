@@ -65,10 +65,10 @@ pub fn paste_lua(chord: str) -> str {
     "$off murmur_paste = hl.bind(\"$chord\", hl.dsp.global(\"murmur:paste-last\"), { description = \"Murmur: paste the last dictation\" })"
 }
 
-/// Whether a key of a paste shortcut is still down. Hyprland merges held keys into typed ones, so "w" with Super held
+/// Whether a key of a shortcut is still down. Hyprland merges held keys into typed ones, so "w" with Super held
 /// could close a window. A failed query counts as held.
 pub fn keys_held(dir: str) -> bool needs { std.sys.Unix, std.sys.Net } {
-    let lua = "for _, k in ipairs({ \"Super_L\", \"Super_R\", \"Alt_L\", \"Alt_R\", \"Control_L\", \"Control_R\", \"Shift_L\", \"Shift_R\", \"ISO_Level3_Shift\", \"v\", \"V\" }) do if hl.is_key_down(k) then error(\"held\", 0) end end"
+    let lua = "for _, k in ipairs({ \"Super_L\", \"Super_R\", \"Alt_L\", \"Alt_R\", \"Control_L\", \"Control_R\", \"Shift_L\", \"Shift_R\", \"ISO_Level3_Shift\", \"space\", \"v\", \"V\" }) do if hl.is_key_down(k) then error(\"held\", 0) end end"
     let reply = (try ask(std.path.join(dir, ".socket.sock"), "/eval $lua")).ok() ?? ""
     reply.trim() != "ok"
 }

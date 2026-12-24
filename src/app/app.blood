@@ -83,8 +83,6 @@ pub linear struct App {
     /// Focus moves before this time come from closing our own window.
     focus_settled: f64
     pasting: bool
-    /// The text came from a shortcut or command whose keys may still be down.
-    wait_for_keys: bool
     /// Typing gives up at this time while keys stay down. Zero once typing has begun.
     keys_deadline: f64
 
@@ -187,7 +185,6 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         focus_changed: false,
         focus_settled: 0.0,
         pasting: false,
-        wait_for_keys: false,
         keys_deadline: 0.0,
         capsule: Capsule {},
         rec_open: false,
@@ -605,7 +602,6 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     a.began = now_ms()
     a.level = 0.0
     a.pcm.clear()
-    a.wait_for_keys = false
     a.start_capsule(trigger, Capsule { still: a.still })
     a.escape(true)
     a.load_engine()
@@ -622,7 +618,7 @@ priv fn App.begin_without_mic(mut a: App) needs { Platform } {
         a.focus_settled = a.ended + FOCUS_RETURN_MS
     }
     a.focus_changed = false
-    a.wait_for_keys = true
+    a.held = false
 }
 
 /// The latest dictation, from this session or from history.
@@ -850,10 +846,11 @@ pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
     a.type_said()
 }
 
-/// Sends the last dictation to the focused app, now or once the keys are up.
+/// Sends the last dictation to the focused app. Letting go of the hold key leaves nothing down, but the keys of any
+/// other shortcut may still be.
 priv fn App.type_said(mut a: App) needs { Platform } {
     a.phase = .Typing
-    if a.wait_for_keys && a.hypr.is_some() { a.keys_deadline = now_ms() + KEYS_UP_MS } else { a.start_typing() }
+    if !a.held && a.hypr.is_some() { a.keys_deadline = now_ms() + KEYS_UP_MS } else { a.start_typing() }
 }
 
 priv fn App.start_typing(mut a: App) needs { Platform } {

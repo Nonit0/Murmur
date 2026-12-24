@@ -171,6 +171,18 @@ priv fn paste_story(root: str) needs { DictationTest } fails { std.sys.IoError }
     r.dictate(0.0001)
     assert r.a.last_text() == "Hello"
 
+    // Text waits for the keys of a toggle such as Alt+Space, but not after the hold key comes up.
+    for held in [true, false] {
+        r.dictate(0.1)
+        r.a.held = held
+        r.a.hypr = .Some(root.clone())
+        r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+        r.a.hypr = .None
+        assert r.a.phase is .Typing
+        assert (r.a.keys_deadline == 0.0) == held
+        r.a.cancel()
+    }
+
     // Nothing is typed until Hyprland says the shortcut keys are up.
     r.a.hypr = .Some(root.clone())
     let queries = scope {
