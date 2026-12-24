@@ -1,0 +1,142 @@
+/// Turns 16 kHz audio into the log-mel spectrogram Whisper listens to.
+namespace murmur
+
+pub const SAMPLE_RATE: u64 = 16000
+pub const MEL_HOP: u64 = 160
+pub const MEL_WINDOW: u64 = 400
+pub const MEL_BINS: u64 = 201
+/// Spectrogram frames in one 30 second window.
+pub const WINDOW_FRAMES: u64 = 3000
+
+priv const COARSE: u64 = 16
+priv const FINE: u64 = 25
+
+/// Twiddles and window for a 400-point transform. Whisper's filterbank has 201 bins, so the
+/// transform is exactly one window long and cannot round up to 512.
+pub struct Fourier {
+    window: Vec<f32>
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+pub fn Fourier.new() -> Fourier {
+    let window = Vec.with_capacity<f32>(MEL_WINDOW)
+    let cos = Vec.with_capacity<f32>(MEL_WINDOW)
+    let sin = Vec.with_capacity<f32>(MEL_WINDOW)
+    for i in 0..MEL_WINDOW {
+        let angle = 2.0 * 3.141592653589793 * i.to_f64() / MEL_WINDOW.to_f64()
+        let (s, c) = std.f64.sin_cos(angle)
+        window.push((0.5 * (1.0 - c)).to_f32())
+        cos.push(c.to_f32())
+        sin.push((0.0 - s).to_f32())
+    }
+    Fourier { window: move window, cos: move cos, sin: move sin }
+}
+
+/// Writes the power of bins 0 to 200 for 400 real samples, split as 16 by 25 (Cooley-Tukey).
+pub fn Fourier.power(f: Fourier, samples: [f32], mut out: [f32]) {
+    let re: [f32; 400] = [0.0f32; 400]
+    let im: [f32; 400] = [0.0f32; 400]
+    for r in 0..COARSE {
+        for k in 0..FINE {
+            let sum_re = 0.0f32
+            let sum_im = 0.0f32
+            let turn: u64 = 0
+            for n in 0..FINE {
+                let x = samples[n * COARSE + r]
+                sum_re += x * f.cos[turn]
+                sum_im += x * f.sin[turn]
+                turn += k * COARSE
+                if turn >= MEL_WINDOW { turn -= MEL_WINDOW }
+            }
+            let c = f.cos[r * k]
+            let s = f.sin[r * k]
+            re[r * FINE + k] = sum_re * c - sum_im * s
+            im[r * FINE + k] = sum_re * s + sum_im * c
+        }
+    }
+    for bin in 0..MEL_BINS {
+        let k = bin % FINE
+        let step = bin / FINE * FINE
+        let sum_re = 0.0f32
+        let sum_im = 0.0f32
+        let turn: u64 = 0
+        for r in 0..COARSE {
+            let a = re[r * FINE + k]
+            let b = im[r * FINE + k]
+            let c = f.cos[turn]
+            let s = f.sin[turn]
+            sum_re += a * c - b * s
+            sum_im += a * s + b * c
+            turn += step
+            if turn >= MEL_WINDOW { turn -= MEL_WINDOW }
+        }
+        out[bin] = sum_re * sum_re + sum_im * sum_im
+    }
+}
+
+/// A spectrogram stored frame by frame.
+pub struct Mel { pub n_mels: u64, pub frames: u64, pub values: Vec<f32> }
+
+/// Reads sample `at` of audio that mirrors at its start and is silent past its end.
+priv fn sample_mirrored(pcm: [f32], at: i64) -> f32 {
+    let i = if at < 0 { (0 - at).to_u64() } else { at.to_u64() }
+    if i < pcm.len() { pcm[i] } else { 0.0f32 }
+}
+
+/// The span of nonzero weights in each row of the filterbank.
+priv fn filter_spans(filters: MelFilters) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    for m in 0..filters.n_mels {
+        let first = filters.n_bins
+        let last: u64 = 0
+        for b in 0..filters.n_bins {
+            if filters.weights[m * filters.n_bins + b] != 0.0f32 {
+                first = std.num.min(first, b)
+                last = b + 1
+            }
+        }
+        spans.push((std.num.min(first, last), last))
+    }
+    spans
+}
+
+/// The log-mel spectrogram of `pcm` followed by 30 seconds of silence.
+pub fn log_mel(pcm: [f32], filters: MelFilters) -> Mel needs { std.tasks.Tasks } {
+    let audible = std.num.min(pcm.len() / MEL_HOP + 2, pcm.len() / MEL_HOP + WINDOW_FRAMES)
+    let frames = pcm.len() / MEL_HOP + WINDOW_FRAMES
+    let n_mels = filters.n_mels
+    let floor = -10.0f32
+    let values = Vec.filled<f32>(frames * n_mels, floor)
+    let fourier = Fourier.new()
+    let spans = filter_spans(filters)
+    let chunk: u64 = 64
+    std.tasks.par_for_chunks_mut(mut values.items.slice_mut(0, audible * n_mels), chunk * n_mels) { (c: u64, mut rows: [f32]) -> () =>
+        let block: [f32; 400] = [0.0f32; 400]
+        let power: [f32; 201] = [0.0f32; 201]
+        for i in 0..rows.len() / n_mels {
+            let from = ((c * chunk + i) * MEL_HOP).to_i64() - (MEL_WINDOW / 2).to_i64()
+            for n in 0..MEL_WINDOW { block[n] = sample_mirrored(pcm, from + n.to_i64()) * fourier.window[n] }
+            fourier.power(block, mut power)
+            for m in 0..n_mels {
+                let (first, last) = spans[m]
+                let sum = 0.0f32
+                for b in first..last { sum += power[b] * filters.weights[m * MEL_BINS + b] }
+                rows[i * n_mels + m] = std.f32.log10(std.num.max(sum, 0.0000000001f32))
+            }
+        }
+    }
+    let peak = floor
+    for v in values { peak = std.num.max(peak, v) }
+    for v in mut values { v = (std.num.max(v, peak - 8.0f32) + 4.0f32) / 4.0f32 }
+    Mel { n_mels, frames, values: move values }
+}
+
+/// Copies one 30 second window that starts at frame `from`.
+pub fn Mel.window(m: Mel, from: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(WINDOW_FRAMES * m.n_mels, 0.0f32)
+    let first = std.num.min(from, m.frames) * m.n_mels
+    let count = std.num.min(m.values.len() - first, out.len())
+    for i in 0..count { out[i] = m.values[first + i] }
+    out
+}

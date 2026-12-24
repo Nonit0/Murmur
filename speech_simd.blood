@@ -1,0 +1,68 @@
+/// Vector math shared by the CPU backend and the token sampler.
+namespace murmur
+
+/// 2 to the power of each lane, built by placing the exponent bits.
+priv fn power_of_two(n: simd<i32, 8>) -> simd<f32, 8> {
+    let raw: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store((n + std.simd.i32x8.splat(127)) << std.simd.i32x8.splat(23), mut raw, 0)
+    std.simd.f32x8.load(raw, 0)
+}
+
+/// e to the power of each lane, within 2 units in the last place. Inputs clamp to [-87, 88].
+@inline
+pub fn exp_lanes(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.clamp(x, -87.0f32, 88.0f32)
+    let turns = v * std.simd.f32x8.splat(1.442695f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let n = std.simd.f32x8.to_i32(turns + std.simd.f32x8.select(turns < zero, half * std.simd.f32x8.splat(-1.0f32), half))
+    let whole = std.simd.i32x8.to_f32(n)
+    let r = std.simd.f32x8.fma(whole, std.simd.f32x8.splat(-0.693359375f32), v)
+    r = std.simd.f32x8.fma(whole, std.simd.f32x8.splat(0.00021219444f32), r)
+    let p = std.simd.f32x8.splat(0.0013888889f32)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.008333334f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041666668f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666667f32))
+    p = std.simd.f32x8.fma(p, r, half)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
+    p * power_of_two(n)
+}
+
+/// The largest value, or negative infinity for an empty slice.
+pub fn highest(values: [f32]) -> f32 {
+    let best = std.simd.f32x8.splat(std.f32.NEG_INFINITY)
+    let whole = values.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        best = std.simd.f32x8.max(best, std.simd.f32x8.load_slice(values, i))
+        i += 8
+    }
+    let top = std.simd.f32x8.reduce_max(best)
+    while i < values.len() {
+        top = std.num.max(top, values[i])
+        i += 1
+    }
+    top
+}
+
+/// The sum of e to the power of (value - top).
+pub fn exp_sum(values: [f32], top: f32) -> f32 {
+    let shift = std.simd.f32x8.splat(top)
+    let sum = std.simd.f32x8.splat(0.0f32)
+    let floor = std.simd.f32x8.splat(-87.0f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
+    let whole = values.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        let v = std.simd.f32x8.load_slice(values, i) - shift
+        sum = sum + std.simd.f32x8.select(v < floor, zero, exp_lanes(v))
+        i += 8
+    }
+    let total = std.simd.f32x8.reduce_add(sum)
+    while i < values.len() {
+        total += std.f32.exp(values[i] - top)
+        i += 1
+    }
+    total
+}

@@ -55,6 +55,7 @@ pub linear struct App {
     active_device: str
     way: Wayland
     mic: AudioCapture
+    speech: Speech
     clipboard: Option<Clipboard>
     tray: Option<Tray>
     fetcher: Option<FetchQueue>
@@ -86,7 +87,7 @@ pub linear struct App {
     copied_until: f64
 }
 
-pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, Host, ClipOs, WayOs, std.Unsafe }
+pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ClipOs, WayOs, CudaOs, std.Unsafe }
 
 pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
@@ -94,12 +95,13 @@ priv fn debug(msg: str) needs { std.sys.Env, std.sys.Stdio } {
     if std.sys.Env.var("MURMUR_DEBUG").is_some() { log(msg) }
 }
 
-pub fn App.start(move paths: Paths, move way: Wayland) -> App needs { Platform } fails { FontError, image.Error } {
+pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> App needs { Platform } fails { FontError, image.Error } {
     let art_res = try Art.load()
     let art = match move art_res {
         .Ok(v) => v,
         .Err(err) => {
             way.close()
+            speech.close()
             fail err
         },
     }
@@ -108,12 +110,13 @@ pub fn App.start(move paths: Paths, move way: Wayland) -> App needs { Platform }
         .Ok(v) => v,
         .Err(err) => {
             way.close()
+            speech.close()
             fail err
         },
     }
     let settings = load_settings(paths)
     if !can_run(model_by_id(settings.model)) {
-        log("${settings.model} needs whisper.cpp 1.9.6, using ${models()[0].name}")
+        log("${settings.model} is not supported yet, using ${models()[0].name}")
         settings.model = models()[0].id.clone()
     }
     let history = load_history(paths)
@@ -143,6 +146,7 @@ pub fn App.start(move paths: Paths, move way: Wayland) -> App needs { Platform }
         active_device: "",
         way: move way,
         mic: AudioCapture.new(),
+        speech: move speech,
         clipboard: Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? ""),
         tray: .None,
         fetcher: .None,
@@ -296,12 +300,20 @@ pub fn App.pump_way(mut a: App, now: f64) needs { Platform } {
     for e in a.way.pump(now) { a.on_event(e) }
 }
 
+pub fn App.speech_fd(a: App) -> i32 { a.speech.fd() }
+pub fn App.speech_jobs(a: App) -> std.sync.Receiver<SpeechJob> { a.speech.jobs() }
+
+pub fn App.pump_speech(mut a: App) needs { Platform } {
+    for ev in move a.speech.poll_events() { a.on_speech_event(move ev) }
+}
+
 /// Releases everything and puts Hyprland back as it was.
 pub fn App.finish(move a: App) needs { Platform } {
-    Host.speech_cancel()
+    a.speech.cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
     a.way.type_stop()
-    let App { way, mic, clipboard, tray, fetch, fetcher, .. } = move a
+    let App { way, mic, speech, clipboard, tray, fetch, fetcher, .. } = move a
+    speech.close()
     mic.close()
     way.close()
     if move clipboard is .Some(c) { c.close() }
@@ -353,8 +365,8 @@ pub fn App.tell_tray(mut a: App) needs { Platform } {
     }
 }
 
-/// Whether the installed library can load this model.
-priv fn can_run(m: Model) -> bool needs { Host } { m.engine != ENGINE_PARAKEET || Host.speech_parakeet_ok() == 1 }
+/// Whether the speech engine supports this model.
+priv fn can_run(m: Model) -> bool { m.engine != ENGINE_PARAKEET || Speech.parakeet_ok() }
 
 /// Starts fetching the selected model when it is not on disk yet.
 pub fn App.need_model(mut a: App) -> bool needs { Platform } {
@@ -422,7 +434,7 @@ priv fn App.step_fetch(mut a: App) needs { Platform } {
 pub fn App.load_engine(mut a: App) needs { Platform } {
     let m = model_by_id(a.settings.model)
     let path = std.path.join(a.paths.models(), m.file)
-    a.load_request = Host.speech_load(std.bytes.of_str(path), m.engine, std.bytes.of_str(a.settings.gpu))
+    a.load_request = a.speech.load(path, m.engine, a.settings.gpu)
     a.engine_loaded = true
     a.engine_used = now_ms()
 }
@@ -476,7 +488,7 @@ pub fn App.cancel(mut a: App) needs { Platform } {
     if a.phase is .Idle { return }
     debug("cancelled")
     if a.phase is .Listening | .Ending { a.mic.stop() }
-    Host.speech_cancel()
+    a.speech.cancel()
     a.way.type_stop()
     a.job = next_job(a.job)
     a.settle()
@@ -546,59 +558,70 @@ priv fn App.transcribe(mut a: App) needs { Platform } {
     a.phase = .Transcribing
     a.job = next_job(a.job)
     let prompt = prompt_for(a.settings.words)
-    let ok = Host.speech_run(a.pcm, std.bytes.of_str(prompt), std.bytes.of_str(a.settings.language), a.job)
-    if ok != 1 {
+    let ok = a.speech.run(a.pcm, prompt, a.settings.language, a.job)
+    if !ok {
         a.settle()
         a.notice("Out of memory")
     }
     a.win_dirty = true
 }
 
-/// Handles a report from the speech thread. Reports for older jobs are dropped.
-pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32, gpu: i32) needs { Platform } {
-    if (code == SPEECH_LOADED || code == SPEECH_LOAD_FAILED) && job != a.load_request { return }
-    if code == SPEECH_LOADED {
-        debug("model answered in $ms ms")
-        a.active_device = active_device(a.gpus, gpu)
-        a.engine_loaded = true
-        a.engine_warm = true
-        a.win_dirty = true
-        a.tell_tray()
-        return
-    }
-    if code == SPEECH_LOAD_FAILED {
-        a.engine_loaded = false
-        a.engine_warm = false
-        a.active_device = ""
-        a.win_dirty = true
-        a.tell_tray()
-        if a.phase is .Idle { a.notice("The model did not load") }
-    }
-    if !(a.phase is .Transcribing) || (job != a.job && code != SPEECH_LOAD_FAILED) { return }
-    if code == SPEECH_LOAD_FAILED || code == SPEECH_RUN_FAILED {
-        a.settle()
-        a.notice(if code == SPEECH_LOAD_FAILED { "The model did not load" } else { "Transcription failed" })
-        return
-    }
-    let raw = Vec.filled<u8>(65536, 0u8)
-    let n = Host.speech_text(mut raw).to_u64()
-    let text = finish_text(std.text.from_utf8_slice(raw[..n]) ?? "", a.settings.clean_up, a.settings.words)
-    if text.is_empty() {
-        a.settle()
-        a.notice("No speech heard")
-        return
-    }
-    if a.settings.keep_history { a.remember(text) }
-    a.said = text.clone()
-    a.phase = .Typing
-    // Pasting lands in one go, and leaves the text on the clipboard to paste again elsewhere.
-    a.pasting = a.copy_text("$text ") && a.way.type_paste()
-    if a.pasting { return }
-    let keys: Vec<u32> = []
-    for c: u32 in "$text ".chars() { keys.push(c) }
-    if !a.way.type_start(keys) {
-        log("this desktop has no virtual keyboard")
-        a.offer_copy(text)
+/// Handles a report from the speech worker. Reports for older jobs are dropped.
+priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform } {
+    match move event {
+        .Gpus { list } => {
+            a.gpus = device_choices(list)
+            a.win_dirty = true
+        },
+        .Loaded { request, ms, gpu } => {
+            if request != a.load_request { return }
+            debug("model answered in $ms ms")
+            a.active_device = active_device(a.gpus, gpu)
+            a.engine_loaded = true
+            a.engine_warm = true
+            a.win_dirty = true
+            a.tell_tray()
+        },
+        .LoadFailed { request } => {
+            if request != a.load_request { return }
+            a.engine_loaded = false
+            a.engine_warm = false
+            a.active_device = ""
+            a.win_dirty = true
+            a.tell_tray()
+            if a.phase is .Idle {
+                a.notice("The model did not load")
+            } else if a.phase is .Transcribing {
+                a.settle()
+                a.notice("The model did not load")
+            }
+        },
+        .RunFailed { job, .. } => {
+            if !(a.phase is .Transcribing) || job != a.job { return }
+            a.settle()
+            a.notice("Transcription failed")
+        },
+        .Text { job, text: raw_text, .. } => {
+            if !(a.phase is .Transcribing) || job != a.job { return }
+            let text = finish_text(raw_text, a.settings.clean_up, a.settings.words)
+            if text.is_empty() {
+                a.settle()
+                a.notice("No speech heard")
+                return
+            }
+            if a.settings.keep_history { a.remember(text) }
+            a.said = text.clone()
+            a.phase = .Typing
+            // Pasting lands in one go, and leaves the text on the clipboard to paste again elsewhere.
+            a.pasting = a.copy_text("$text ") && a.way.type_paste()
+            if a.pasting { return }
+            let keys: Vec<u32> = []
+            for c: u32 in "$text ".chars() { keys.push(c) }
+            if !a.way.type_start(keys) {
+                log("this desktop has no virtual keyboard")
+                a.offer_copy(text)
+            }
+        },
     }
 }
 
@@ -891,7 +914,7 @@ priv fn App.reload_engine(mut a: App) needs { Platform } {
     a.engine_warm = false
     a.active_device = ""
     a.load_request = 0
-    if a.need_model() { a.load_engine() } else { Host.speech_unload() }
+    if a.need_model() { a.load_engine() } else { a.speech.unload() }
 }
 
 priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
@@ -1135,11 +1158,6 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
             if e[1] == SURF_WINDOW { a.win.scale = s } else { a.rec_scale = s }
             a.win_dirty = true
         },
-        EV_TRAY => match e[1] {
-            TRAY_ACTIVATE => a.toggle_window(),
-            TRAY_OPEN => a.show_window(),
-            _ => a.quit = true,
-        },
         EV_SHORTCUT => {
             if e[1] == 1 {
                 if e[2] == 1 { a.cancel() }
@@ -1150,11 +1168,6 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
                 a.accept()
             }
         },
-        EV_GPUS => {
-            a.gpus = gpu_choices(e[1])
-            a.win_dirty = true
-        },
-        EV_SPEECH => a.on_speech(e[1], e[2], e[3], e[4]),
         _ => (),
     }
 }
@@ -1181,7 +1194,7 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
         a.engine_warm = false
         a.active_device = ""
         a.load_request = 0
-        Host.speech_unload()
+        a.speech.unload()
         a.tell_tray()
     }
     if a.rec_open { a.draw_capsule(now) }

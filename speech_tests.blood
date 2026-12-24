@@ -1,0 +1,282 @@
+namespace murmur
+
+/// Blocks and expansions that ggml's own quantizers made from the same 32 values.
+priv const Q5_0_BLOCK: str = "0a2ac3dc803170d24e8a4dfa80291dfc03d2011a60d4"
+priv const Q5_0_VALUES: str = "000000000040c13d0040c1bd00f090be00f010be00f090be000000000068d93e00f010be004041be00f0103e0040c13d0040413d00f090be000000000040413e0068d9be00f010be00f010bf0040c1be00f010bf004041bd0040c1be0040c13d0040413d004041bd004041bf00f010be000000000040413d0090f1be00f010be"
+priv const Q5_1_BLOCK: str = "c7280abad7dda2bb941752ad512ca56f503f0807455d840a"
+priv const Q5_1_VALUES: str = "00000abc0010d43d0020aabd00148abe0090f6bd00309dbe00c0ec3c00e4cd3e008021be00b847be0040103e0010d43d00c0ec3c00148abe00000abc00b05c3e0084d6be0090f6bd007a11bf0068c3be007a11bf0020aabd0068c3be00a0873d00c0ec3c00603bbd004041bf008021be00000abc00c0ec3c00a0e9be008021be"
+priv const Q8_0_BLOCK: str = "161e000ff2d3e9ce0344e7e1191205d1ff23bce9a0bfa3f4c00e08f781e5fe06b3e8"
+priv const Q8_0_VALUES: str = "000000000094b63d0068aabd00ef88be00fa0bbe002698be0010923c00ecce3e002618be00aa3cbe0026183e0018db3d0070f33c00058fbe00c0c2bb0002553e00eccebe00fa0bbe001012bf00cbc5be807f0dbf001092bd00c0c2be0068aa3d00c0423d00185bbd803a41bf005224be00c042bc0010123d004feabe001012be"
+
+priv const FIVE_GIB: u64 = 5368709120
+
+priv fn from_hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s) ?? 0
+    out
+}
+
+priv fn expand(kind: TensorKind, raw: [u8], count: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(count, 9.0f32)
+    dequantize(kind, raw, mut out)
+    out
+}
+
+/// The largest difference between two lists, or infinity when their lengths differ.
+priv fn worst_gap(a: [f32], b: [f32]) -> f32 {
+    if a.len() != b.len() { return std.f32.INFINITY }
+    let worst = 0.0f32
+    for i in 0..a.len() { worst = std.num.max(worst, (a[i] - b[i]).abs()) }
+    worst
+}
+
+/// Repeatable numbers between -1 and 1.
+priv fn wobble(count: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..count { out.push(((i * 7919 + seed * 104729) % 2003).to_f32() / 1001.0f32 - 1.0f32) }
+    out
+}
+
+test "quantized blocks expand exactly as ggml expands them" {
+    let doubled = from_hex("$Q5_0_BLOCK$Q5_0_BLOCK")
+    let want = expand(.F32, from_hex("$Q5_0_VALUES$Q5_0_VALUES"), 64)
+    assert expand(.Q5_0, doubled, 64) == want
+    assert expand(.Q5_1, from_hex(Q5_1_BLOCK), 32) == expand(.F32, from_hex(Q5_1_VALUES), 32)
+    assert expand(.Q8_0, from_hex(Q8_0_BLOCK), 32) == expand(.F32, from_hex(Q8_0_VALUES), 32)
+}
+
+test "half floats expand, down to the smallest" {
+    let got = expand(.F16, from_hex("003c00c00000ff7b0100007c"), 6)
+    assert got == [1.0f32, -2.0f32, 0.0f32, 65504.0f32, 0.000000059604645f32, std.f32.INFINITY]
+}
+
+test "tensor formats know their size and their ggml number" {
+    assert TensorKind.from_ggml(6) == .Some(.Q5_0)
+    assert TensorKind.from_ggml(8) == .Some(.Q8_0)
+    assert TensorKind.from_ggml(2) == .None
+    assert TensorKind.Q5_0.byte_len(64) == 44
+    assert TensorKind.Q5_1.byte_len(64) == 48
+    assert TensorKind.Q8_0.byte_len(64) == 68
+    assert TensorKind.F16.byte_len(3) == 6
+}
+
+/// A model file with two mel rows, three words and the given tensor.
+priv fn tiny_file(dims: [u32], kind: u32, payload: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0x67676d6cu32)
+    for n in [51865u32, 1500u32, 64u32, 2u32, 1u32, 448u32, 64u32, 2u32, 1u32, 2u32, 8u32, 2u32, 201u32] { out.push_u32_le(n) }
+    for _ in 0..402 { out.push_u32_le(0.5f32.to_bits()) }
+    out.push_u32_le(3)
+    for piece in ["a", "", "\u{e9}t"] {
+        out.push_u32_le(piece.len().to_u32())
+        out.push_bytes(std.bytes.of_str(piece))
+    }
+    out.push_u32_le(dims.len().to_u32())
+    out.push_u32_le(8)
+    out.push_u32_le(kind)
+    for d in dims { out.push_u32_le(d) }
+    out.push_bytes(std.bytes.of_str("a.weight"))
+    out.push_bytes(Vec.filled<u8>(payload, 0u8))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Why a file does not parse, or an empty string when it does.
+priv fn complaint(file: [u8]) -> str {
+    let parsed = try WhisperFile.parse(file)
+    match move parsed {
+        .Ok(_) => "",
+        .Err(err) => err.message(),
+    }
+}
+
+test "the parser reads dimensions, filters, words and tensors" {
+    let raw = tiny_file([64u32, 3u32], 8, 204)
+    let file = WhisperFile.parse(raw)?
+    assert file.hparams.n_vocab == 51865
+    assert file.hparams.n_text_ctx == 448
+    assert file.filters.weights.len() == 402
+    assert file.filters.weights[401] == 0.5f32
+    assert file.vocab.decode([0, 1, 2]) == "a\u{e9}t"
+    let t = file.tensor("a.weight", 64, 3)?
+    assert t.kind == .Q8_0
+    assert t.at + t.len == raw.len()
+    assert (try file.tensor("a.weight", 32, 6)).is_err()
+    assert (try file.tensor("b.weight", 64, 3)).is_err()
+}
+
+test "the parser refuses damaged files" {
+    let good = tiny_file([64u32, 3u32], 8, 204)
+    for cut in [0u64, 3, 40, 1000, 1700, good.len() - 1] { assert complaint(good[..cut]) == "the file ends early" }
+    let other = good.clone()
+    other[0] = 0u8
+    assert complaint(other) == "not a GGML model"
+    assert complaint(tiny_file([64u32, 3u32], 2, 204)) == "a tensor uses an unsupported format"
+    assert complaint(tiny_file([33u32], 8, 34)) == "a quantized row is not whole blocks"
+    assert complaint(tiny_file([0u32], 1, 0)) == "a tensor dimension is out of range"
+    assert complaint(tiny_file([4294967295u32, 4294967295u32], 1, 8)) == "a tensor dimension is out of range"
+    assert complaint(tiny_file([1u32, 1u32, 1u32, 1u32], 1, 8)) == "a tensor has too many dimensions"
+}
+
+test "the 400-point transform matches a plain Fourier sum" {
+    let samples = wobble(MEL_WINDOW, 3)
+    let got = Vec.filled<f32>(MEL_BINS, 0.0f32)
+    Fourier.new().power(samples, mut got)
+    for bin in 0..MEL_BINS {
+        let re = 0.0
+        let im = 0.0
+        for n in 0..MEL_WINDOW {
+            let (s, c) = std.f64.sin_cos(2.0 * 3.141592653589793 * (bin * n % MEL_WINDOW).to_f64() / MEL_WINDOW.to_f64())
+            re += samples[n].to_f64() * c
+            im -= samples[n].to_f64() * s
+        }
+        let want = re * re + im * im
+        assert std.f64.abs(got[bin].to_f64() - want) < 0.001 * (want + 1.0)
+    }
+}
+
+/// A filterbank whose rows each pass one bin.
+priv fn single_bins(bins: [u64]) -> MelFilters {
+    let weights = Vec.filled<f32>(bins.len() * MEL_BINS, 0.0f32)
+    for m in 0..bins.len() { weights[m * MEL_BINS + bins[m]] = 1.0f32 }
+    MelFilters { n_mels: bins.len(), n_bins: MEL_BINS, weights: move weights }
+}
+
+test "a tone fills its own mel row and the rest sit at the floor" {
+    let pcm = Vec.with_capacity<f32>(SAMPLE_RATE)
+    for i in 0..SAMPLE_RATE { pcm.push((0.5 * std.f64.sin(2.0 * 3.141592653589793 * i.to_f64() / 16.0)).to_f32()) }
+    provide { std.tasks.PoolTasks } {
+        let mel = log_mel(pcm, single_bins([25, 100]))
+        assert mel.frames == 100 + WINDOW_FRAMES
+        // Half of full scale through a Hann window gives a power of 50 squared.
+        let loud = (std.f32.log10(2500.0f32) + 4.0f32) / 4.0f32
+        let window = mel.window(0)
+        assert window.len() == WINDOW_FRAMES * 2
+        assert (window[50 * 2] - loud).abs() < 0.001f32
+        assert (window[50 * 2 + 1] - (loud - 2.0f32)).abs() < 0.001f32
+        assert (window[2000 * 2] - (loud - 2.0f32)).abs() < 0.001f32
+        assert mel.window(mel.frames + 5) == Vec.filled<f32>(WINDOW_FRAMES * 2, 0.0f32)
+    }
+}
+
+test "silence and clips shorter than a frame still make a spectrogram" {
+    provide { std.tasks.PoolTasks } {
+        for len in [0u64, 1, 159, 161] {
+            let mel = log_mel(Vec.filled<f32>(len, 0.0f32), single_bins([3]))
+            for v in mel.values { assert v == -1.5f32 }
+        }
+    }
+}
+
+priv fn words(pieces: [str]) -> Vocab {
+    let v = Vocab.new(51866)
+    for p in pieces { v.push(std.bytes.of_str(p)) }
+    v
+}
+
+test "tokens join into text, even when a character spans two of them" {
+    let v = words(["He", "llo", " w"])
+    v.push([195u8])
+    v.push([169u8, 33u8])
+    assert v.decode([0, 1, 2, 3, 4]) == "Hello w\u{e9}!"
+    assert v.decode([0, 3]) == "He\u{fffd}"
+    assert v.decode([0, v.end_of_text(), v.start(), v.first_timestamp(), 1]) == "Hello"
+    assert v.decode([]) == ""
+}
+
+test "a prompt encodes to the longest pieces and skips unknown bytes" {
+    let v = words(["M", "ur", "Mur", "mur", " Mur", ".", " ", "'s"])
+    assert v.encode("Murmur's. Mur") == [2, 3, 7, 5, 4]
+    assert v.encode("M\u{e9}ur") == [0, 1]
+    assert v.encode("").is_empty()
+}
+
+test "special tokens sit where large-v3 and earlier models put them" {
+    let large = Vocab.new(51866)
+    assert large.language("en") == .Some(50259)
+    assert large.language("yue") == .Some(50358)
+    assert large.transcribe() == 50360
+    assert large.first_timestamp() == 50365
+    let small = Vocab.new(51865)
+    assert small.language("yue") == .None
+    assert small.language("auto") == .None
+    assert small.transcribe() == 50359
+    assert small.first_timestamp() == 50364
+}
+
+test "a repeated tail is found and ordinary text is not" {
+    let loop_of_three: Vec<u64> = [9, 8]
+    for i in 0..40 { loop_of_three.push(i % 3) }
+    assert repeated_tail(loop_of_three) == 29
+    let plain: Vec<u64> = []
+    for i in 0..100 { plain.push(i * i % 97) }
+    assert repeated_tail(plain) == 0
+    assert repeated_tail([1, 1, 1, 1]) == 0
+}
+
+test "a timed window ends at its last pair of stamps" {
+    assert settled(1000, [1000, 5, 6, 1100, 1100, 7, 8]) == (4, 200)
+    assert settled(1000, [1000, 5, 6, 1100]) == (4, WINDOW_FRAMES)
+    assert settled(1000, [1000, 5, 6]) == (3, WINDOW_FRAMES)
+}
+
+test "matrix products match a plain sum at awkward sizes" {
+    provide { std.tasks.PoolTasks } {
+        for (n, m, k) in [(1u64, 1u64, 64u64), (7, 17, 96), (13, 48, 32), (130, 33, 512)] {
+            let x = wobble(n * k, 1)
+            let w = wobble(m * k, 2)
+            let bias = wobble(m, 5)
+            let packed: Vec<f32> = []
+            pack_floats(w, k, mut packed)
+            let want = Vec.with_capacity<f32>(n * m)
+            for r in 0..n {
+                for c in 0..m {
+                    let sum = bias[c].to_f64()
+                    for i in 0..k { sum += x[r * k + i].to_f64() * w[c * k + i].to_f64() }
+                    want.push(sum.to_f32())
+                }
+            }
+            assert worst_gap(multiply(x, k, n, packed, k, bias, false), want) < 0.001f32
+            for i in 0..want.len() {
+                let v = want[i].to_f64()
+                want[i] = (0.5 * v * (1.0 + std.f64.tanh(0.7978845608 * (v + 0.044715 * v * v * v)))).to_f32()
+            }
+            assert worst_gap(multiply(x, k, n, packed, k, bias, true), want) < 0.001f32
+        }
+    }
+}
+
+test "softmax sums to one and keeps the order" {
+    let row = wobble(1500, 4)
+    row[77] = 6.0f32
+    softmax(mut row)
+    let total = 0.0f32
+    for v in row { total += v }
+    assert (total - 1.0f32).abs() < 0.0001f32
+    assert highest(row) == row[77]
+}
+
+test "PCI addresses compare in lowercase" {
+    assert pci_id("0000:0E:00.0") == "0000:0e:00.0"
+}
+
+test "auto takes the card with the most free memory" {
+    let cards = [("0000:0e:00.0", FIVE_GIB), ("0000:04:00.0", FIVE_GIB * 2)]
+    assert pick_gpu("auto", 1000, cards) == .Some(1)
+    assert pick_gpu("0000:0e:00.0", 1000, cards) == .Some(0)
+    assert pick_gpu("cpu", 1000, cards) == .None
+}
+
+test "a missing or full card falls back to the CPU" {
+    let cards = [("0000:0e:00.0", FIVE_GIB), ("0000:04:00.0", 1000)]
+    assert pick_gpu("0000:04:00.0", FIVE_GIB, cards) == .None
+    assert pick_gpu("0000:01:00.0", 1000, cards) == .None
+    assert pick_gpu("auto", FIVE_GIB, cards) == .Some(0)
+    assert pick_gpu("auto", FIVE_GIB + 1, cards) == .None
+    assert pick_gpu("auto", 0, []) == .None
+    assert memory_needed(1000) == 1500 + 268435456
+}
+
+test "request ids wrap to one" {
+    assert next_request(0) == 1
+    assert next_request(std.i32.MAX) == 1
+}

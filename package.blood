@@ -3,25 +3,7 @@ Package {
     version: "0.1.1"
     entry: "murmur.main"
     ffi: .Some { value: Ffi {
-        symbols: ["murmur_*", "sendmsg", "recvmsg", "pipe2", "fcntl", "read", "write", "close", "malloc", "free", "mmap", "munmap", "memfd_create", "ftruncate", "memcpy"]
-        linux: Link {
-            c_sources: [
-                "host/events.c",
-                "host/speech.c",
-            ]
-            include_dirs: ["host"]
-            c_flags: [
-                "-O2",
-                "-Wno-c23-extensions",
-            ]
-            libs: [
-                "whisper",
-                "parakeet",
-                "ggml",
-                "ggml-base",
-                "m",
-            ]
-        }
+        symbols: ["sendmsg", "recvmsg", "pipe2", "fcntl", "read", "write", "close", "malloc", "free", "mmap", "munmap", "memfd_create", "ftruncate", "memcpy", "dlopen", "dlsym", "dlclose", "@indirect"]
     } }
     deps: [
         Dep { name: "brotli", source: .Blood },

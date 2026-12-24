@@ -1,6 +1,6 @@
 # Murmur TODO
 
-Murmur currently contains 5,176 lines of Blood, 1,904 lines of handwritten C in `host/`, and 8,177 lines of generated Wayland C glue in `host/protocols/`. The long-term goal is to delete `host/`, drop all 12 linked C libraries in `package.blood`, and ship Murmur as a single pure Blood binary with zero external helper programs.
+Murmur now contains 20,271 lines of Blood, zero C files, zero external helper programs, and links only `libc.so.6`. Remaining items cover pure Blood Parakeet inference and product features.
 
 ## Drop external helper programs
 
@@ -12,7 +12,7 @@ Murmur currently contains 5,176 lines of Blood, 1,904 lines of handwritten C in 
 
 Each task removes one C file in `host/` and its linked system libraries, ordered from smallest jump to hardest rewrite.
 
-- [ ] Rewrite `host/events.c` (129 lines) in Blood using `std.sync.Channel` and `std.sys.Poll`. Delete the five-integer event ring buffer and send typed Blood enums straight to the main loop.
+- [x] Rewrite `host/events.c` (129 lines) in Blood using `std.sync.Channel` and `std.sys.Poll`. Delete the five-integer event ring buffer and send typed Blood enums straight to the main loop.
 - [x] Rewrite `host/type.c` (168 lines) in Blood and drop `xkbcommon`. Build XKB keymap strings with `std.bytes.Bytes`, replace keysym lookups with a static Unicode keysym table, and drive `zwp_virtual_keyboard_v1` directly from Blood.
 - [x] Rewrite `host/tray.c` (288 lines) in Blood and drop `libsystemd`. Implement the D-Bus binary wire protocol over `std.sys.Unix` to serve `org.kde.StatusNotifierItem`, `com.canonical.dbusmenu`, and `org.freedesktop.portal.Settings`.
 - [x] Rewrite `host/wayland.c` (607 lines), delete all 8,177 lines in `host/protocols/`, and drop `wayland-client`. Implement the Wayland binary wire protocol over a Unix domain socket with `SCM_RIGHTS` file descriptor passing, `memfd_create`, and `mmap`. Generate Blood protocol stubs directly from the Wayland XML files using Blood's `xml` package.
@@ -24,10 +24,10 @@ Each task removes one C file in `host/` and its linked system libraries, ordered
 
 This is the final stage that removes `host/speech.c` (354 lines), `whisper`, `parakeet`, `ggml`, and `ggml-base`.
 
-- [ ] Load Whisper and Parakeet weights in Blood with Blood's `gguf` package and implement `Q5_0`, `Q8_0`, and `F16` tensor dequantization.
-- [ ] Build the 16 kilohertz log-mel spectrogram front end in Blood with a Fast Fourier Transform and Hann window.
-- [ ] Implement the Whisper encoder, cross-attention decoder, and token search loop in Blood using Blood's `blas` package on the CPU as a verified reference path.
-- [ ] Build a GPU compute backend in Blood using Blood's `gpu` and `shader` packages, Vulkan compute shaders, or direct PTX execution through `libcuda.so` so transcription matches `whisper.cpp` speed on NVIDIA and AMD cards.
+- [x] Load Whisper weights in Blood from GGML files and implement `Q5_0`, `Q5_1`, `Q8_0`, and `F16` tensor dequantization.
+- [x] Build the 16 kilohertz log-mel spectrogram front end in Blood with a Fast Fourier Transform and Hann window.
+- [x] Implement the Whisper encoder, cross-attention decoder, and token search loop in Blood on the CPU as a verified reference path.
+- [x] Build a GPU compute backend in Blood using direct PTX execution through `libcuda.so.1` so transcription matches `whisper.cpp` speed on NVIDIA cards.
 - [ ] Port Parakeet FastConformer inference and decoding to the same Blood tensor runtime.
 
 ## Product and desktop goals

@@ -1,0 +1,138 @@
+/// Whisper's vocabulary: special tokens, prompt encoding and text decoding.
+namespace murmur
+
+pub const MULTILINGUAL_VOCAB: u64 = 51865
+priv const TEXT_TOKENS: u64 = 50257
+priv const SOT: u64 = 50258
+
+priv const LANGUAGES: str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue"
+
+priv const NON_SPEECH: str = "\" # ( ) * + / : ; < = > @ [ \\ ] ^ _ ` { | } ~ 「 」 『 』 << >> <<< >>> -- --- -( -[ (' (\" (( )) ((( ))) [[ ]] {{ }} ♪♪ ♪♪♪ ♩ ♪ ♫ ♬ ♭ ♮ ♯"
+
+pub struct Vocab {
+    size: u64
+    languages: u64
+    bytes: Vec<u8>
+    ends: Vec<u64>
+    ids: Map<Vec<u8>, u32>
+    longest: u64
+}
+
+pub fn Vocab.new(size: u64) -> Vocab {
+    Vocab { size, languages: size - MULTILINGUAL_VOCAB + 99, bytes: [], ends: [], ids: Map.new(), longest: 0 }
+}
+
+pub fn Vocab.push(mut v: Vocab, text: [u8]) {
+    let id = v.ends.len().to_u32()
+    for b in text { v.bytes.push(b) }
+    v.ends.push(v.bytes.len())
+    v.longest = std.num.max(v.longest, text.len())
+    if !text.is_empty() && id.to_u64() < TEXT_TOKENS { v.ids.insert(text.to_vec(), id) }
+}
+
+pub fn Vocab.end_of_text(v: Vocab) -> u64 { TEXT_TOKENS }
+pub fn Vocab.start(v: Vocab) -> u64 { SOT }
+pub fn Vocab.translate(v: Vocab) -> u64 { SOT + 1 + v.languages }
+pub fn Vocab.transcribe(v: Vocab) -> u64 { v.translate() + 1 }
+pub fn Vocab.start_lm(v: Vocab) -> u64 { v.translate() + 2 }
+pub fn Vocab.previous(v: Vocab) -> u64 { v.translate() + 3 }
+pub fn Vocab.no_speech(v: Vocab) -> u64 { v.translate() + 4 }
+pub fn Vocab.no_timestamps(v: Vocab) -> u64 { v.translate() + 5 }
+pub fn Vocab.first_timestamp(v: Vocab) -> u64 { v.translate() + 6 }
+
+pub fn Vocab.is_text(v: Vocab, id: u64) -> bool { id < TEXT_TOKENS }
+
+/// The token for a language code such as `en`.
+pub fn Vocab.language(v: Vocab, code: str) -> Option<u64> {
+    let i: u64 = 0
+    for known in LANGUAGES.split(" ") {
+        if i >= v.languages { break }
+        if known == code { return .Some(SOT + 1 + i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Vocab.language_span(v: Vocab) -> (u64, u64) { (SOT + 1, SOT + 1 + v.languages) }
+
+pub fn Vocab.piece(v: Vocab, id: u64) -> [u8] {
+    if id >= v.ends.len() || !v.is_text(id) { return v.bytes[0..0] }
+    let from: u64 = if id == 0 { 0 } else { v.ends[id - 1] }
+    v.bytes[from..v.ends[id]]
+}
+
+/// Joins the text tokens. A character split over several tokens comes back whole.
+pub fn Vocab.decode(v: Vocab, tokens: [u64]) -> str {
+    let out = std.bytes.Bytes.new()
+    for id in tokens { out.push_bytes(v.piece(id)) }
+    std.text.from_utf8_lossy(out)
+}
+
+@derive(Copy, Eq)
+priv enum ByteClass { Space, Letter, Digit, Other }
+
+priv fn byte_class(b: u8) -> ByteClass {
+    if b == 32u8 || (b >= 9u8 && b <= 13u8) { .Space }
+    else if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) { .Letter }
+    else if b >= 48u8 && b <= 57u8 { .Digit }
+    else { .Other }
+}
+
+/// Where the word that starts at `at` ends, by the GPT-2 splitting rule.
+priv fn word_end(text: [u8], at: u64) -> u64 {
+    if text[at] == 39u8 {
+        for suffix in ["'re", "'ve", "'ll", "'s", "'t", "'m", "'d"] {
+            let s = std.bytes.of_str(suffix)
+            if at + s.len() <= text.len() && std.bytes.eq(text[at..at + s.len()], s) { return at + s.len() }
+        }
+    }
+    let from = if text[at] == 32u8 && at + 1 < text.len() { at + 1 } else { at }
+    let class = byte_class(text[from])
+    if class is .Space {
+        let end = at
+        while end < text.len() && byte_class(text[end]) is .Space { end += 1 }
+        return if end < text.len() && end > at + 1 { end - 1 } else { end }
+    }
+    let end = from
+    while end < text.len() && byte_class(text[end]) == class { end += 1 }
+    end
+}
+
+/// Splits text into tokens, taking the longest known piece each time like whisper.cpp does.
+pub fn Vocab.encode(v: Vocab, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let raw: [u8] = text
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = word_end(raw, at)
+        while at < end {
+            let stop = std.num.min(end, at + v.longest)
+            while stop > at {
+                if (try v.ids.index_of_slice(raw[at..stop])).ok() is .Some(slot) {
+                    out.push(v.ids.values_view()[slot].to_u64())
+                    break
+                }
+                stop -= 1
+            }
+            at = if stop > at { stop } else { at + 1 }
+        }
+    }
+    out
+}
+
+priv fn Vocab.id_of(v: Vocab, text: str) -> Option<u64> {
+    if (try v.ids.index_of_slice(std.bytes.of_str(text))).ok() is .Some(slot) {
+        .Some(v.ids.values_view()[slot].to_u64())
+    } else { .None }
+}
+
+/// Tokens that never belong in a dictation: music notes, brackets and other symbols.
+pub fn Vocab.non_speech(v: Vocab) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for symbol in NON_SPEECH.split(" ") {
+        if v.id_of(symbol) is .Some(id) { out.push(id) }
+        if v.id_of(" $symbol") is .Some(id) { out.push(id) }
+    }
+    for symbol in [" -", " '"] { if v.id_of(symbol) is .Some(id) { out.push(id) } }
+    out
+}

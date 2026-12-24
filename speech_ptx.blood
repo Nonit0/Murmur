@@ -1,0 +1,446 @@
+/// The compute kernels, written as PTX. The NVIDIA driver compiles them for the card in use.
+namespace murmur
+
+/// How a weight matrix is stored in video memory. Q5 blocks take 24 bytes and Q8 blocks take 36.
+@derive(Copy, Eq)
+pub enum CudaKind { Q5, Q8, F16, F32 }
+
+pub fn CudaKind.block_bytes(k: CudaKind) -> u64 {
+    match k {
+        .Q5 => 24,
+        .Q8 => 36,
+        .F16 => 64,
+        .F32 => 128,
+    }
+}
+
+/// Edge of the output tile one `multiply` thread block computes.
+pub const TILE: u64 = 128
+pub const OUT_GELU: u64 = 1
+pub const OUT_F16: u64 = 2
+pub const BIAS_BY_ROW: u64 = 4
+
+priv const PTX_HEADER: str = """
+    .version 6.5
+    .target sm_75
+    .address_size 64
+
+    """
+
+priv const PTX_REGISTERS: str = """
+    .reg .pred %p<64>;
+    .reg .b16 %h<256>;
+    .reg .b32 %r<512>;
+    .reg .f32 %f<512>;
+    .reg .b64 %d<128>;
+
+    """
+
+priv fn begin_kernel(mut p: std.bytes.Bytes, name: str, params: u64) {
+    p.push_str(".visible .entry $name(")
+    for i in 0..params { p.push_str(if i == 0 { ".param .u64 a0" } else { ", .param .u64 a$i" }) }
+    p.push_str(")\n{\n")
+    p.push_str(PTX_REGISTERS)
+}
+
+
+priv fn declare_params(mut p: std.bytes.Bytes, count: u64) {
+    for i in 0..count { p.push_str(".reg .b64 %da$i; .reg .b32 %ra$i;\n") }
+    for i in 0..count { p.push_str("ld.param.u64 %da$i, [a$i]; cvt.u32.u64 %ra$i, %da$i;\n") }
+}
+
+/// Splits register `%r{from}` into two half floats and widens them to `%f{to}` and `%f{to + 1}`.
+priv fn widen_pair(mut p: std.bytes.Bytes, from: u64, to: u64) {
+    p.push_str("mov.b32 {%h$to, %h${to + 1}}, %r$from; cvt.f32.f16 %f$to, %h$to; cvt.f32.f16 %f${to + 1}, %h${to + 1};\n")
+}
+
+priv fn narrow_pair(mut p: std.bytes.Bytes, from: u64, to: u64) {
+    p.push_str("cvt.rn.f16.f32 %h$from, %f$from; cvt.rn.f16.f32 %h${from + 1}, %f${from + 1}; mov.b32 %r$to, {%h$from, %h${from + 1}};\n")
+}
+
+/// Loads the block at `[%d1]`. Its scale and offset go to `%f0` and `%f1`, and its 32 integer
+/// levels go to `%f32` through `%f63`.
+priv fn load_block(mut p: std.bytes.Bytes, kind: CudaKind) {
+    match kind {
+        .Q5 => {
+            p.push_str("ld.global.u32 %r100, [%d1];\n")
+            widen_pair(mut p, 100, 0)
+            for i in 0..5u64 { p.push_str("ld.global.u32 %r${101 + i}, [%d1+${4 + i * 4}];\n") }
+            for i in 0..32u64 {
+                let byte = i % 16
+                let shift = byte % 4 * 8 + i / 16 * 4
+                p.push_str("bfe.u32 %r110, %r${102 + byte / 4}, $shift, 4; bfe.u32 %r111, %r101, $i, 1; bfi.b32 %r110, %r111, %r110, 4, 1; cvt.rn.f32.u32 %f${32 + i}, %r110;\n")
+            }
+        },
+        .Q8 => {
+            p.push_str("ld.global.u32 %r100, [%d1];\n")
+            widen_pair(mut p, 100, 0)
+            for i in 0..8u64 { p.push_str("ld.global.u32 %r${101 + i}, [%d1+${4 + i * 4}];\n") }
+            for i in 0..32u64 {
+                p.push_str("bfe.s32 %r110, %r${101 + i / 4}, ${i % 4 * 8}, 8; cvt.rn.f32.s32 %f${32 + i}, %r110;\n")
+            }
+        },
+        .F16 | .F32 => {
+            p.push_str("mov.f32 %f0, 0f3F800000; mov.f32 %f1, 0f00000000;\n")
+            for i in 0..4u64 {
+                let r = 101 + i * 4
+                p.push_str("ld.global.v4.b32 {%r$r, %r${r + 1}, %r${r + 2}, %r${r + 3}}, [%d1+${i * 16}];\n")
+            }
+            for i in 0..16u64 { widen_pair(mut p, 101 + i, 32 + i * 2) }
+        },
+    }
+}
+
+/// dequantize(src, dst, blocks): expands blocks into half floats.
+priv fn emit_dequantize(mut p: std.bytes.Bytes, kind: CudaKind, name: str) {
+    begin_kernel(mut p, name, 3)
+    declare_params(mut p, 3)
+    p.push_str("""
+        mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x; shl.b32 %r0, %r0, 8; add.u32 %r0, %r0, %r1;
+        setp.ge.u32 %p0, %r0, %ra2;
+        @%p0 ret;
+        mul.wide.u32 %d1, %r0, ${kind.block_bytes()}; add.u64 %d1, %d1, %da0;
+        mul.wide.u32 %d2, %r0, 64; add.u64 %d2, %d2, %da1;
+
+        """)
+    load_block(mut p, kind)
+    for i in 32..64u64 { p.push_str("fma.rn.f32 %f$i, %f$i, %f0, %f1;\n") }
+    for i in 0..16u64 { narrow_pair(mut p, 32 + i * 2, 120 + i) }
+    for i in 0..4u64 {
+        let r = 120 + i * 4
+        p.push_str("st.global.v4.b32 [%d2+${i * 16}], {%r$r, %r${r + 1}, %r${r + 2}, %r${r + 3}};\n")
+    }
+    p.push_str("ret;\n}\n")
+}
+
+/// Adds the bias, applies GELU, adds the residual and stores `%f{value}`. `%d{addr}` is the
+/// output address, `%d{bias}` and `%d{residual}` point at the matching elements, `%p60` to
+/// `%p63` say which steps apply, and `guard` limits the store to elements inside the matrix.
+priv fn finish_value(mut p: std.bytes.Bytes, value: u64, addr: u64, bias: u64, residual: u64, guard: str, label: str) {
+    p.push_str("""
+        @!$guard bra done_$label;
+        @%p60 ld.global.f32 %f200, [%d$bias];
+        @%p60 add.f32 %f$value, %f$value, %f200;
+        @!%p61 bra linear_$label;
+        mul.f32 %f201, %f$value, %f$value;
+        fma.rn.f32 %f201, %f201, 0f3D122279, 0f3F4C422A;
+        mul.f32 %f201, %f201, %f$value;
+        mul.f32 %f201, %f201, 0fC038AA3B;
+        ex2.approx.f32 %f201, %f201;
+        add.f32 %f201, %f201, 0f3F800000;
+        rcp.approx.f32 %f201, %f201;
+        mul.f32 %f$value, %f$value, %f201;
+        linear_$label:
+        @%p62 ld.global.f32 %f200, [%d$residual];
+        @%p62 add.f32 %f$value, %f$value, %f200;
+        @%p63 cvt.rn.f16.f32 %h200, %f$value;
+        @%p63 st.global.b16 [%d$addr], %h200;
+        @!%p63 st.global.f32 [%d$addr], %f$value;
+        done_$label:
+
+        """)
+}
+
+priv fn finish_flags(mut p: std.bytes.Bytes, bias: u64, residual: u64, flags: u64) {
+    p.push_str("""
+        setp.ne.u64 %p60, %da$bias, 0;
+        and.b32 %r90, %ra$flags, $OUT_GELU; setp.ne.u32 %p61, %r90, 0;
+        setp.ne.u64 %p62, %da$residual, 0;
+        and.b32 %r90, %ra$flags, $OUT_F16; setp.ne.u32 %p63, %r90, 0;
+
+        """)
+}
+
+/// project(w, w_stride, x, x_stride, out, out_stride, out_next, rows, blocks, bias, residual,
+/// flags, scale, x_step, w_step, out_step): matrix-vector products that read quantized weights
+/// directly. Each warp computes one output. Outputs of one vector lie `out_stride` apart, and
+/// vectors lie `out_next` apart. The grid runs over rows, heads and vectors.
+priv fn emit_project(mut p: std.bytes.Bytes, kind: CudaKind, name: str) {
+    begin_kernel(mut p, name, 16)
+    declare_params(mut p, 16)
+    p.push_str("""
+        mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x; shl.b32 %r0, %r0, 3; shr.u32 %r2, %r1, 5; add.u32 %r0, %r0, %r2;
+        and.b32 %r1, %r1, 31;
+        setp.ge.u32 %p0, %r0, %ra7;
+        @%p0 ret;
+        mov.u32 %r7, %ctaid.y; mov.u32 %r8, %ctaid.z;
+        mul.wide.u32 %d3, %r0, %ra1; add.u64 %d3, %d3, %da0;
+        mul.wide.u32 %d10, %r7, %ra14; add.u64 %d3, %d3, %d10;
+        mul.wide.u32 %d11, %r8, %ra3; add.u64 %d11, %d11, %da2;
+        mul.wide.u32 %d10, %r7, %ra13; add.u64 %d11, %d11, %d10;
+        mov.f32 %f2, 0f00000000;
+        mov.u32 %r4, %r1;
+        rows_loop:
+        setp.ge.u32 %p1, %r4, %ra8;
+        @%p1 bra rows_done;
+        mul.wide.u32 %d1, %r4, ${kind.block_bytes()}; add.u64 %d1, %d1, %d3;
+        mul.wide.u32 %d2, %r4, 64; add.u64 %d2, %d2, %d11;
+
+        """)
+    load_block(mut p, kind)
+    for i in 0..4u64 {
+        let r = 140 + i * 4
+        p.push_str("ld.global.v4.b32 {%r$r, %r${r + 1}, %r${r + 2}, %r${r + 3}}, [%d2+${i * 16}];\n")
+    }
+    for i in 0..16u64 { widen_pair(mut p, 140 + i, 64 + i * 2) }
+    p.push_str("mov.f32 %f3, 0f00000000; mov.f32 %f4, 0f00000000;\n")
+    for i in 0..32u64 { p.push_str("fma.rn.f32 %f3, %f${32 + i}, %f${64 + i}, %f3; add.f32 %f4, %f4, %f${64 + i};\n") }
+    p.push_str("""
+        fma.rn.f32 %f2, %f3, %f0, %f2;
+        fma.rn.f32 %f2, %f4, %f1, %f2;
+        add.u32 %r4, %r4, 32;
+        bra rows_loop;
+        rows_done:
+
+        """)
+    for step in [16u64, 8, 4, 2, 1] {
+        p.push_str("mov.b32 %r5, %f2; shfl.sync.bfly.b32 %r6, %r5, $step, 31, -1; mov.b32 %f5, %r6; add.f32 %f2, %f2, %f5;\n")
+    }
+    finish_flags(mut p, 9, 10, 11)
+    p.push_str("""
+        mov.b32 %f210, %ra12; mul.f32 %f2, %f2, %f210;
+        setp.eq.u32 %p2, %r1, 0;
+        mul.wide.u32 %d4, %r0, 4; add.u64 %d5, %d4, %da9; add.u64 %d6, %d4, %da10;
+        mul.wide.u32 %d10, %r8, %ra6; add.u64 %d6, %d6, %d10;
+        mul.wide.u32 %d7, %r0, %ra5; add.u64 %d7, %d7, %da4; add.u64 %d7, %d7, %d10;
+        mul.wide.u32 %d10, %r7, %ra15; add.u64 %d7, %d7, %d10;
+
+        """)
+    finish_value(mut p, 2, 7, 5, 6, "%p2", "row")
+    p.push_str("ret;\n}\n")
+}
+
+/// multiply(x, x_stride, w, w_stride, out, out_stride, n, m, k, bias, residual, flags, scale,
+/// x_step, w_step, out_step): out[n][m] is the dot product of row n of x and row m of w. The
+/// steps move every pointer to the next attention head, and all strides count bytes. Tensor
+/// cores do the work: a warp holds a 32 by 32 piece of the 128 by 128 tile.
+priv fn emit_multiply(mut p: std.bytes.Bytes) {
+    p.push_str(".shared .align 16 .b8 tile_x[8192];\n.shared .align 16 .b8 tile_w[8192];\n")
+    begin_kernel(mut p, "multiply", 16)
+    declare_params(mut p, 16)
+    p.push_str("""
+        mov.u32 %r0, %tid.x; shr.u32 %r1, %r0, 2; and.b32 %r2, %r0, 3;
+        mov.u32 %r3, %ctaid.x; shl.b32 %r3, %r3, 7; mov.u32 %r4, %ctaid.y; shl.b32 %r4, %r4, 7; mov.u32 %r5, %ctaid.z;
+        add.u32 %r6, %r4, %r1; add.u32 %r7, %r3, %r1;
+        mul.wide.u32 %d10, %r5, %ra13; add.u64 %d1, %da0, %d10;
+        mul.wide.u32 %d10, %r5, %ra14; add.u64 %d2, %da2, %d10;
+        mul.wide.u32 %d10, %r5, %ra15; add.u64 %d3, %da4, %d10;
+        shl.b32 %r8, %r2, 4; cvt.u64.u32 %d11, %r8;
+        mul.wide.u32 %d10, %r6, %ra1; add.u64 %d1, %d1, %d10; add.u64 %d1, %d1, %d11;
+        mul.wide.u32 %d10, %r7, %ra3; add.u64 %d2, %d2, %d10; add.u64 %d2, %d2, %d11;
+        setp.lt.u32 %p1, %r6, %ra6; setp.lt.u32 %p2, %r7, %ra7;
+        shl.b32 %r9, %r0, 4; mov.u32 %r10, tile_x; mov.u32 %r11, tile_w;
+        add.u32 %r12, %r10, %r9; add.u32 %r13, %r11, %r9;
+        shr.u32 %r14, %r0, 5; and.b32 %r14, %r14, 3; shr.u32 %r15, %r0, 7;
+        shl.b32 %r14, %r14, 5; shl.b32 %r15, %r15, 5;
+        and.b32 %r16, %r0, 31; shr.u32 %r17, %r16, 2;
+        add.u32 %r18, %r14, %r17; shl.b32 %r18, %r18, 6; add.u32 %r18, %r18, %r8; add.u32 %r18, %r18, %r10;
+        add.u32 %r19, %r15, %r17; shl.b32 %r19, %r19, 6; add.u32 %r19, %r19, %r8; add.u32 %r19, %r19, %r11;
+        shl.b32 %r20, %r2, 3;
+        mov.u32 %r21, 0;
+
+        """)
+    for c in 0..32u64 { p.push_str("mov.f32 %f$c, 0f00000000;\n") }
+    let fetch = """
+        setp.lt.u32 %p3, %r20, %ra8; and.pred %p4, %p3, %p1; and.pred %p5, %p3, %p2;
+        mov.b32 %r30, 0; mov.b32 %r31, 0; mov.b32 %r32, 0; mov.b32 %r33, 0;
+        mov.b32 %r34, 0; mov.b32 %r35, 0; mov.b32 %r36, 0; mov.b32 %r37, 0;
+        @%p4 ld.global.v4.b32 {%r30, %r31, %r32, %r33}, [%d1];
+        @%p5 ld.global.v4.b32 {%r34, %r35, %r36, %r37}, [%d2];
+        add.u64 %d1, %d1, 64; add.u64 %d2, %d2, 64; add.u32 %r20, %r20, 32;
+
+        """
+    p.push_str(fetch)
+    p.push_str("""
+        depth_loop:
+        bar.sync 0;
+        st.shared.v4.b32 [%r12], {%r30, %r31, %r32, %r33};
+        st.shared.v4.b32 [%r13], {%r34, %r35, %r36, %r37};
+        bar.sync 0;
+
+        """)
+    for i in 0..4u64 {
+        let a = 40 + i * 4
+        let b = 60 + i * 4
+        p.push_str("ld.shared.v4.b32 {%r$a, %r${a + 1}, %r${a + 2}, %r${a + 3}}, [%r18+${i * 512}];\n")
+        p.push_str("ld.shared.v4.b32 {%r$b, %r${b + 1}, %r${b + 2}, %r${b + 3}}, [%r19+${i * 512}];\n")
+    }
+    p.push_str(fetch)
+    for s in 0..4u64 {
+        for i in 0..2u64 {
+            for j in 0..4u64 {
+                let c = i * 16 + j * 4
+                let acc = "{%f$c, %f${c + 1}, %f${c + 2}, %f${c + 3}}"
+                let a = 40 + i * 8 + s
+                p.push_str("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 $acc, {%r$a, %r${a + 4}}, {%r${60 + j * 4 + s}}, $acc;\n")
+            }
+        }
+    }
+    p.push_str("""
+        add.u32 %r21, %r21, 32;
+        setp.lt.u32 %p6, %r21, %ra8;
+        @%p6 bra depth_loop;
+        mov.b32 %f210, %ra12;
+
+        """)
+    finish_flags(mut p, 9, 10, 11)
+    p.push_str("""
+        and.b32 %r90, %ra11, $BIAS_BY_ROW; setp.ne.u32 %p7, %r90, 0;
+        mov.u32 %r22, 4;
+        @%p63 mov.u32 %r22, 2;
+
+        """)
+    for i in 0..2u64 {
+        for half in 0..2u64 {
+            let row = i * 16 + half * 8
+            p.push_str("""
+                add.u32 %r23, %r4, %r14; add.u32 %r23, %r23, %r17; add.u32 %r23, %r23, $row;
+                setp.lt.u32 %p8, %r23, %ra6;
+                mul.wide.u32 %d12, %r23, %ra5; add.u64 %d13, %d12, %d3; add.u64 %d14, %d12, %da10;
+
+                """)
+            for j in 0..4u64 {
+                for odd in 0..2u64 {
+                    let c = i * 16 + j * 4 + half * 2 + odd
+                    p.push_str("""
+                        add.u32 %r24, %r3, %r15; shl.b32 %r25, %r2, 1; add.u32 %r24, %r24, %r25; add.u32 %r24, %r24, ${j * 8 + odd};
+                        setp.lt.u32 %p9, %r24, %ra7; and.pred %p10, %p8, %p9;
+                        mul.wide.u32 %d15, %r24, %r22; add.u64 %d16, %d13, %d15;
+                        mul.wide.u32 %d17, %r24, 4; add.u64 %d18, %d14, %d17;
+                        selp.b32 %r26, %r23, %r24, %p7; mul.wide.u32 %d19, %r26, 4; add.u64 %d19, %d19, %da9;
+                        mul.f32 %f$c, %f$c, %f210;
+
+                        """)
+                    finish_value(mut p, c, 16, 19, 18, "%p10", "c$c")
+                }
+            }
+        }
+    }
+    p.push_str("ret;\n}\n")
+}
+
+/// Joins one value per lane with `op`, leaving the result in every lane.
+priv fn reduce(mut p: std.bytes.Bytes, value: u64, op: str) {
+    for step in [16u64, 8, 4, 2, 1] {
+        p.push_str("mov.b32 %r5, %f$value; shfl.sync.bfly.b32 %r6, %r5, $step, 31, -1; mov.b32 %f5, %r6; $op.f32 %f$value, %f$value, %f5;\n")
+    }
+}
+
+priv fn begin_pass(mut p: std.bytes.Bytes, pass: str, count: str) {
+    p.push_str("mov.u32 %r4, %r1;\npass_$pass:\nsetp.ge.u32 %p1, %r4, $count;\n@%p1 bra end_$pass;\n")
+}
+
+priv fn end_pass(mut p: std.bytes.Bytes, pass: str) {
+    p.push_str("add.u32 %r4, %r4, 32;\nbra pass_$pass;\nend_$pass:\n")
+}
+
+/// softmax(scores, stride, rows, length, causal_rows, past): normalizes rows of half floats in
+/// place. With `causal_rows` set, row r of each head sees `past + 1 + r` entries. The tail up to
+/// the next multiple of 32 becomes zero, because `project` reads whole blocks.
+priv fn emit_softmax(mut p: std.bytes.Bytes) {
+    begin_kernel(mut p, "softmax", 6)
+    declare_params(mut p, 6)
+    p.push_str("""
+        mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x; shl.b32 %r0, %r0, 3; shr.u32 %r2, %r1, 5; add.u32 %r0, %r0, %r2;
+        and.b32 %r1, %r1, 31;
+        setp.ge.u32 %p0, %r0, %ra2;
+        @%p0 ret;
+        mul.wide.u32 %d3, %r0, %ra1; add.u64 %d3, %d3, %da0;
+        mov.u32 %r7, %ra3;
+        setp.eq.u32 %p2, %ra4, 0;
+        @%p2 bra seen;
+        rem.u32 %r7, %r0, %ra4; add.u32 %r7, %r7, %ra5; add.u32 %r7, %r7, 1;
+        seen:
+        add.u32 %r8, %ra3, 31; shr.u32 %r8, %r8, 5; shl.b32 %r8, %r8, 2;
+        mov.f32 %f2, 0fFF800000; mov.f32 %f3, 0f00000000;
+
+        """)
+    for pass in ["peak", "sum", "write"] {
+        begin_pass(mut p, pass, "%r8")
+        p.push_str("mul.wide.u32 %d1, %r4, 16; add.u64 %d1, %d1, %d3; shl.b32 %r9, %r4, 3;\n")
+        p.push_str("ld.global.v4.b32 {%r10, %r11, %r12, %r13}, [%d1];\n")
+        for i in 0..4u64 { widen_pair(mut p, 10 + i, 16 + i * 2) }
+        for i in 0..8u64 {
+            let v = 16 + i
+            p.push_str("add.u32 %r14, %r9, $i; setp.lt.u32 %p3, %r14, %r7;\n")
+            if pass == "peak" {
+                p.push_str("@%p3 max.f32 %f2, %f2, %f$v;\n")
+            } else {
+                p.push_str("sub.f32 %f$v, %f$v, %f2; mul.f32 %f$v, %f$v, 0f3FB8AA3B; ex2.approx.f32 %f$v, %f$v; selp.f32 %f$v, %f$v, 0f00000000, %p3;\n")
+                p.push_str(if pass == "sum" { "add.f32 %f3, %f3, %f$v;\n" } else { "mul.f32 %f$v, %f$v, %f4;\n" })
+            }
+        }
+        if pass == "write" {
+            for i in 0..4u64 { narrow_pair(mut p, 16 + i * 2, 10 + i) }
+            p.push_str("st.global.v4.b32 [%d1], {%r10, %r11, %r12, %r13};\n")
+        }
+        end_pass(mut p, pass)
+        if pass == "peak" { reduce(mut p, 2, "max") }
+        if pass == "sum" {
+            reduce(mut p, 3, "add")
+            p.push_str("rcp.approx.f32 %f4, %f3;\n")
+        }
+    }
+    p.push_str("ret;\n}\n")
+}
+
+/// normalize(x, scale, bias, out, rows, width): layer normalization from floats to half floats.
+priv fn emit_normalize(mut p: std.bytes.Bytes) {
+    begin_kernel(mut p, "normalize", 6)
+    declare_params(mut p, 6)
+    p.push_str("""
+        mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x; shl.b32 %r0, %r0, 3; shr.u32 %r2, %r1, 5; add.u32 %r0, %r0, %r2;
+        and.b32 %r1, %r1, 31;
+        setp.ge.u32 %p0, %r0, %ra4;
+        @%p0 ret;
+        shl.b32 %r3, %ra5, 2; mul.wide.u32 %d3, %r0, %r3; add.u64 %d4, %d3, %da0;
+        shr.u64 %d3, %d3, 1; add.u64 %d5, %d3, %da3;
+        shr.u32 %r8, %ra5, 2;
+        cvt.rn.f32.u32 %f6, %ra5; rcp.approx.f32 %f6, %f6;
+        mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000;
+
+        """)
+    for pass in ["mean", "spread", "write"] {
+        begin_pass(mut p, pass, "%r8")
+        p.push_str("mul.wide.u32 %d1, %r4, 16; add.u64 %d2, %d1, %d4; ld.global.v4.f32 {%f10, %f11, %f12, %f13}, [%d2];\n")
+        if pass == "mean" {
+            for i in 10..14u64 { p.push_str("add.f32 %f2, %f2, %f$i;\n") }
+        } else {
+            for i in 10..14u64 { p.push_str("sub.f32 %f$i, %f$i, %f2;\n") }
+        }
+        if pass == "spread" { for i in 10..14u64 { p.push_str("fma.rn.f32 %f3, %f$i, %f$i, %f3;\n") } }
+        if pass == "write" {
+            p.push_str("add.u64 %d6, %d1, %da1; ld.global.v4.f32 {%f20, %f21, %f22, %f23}, [%d6];\n")
+            p.push_str("add.u64 %d7, %d1, %da2; ld.global.v4.f32 {%f30, %f31, %f32, %f33}, [%d7];\n")
+            for i in 0..4u64 { p.push_str("mul.f32 %f${10 + i}, %f${10 + i}, %f3; fma.rn.f32 %f${10 + i}, %f${10 + i}, %f${20 + i}, %f${30 + i};\n") }
+            narrow_pair(mut p, 10, 10)
+            narrow_pair(mut p, 12, 11)
+            p.push_str("shr.u64 %d1, %d1, 1; add.u64 %d8, %d1, %d5; st.global.v2.b32 [%d8], {%r10, %r11};\n")
+        }
+        end_pass(mut p, pass)
+        if pass == "mean" {
+            reduce(mut p, 2, "add")
+            p.push_str("mul.f32 %f2, %f2, %f6;\n")
+        }
+        if pass == "spread" {
+            reduce(mut p, 3, "add")
+            p.push_str("fma.rn.f32 %f3, %f3, %f6, 0f3727C5AC; rsqrt.approx.f32 %f3, %f3;\n")
+        }
+    }
+    p.push_str("ret;\n}\n")
+}
+
+/// The whole module as PTX source.
+pub fn whisper_ptx() -> str {
+    let p = std.bytes.Bytes.with_capacity(262144)
+    p.push_str(PTX_HEADER)
+    emit_dequantize(mut p, .Q5, "dequantize_q5")
+    emit_dequantize(mut p, .Q8, "dequantize_q8")
+    emit_project(mut p, .Q5, "project_q5")
+    emit_project(mut p, .Q8, "project_q8")
+    emit_project(mut p, .F16, "project_f16")
+    emit_multiply(mut p)
+    emit_softmax(mut p)
+    emit_normalize(mut p)
+    p.to_str() ?? ""
+}

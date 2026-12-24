@@ -1,0 +1,407 @@
+/// The speech engine as the app sees it: a worker thread that loads models and transcribes.
+namespace murmur
+
+/// What the worker needs. It cannot read the environment, because that is not safe across threads.
+pub bundle SpeechPlatform = { SpeechHost, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net }
+
+/// What the worker reports. `gpu` is an index into the last `Gpus` list, or -1 for the CPU.
+pub enum SpeechEvent {
+    Gpus { list: Vec<Gpu> }
+    Loaded { request: i32, ms: i32, gpu: i32 }
+    LoadFailed { request: i32 }
+    Text { job: i32, ms: i32, text: str }
+    RunFailed { job: i32, ms: i32 }
+}
+
+/// A model and where it should run. `gpu` is a PCI address, `auto` or `cpu`.
+pub struct SpeechModel { pub path: str, pub engine: i32, pub gpu: str }
+
+priv linear struct SpeechRun { pcm: Vec<f32>, prompt: str, lang: str, job: i32, abort: AbortFlag }
+
+/// How the worker answers. It travels as the first job, because threads cannot share it.
+priv linear struct SpeechPort {
+    told: std.sync.Sink<SpeechEvent>
+    bell: std.os.Fd
+    closing: AbortFlag
+    verbose: bool
+}
+
+pub linear enum SpeechJob {
+    Attach { port: SpeechPort }
+    Load { model: SpeechModel, request: i32 }
+    Run { run: SpeechRun }
+    Unload
+}
+
+/// The app's side of the engine.
+pub linear struct Speech {
+    jobs: std.sync.Channel<SpeechJob>
+    told: std.sync.Channel<SpeechEvent>
+    /// Readable while events wait.
+    news: std.os.Fd
+    /// Stops the newest run.
+    abort: AbortFlag
+    /// Stops the warm-up when the app closes.
+    closing: AbortFlag
+    request: i32
+}
+
+/// Parakeet needs an engine of its own, which does not exist yet.
+pub fn Speech.parakeet_ok() -> bool { false }
+
+/// Opens the engine. Nothing runs until a task runs `run_speech_worker`.
+pub fn Speech.start(verbose: bool) -> Speech needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (news, bell) = std.sys.Unix.pair_nonblocking()?
+    let told = std.sync.Channel.new<SpeechEvent>(0)
+    let closing = AbortFlag.new()
+    let port = SpeechPort { told: told.sink(), bell: move bell, closing: closing.share(), verbose }
+    let s = Speech {
+        jobs: std.sync.Channel.new<SpeechJob>(0),
+        told: move told,
+        news: move news,
+        abort: AbortFlag.new(),
+        closing: move closing,
+        request: 0,
+    }
+    let _ = s.send(.Attach { port: move port })
+    s
+}
+
+/// The receiver to fork `run_speech_worker` with. Release it once that task has ended, which `close` makes it do.
+pub fn Speech.jobs(s: Speech) -> std.sync.Receiver<SpeechJob> {
+    std.sync.Channel.with_receiver(s.jobs) { r => r.share() }
+}
+
+/// The descriptor to poll for reading. It wakes the main loop when an event arrives.
+pub fn Speech.fd(s: Speech) -> i32 { s.news.borrow().raw_fd() }
+
+/// Takes every event that has arrived.
+pub fn Speech.poll_events(mut s: Speech) -> Vec<SpeechEvent> needs { std.sys.Net } {
+    let rings = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(s.news, mut rings) ?? 0
+    let out: Vec<SpeechEvent> = []
+    while s.told.try_recv() is .Ok(event) { out.push(move event) }
+    out
+}
+
+/// Request ids stay positive, so the app can use zero for no request.
+pub fn next_request(id: i32) -> i32 { if id == std.i32.MAX { 1 } else { id + 1 } }
+
+priv fn Speech.send(mut s: Speech, move job: SpeechJob) -> bool needs { std.sys.Net } {
+    match s.jobs.try_send(move job) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_speech_job(move item)
+            false
+        },
+    }
+}
+
+/// Asks for a model and answers the request id its events carry. A newer request replaces one still waiting.
+pub fn Speech.load(mut s: Speech, path: str, engine: i32, gpu_pref: str) -> i32 needs { std.sys.Net } {
+    s.request = next_request(s.request)
+    let request = s.request
+    let _ = s.send(.Load { model: SpeechModel { path: path.clone(), engine, gpu: gpu_pref.clone() }, request })
+    request
+}
+
+/// Transcribes a copy of `pcm` with the model from the last `load`. It stops an earlier run.
+pub fn Speech.run(mut s: Speech, pcm: [f32], prompt: str, lang: str, job: i32) -> bool needs { std.sys.Net } {
+    s.cancel()
+    let before = std.mem.replace(mut s.abort, AbortFlag.new())
+    before.close()
+    let abort = s.abort.share()
+    s.send(.Run { run: SpeechRun { pcm: pcm.to_vec(), prompt: prompt.clone(), lang: lang.clone(), job, abort: move abort } })
+}
+
+/// Stops the newest run, even when the worker has not reached it. The run still reports `RunFailed`.
+pub fn Speech.cancel(s: Speech) { s.abort.set(true) }
+
+/// Frees the model. The next run loads it again.
+pub fn Speech.unload(mut s: Speech) needs { std.sys.Net } { let _ = s.send(.Unload) }
+
+/// Stops all work and ends the worker.
+pub fn Speech.close(move s: Speech) needs { std.sys.Net } {
+    s.cancel()
+    s.closing.set(true)
+    let Speech { jobs, told, news, abort, closing, .. } = move s
+    std.sync.Channel.close_drain(move jobs) { move job => drop_speech_job(move job) }
+    std.sync.Channel.release(move told)
+    std.sys.Net.close(move news) ?? ()
+    abort.close()
+    closing.close()
+}
+
+priv fn SpeechPort.release(move p: SpeechPort) needs { std.sys.Net } {
+    let SpeechPort { told, bell, closing, .. } = move p
+    std.sync.Sink.release(move told)
+    std.sys.Net.close(move bell) ?? ()
+    closing.close()
+}
+
+priv fn SpeechPort.tell(p: SpeechPort, move event: SpeechEvent) needs { std.sys.Net } {
+    let _ = p.told.try_send(move event)
+    std.sys.Net.send(p.bell, [1u8]) ?? ()
+}
+
+priv fn drop_run(move run: SpeechRun) {
+    let SpeechRun { abort, .. } = move run
+    abort.close()
+}
+
+priv fn drop_speech_job(move job: SpeechJob) needs { std.sys.Net } {
+    match move job {
+        .Attach { port } => port.release(),
+        .Run { run } => drop_run(move run),
+        .Load { .. } | .Unload => (),
+    }
+}
+
+/// Video memory a model of `bytes` needs, with room for the caches and buffers.
+pub fn memory_needed(bytes: u64) -> u64 { bytes + bytes / 2 + 268435456 }
+
+/// The card with the most free memory among those `preference` allows, or `.None` for the CPU.
+/// `cards` pairs each PCI address with its free bytes.
+pub fn pick_gpu(preference: str, need: u64, cards: [(str, u64)]) -> Option<u64> {
+    if preference == "cpu" { return .None }
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..cards.len() {
+        if preference != "auto" && preference != cards[i].0 { continue }
+        if cards[i].1 >= need && cards[i].1 > most {
+            best = .Some(i)
+            most = cards[i].1
+        }
+    }
+    best
+}
+
+pub fn SpeechError.message(e: SpeechError) -> str {
+    match e {
+        .Malformed { what } => what.clone(),
+        .Device { call, code } => "$call failed with code $code",
+        .Cancelled => "cancelled",
+    }
+}
+
+/// The requests waiting for the worker. A newer one replaces an older one of its kind.
+priv linear struct SpeechTodo { load: Option<(SpeechModel, i32)>, run: Option<SpeechRun>, unload: bool }
+
+/// What the worker keeps between jobs.
+priv linear struct SpeechWorker {
+    cuda: Option<CudaApi>
+    cards: Vec<CudaCard>
+    /// The model from the last load request, and that request.
+    wanted: Option<(SpeechModel, i32)>
+    loaded: Option<SpeechModel>
+    whisper: Option<Whisper>
+    gpu: i32
+}
+
+priv fn SpeechTodo.add(mut t: SpeechTodo, move job: SpeechJob) needs { std.sys.Net } {
+    match move job {
+        .Load { model, request } => t.load = .Some((move model, request)),
+        .Run { run } => {
+            let before = std.mem.replace(mut t.run, .Some(move run))
+            if move before is .Some(old) { drop_run(move old) }
+        },
+        .Unload => t.unload = true,
+        .Attach { port } => port.release(),
+    }
+}
+
+priv fn since(start: u64) -> i32 needs { std.sys.Clock } { ((std.sys.Clock.now() - start) / 1000000).to_i32() }
+
+/// Loads and transcribes until the app closes its side.
+pub fn run_speech_worker(jobs: std.sync.Receiver<SpeechJob>) needs { SpeechPlatform } {
+    let got = try jobs.recv()
+    match move got {
+        .Ok(first) => match move first {
+            .Attach { port } => {
+                serve_speech(jobs, port)
+                port.release()
+            },
+            other => drop_speech_job(move other),
+        },
+        .Err(_) => (),
+    }
+}
+
+priv fn serve_speech(jobs: std.sync.Receiver<SpeechJob>, port: SpeechPort) needs { SpeechPlatform } {
+    let cuda = CudaApi.open()
+    let cards: Vec<CudaCard> = if cuda is .Some(api) { api.cards() } else { [] }
+    if cuda.is_none() { log("no CUDA driver, speech runs on the CPU") }
+    let list: Vec<Gpu> = []
+    for c in cards {
+        if port.verbose { log("found ${c.name} at ${c.id}") }
+        list.push(Gpu { id: c.id.clone(), name: c.name.clone() })
+    }
+    port.tell(.Gpus { list: move list })
+    let w = SpeechWorker { cuda, cards: move cards, wanted: .None, loaded: .None, whisper: .None, gpu: -1 }
+    loop {
+        let got = try jobs.recv()
+        let .Ok(first) = move got else { break }
+        let todo = SpeechTodo { load: .None, run: .None, unload: false }
+        todo.add(move first)
+        while jobs.try_recv() is .Ok(job) { todo.add(move job) }
+        w.work(port, move todo)
+    }
+    let SpeechWorker { whisper, cuda: driver, .. } = move w
+    if move whisper is .Some(last) { last.close() }
+    if driver is .Some(api) { api.close() }
+    if port.verbose { log("speech worker ends") }
+}
+
+priv fn SpeechWorker.work(mut w: SpeechWorker, port: SpeechPort, move todo: SpeechTodo) needs { SpeechPlatform } {
+    let SpeechTodo { load, run, unload } = move todo
+    let asked = load.is_some()
+    if asked { w.wanted = move load }
+    match move run {
+        .Some(r) => {
+            if w.prepare(port, asked) { w.transcribe(port, r) }
+            drop_run(move r)
+        },
+        .None => if asked { let _ = w.prepare(port, asked) } else if unload { w.unload() },
+    }
+}
+
+/// Makes the wanted model the loaded one and reports it. Answers false when that fails.
+priv fn SpeechWorker.prepare(mut w: SpeechWorker, port: SpeechPort, asked: bool) -> bool needs { SpeechPlatform } {
+    let start = std.sys.Clock.now()
+    let .Some((model, request)) = w.wanted.clone() else {
+        log("cannot transcribe: no model was chosen")
+        port.tell(.LoadFailed { request: 0 })
+        return false
+    }
+    let fresh = !w.holds(model)
+    if fresh {
+        w.unload()
+        if !w.load(port, model) {
+            port.tell(.LoadFailed { request })
+            return false
+        }
+        w.warm_up(port.closing)
+    }
+    if asked || fresh { port.tell(.Loaded { request, ms: since(start), gpu: w.gpu }) }
+    true
+}
+
+priv fn SpeechWorker.holds(w: SpeechWorker, model: SpeechModel) -> bool {
+    if w.loaded is .Some(have) { have.path == model.path && have.gpu == model.gpu && have.engine == model.engine } else { false }
+}
+
+priv fn SpeechWorker.unload(mut w: SpeechWorker) needs { SpeechPlatform } {
+    w.loaded = .None
+    let before = std.mem.replace(mut w.whisper, .None)
+    if move before is .Some(old) {
+        old.close()
+        log("model unloaded")
+    }
+}
+
+/// The card to load `bytes` of model on, or `.None` for the CPU.
+priv fn SpeechWorker.place(w: SpeechWorker, port: SpeechPort, preference: str, bytes: u64) -> Option<u64> needs { SpeechPlatform } {
+    if preference == "cpu" { return .None }
+    let free: Vec<(str, u64)> = []
+    if w.cuda is .Some(api) {
+        for c in w.cards {
+            let have = api.free_memory(c)
+            if port.verbose { log("${c.name} at ${c.id} has ${have / 1048576} MiB free") }
+            free.push((c.id.clone(), have))
+        }
+    }
+    let best = pick_gpu(preference, memory_needed(bytes), free)
+    if best.is_none() && preference != "auto" { log("selected GPU unavailable or low on memory, using CPU") }
+    best
+}
+
+priv fn SpeechWorker.load(mut w: SpeechWorker, port: SpeechPort, model: SpeechModel) -> bool needs { SpeechPlatform } {
+    if model.engine != ENGINE_WHISPER {
+        log("loading failed: Parakeet models are not supported")
+        return false
+    }
+    let start = std.sys.Clock.now()
+    let mapped = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model.path))
+    let map = match move mapped {
+        .Ok(m) => move m,
+        .Err(err) => {
+            log("loading ${model.path} failed: ${err.kind.message()}")
+            return false
+        },
+    }
+    let place = w.place(port, model.gpu, map.view_of().len())
+    let on = if place is .Some(i) { w.cards[i].name.clone() } else { "CPU" }
+    log("loading ${model.path} on $on")
+    let opened = try Whisper.open(move map, w.cuda, if place is .Some(i) { .Some(w.cards[i].clone()) } else { .None })
+    match move opened {
+        .Ok(whisper) => {
+            w.gpu = if whisper.on_gpu() { (place ?? 0).to_i32() } else { -1 }
+            w.keep(move whisper)
+            w.loaded = .Some(model.clone())
+            log("model ready in ${since(start)} ms")
+            true
+        },
+        .Err(err) => {
+            log("loading failed: ${err.message()}")
+            false
+        },
+    }
+}
+
+/// Three seconds of a pulsing hum. It reaches the decoder paths that silence skips.
+priv fn hum() -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(3 * SAMPLE_RATE)
+    for i in 0..3 * SAMPLE_RATE {
+        let at = i.to_f64() / SAMPLE_RATE.to_f64()
+        out.push((0.1 * std.f64.sin(at * 880.0) * std.f64.sin(at * 2300.0) * (1.0 + std.f64.sin(at * 25.0))).to_f32())
+    }
+    out
+}
+
+/// Stores `whisper` as the loaded model and closes the one it replaces.
+priv fn SpeechWorker.keep(mut w: SpeechWorker, move whisper: Whisper) needs { SpeechPlatform } {
+    let before = std.mem.replace(mut w.whisper, .Some(move whisper))
+    if move before is .Some(old) { old.close() }
+}
+
+/// Runs the loaded model, or answers `.None` without one.
+priv fn SpeechWorker.hear(mut w: SpeechWorker, pcm: [f32], prompt: str, lang: str, abort: AbortFlag) -> Option<std.Result<str, SpeechError>> needs { SpeechPlatform } {
+    let taken = std.mem.replace(mut w.whisper, .None)
+    let .Some(whisper) = move taken else { return .None }
+    let said = try whisper.transcribe(pcm, prompt, lang, abort)
+    w.keep(move whisper)
+    .Some(move said)
+}
+
+/// The driver finishes setting up kernels on their first launch. The CPU has nothing to set up.
+priv fn SpeechWorker.warm_up(mut w: SpeechWorker, closing: AbortFlag) needs { SpeechPlatform } {
+    if w.gpu < 0 { return }
+    let start = std.sys.Clock.now()
+    if w.hear(hum(), "Murmur.", "en", closing) is .Some(ran) {
+        if ran is .Err(err) { log("warm-up failed: ${err.message()}") } else { log("engine warm in ${since(start)} ms") }
+    }
+}
+
+priv fn SpeechWorker.transcribe(mut w: SpeechWorker, port: SpeechPort, run: SpeechRun) needs { SpeechPlatform } {
+    let start = std.sys.Clock.now()
+    let tenths = run.pcm.len() * 10 / SAMPLE_RATE
+    let length = "${tenths / 10}.${tenths % 10} s"
+    if port.verbose { log("transcription ${run.job} starts on $length of audio") }
+    let device_lost = false
+    let heard = w.hear(run.pcm, run.prompt, run.lang, run.abort)
+    if move heard is .Some(ran) {
+        let ms = since(start)
+        match move ran {
+            .Ok(text) => {
+                log("transcribed $length of audio in $ms ms")
+                port.tell(.Text { job: run.job, ms, text: move text })
+            },
+            .Err(err) => {
+                device_lost = err is .Device { .. }
+                log("transcription failed after $ms ms: ${err.message()}")
+                port.tell(.RunFailed { job: run.job, ms })
+            },
+        }
+    }
+    if device_lost { w.unload() }
+}

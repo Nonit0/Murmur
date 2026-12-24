@@ -1,7 +1,7 @@
 /// Murmur: hold a key, speak, and the text appears at the cursor. Written in Blood.
 namespace murmur
 
-priv const T_WAKE: u64 = 0
+priv const T_SPEECH: u64 = 0
 priv const T_WAYLAND: u64 = 1
 priv const T_BUS: u64 = 3
 priv const T_SIGNAL: u64 = 4
@@ -129,12 +129,16 @@ priv fn serve(move a: App, watcher: std.sys.SignalWatcher) needs { Platform } fa
         let worker = fork { run_fetch_worker(jobs_rx, done_tx) }
         let audio_jobs = a.mic_jobs()
         let listener = fork { run_audio_worker(audio_jobs) }
+        let speech_jobs = a.speech_jobs()
+        let speaker = fork { run_speech_worker(speech_jobs) }
         if a.need_model() { a.load_engine() }
         a.tell_tray()
         let result = try run_loop(mut a, watcher, control, hypr)
         a.finish()
         std.tasks.Task.join_ok(move worker)
         std.tasks.Task.join_ok(move listener)
+        std.tasks.Task.join_ok(move speaker)
+        std.sync.Receiver.release(move speech_jobs)
         std.sync.Receiver.release(move audio_jobs)
         std.sync.Sink.release(move done_tx)
         std.sync.Channel.close_drain(move jobs_rx) { move job => drop_fetch_job(move job) }
@@ -197,8 +201,8 @@ priv fn sync_tray_poll(
 priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd, hypr: Option<std.os.Fd>) needs { Platform } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     let read = std.sys.Interest.of(.Readable)
-    let wake_fd = Host.fd(0)
-    if wake_fd >= 0 { std.sys.Poll.register(mut p, wake_fd, std.sys.Token { raw: T_WAKE }, read)? }
+    let speech_fd = a.speech_fd()
+    if speech_fd >= 0 { std.sys.Poll.register(mut p, speech_fd, std.sys.Token { raw: T_SPEECH }, read)? }
     let way_fd = a.way_fd()
     if way_fd >= 0 { std.sys.Poll.register(mut p, way_fd, std.sys.Token { raw: T_WAYLAND }, read)? }
     let bus_fd = a.tray_fd()
@@ -210,12 +214,12 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     let clip_write_fds: Vec<i32> = []
 
     let ready: Vec<std.sys.PollEvent> = []
-    let event: Vec<i32> = [0, 0, 0, 0, 0]
     let text = std.bytes.Bytes.new()
     let before = now_ms()
     while !a.quit {
         a.pump_way(now_ms())
         if a.quit { break }
+        a.pump_speech()
         sync_tray_poll(mut p, mut bus_fd, mut a)?
         if a.quit { break }
         sync_clip_poll(mut p, mut clip_fd, mut clip_write_fds, mut a)?
@@ -227,17 +231,14 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
             let want = if a.way_has_writes() { read.with(.Writable) } else { read }
             std.sys.Poll.modify(mut p, way_fd, std.sys.Token { raw: T_WAYLAND }, want)?
         }
-        let host = Host.pump_begin()
         let wait = a.patience(now_ms())
-        let ns: Option<u64> = if host >= 0 && (wait is .None || (wait ?? 0.0) > host.to_f64()) {
-            .Some(host.to_u64() * 1000000)
-        } else if wait is .Some(ms) { .Some((ms * 1000000.0).to_u64()) } else { .None }
+        let ns: Option<u64> = if wait is .Some(ms) { .Some((ms * 1000000.0).to_u64()) } else { .None }
         ready.clear()
         let _ = std.sys.Poll.wait(mut p, mut ready, ns)?
-        Host.pump_end()
         a.pump_way(now_ms())
         for r in ready.clone() {
             match r.token.raw {
+                T_SPEECH => a.pump_speech(),
                 T_SIGNAL => {
                     while std.sys.Signals.try_recv(watcher)? is .Some(_) { a.quit = true }
                 },
@@ -261,7 +262,6 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
                 _ => (),
             }
         }
-        while Host.poll(mut event) == 1 { a.on_event(event) }
         let now = now_ms()
         a.tick(now, now - before)
         before = now
@@ -270,6 +270,7 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     if clip_fd >= 0 { std.sys.Poll.deregister(mut p, clip_fd) ?? () }
     if bus_fd >= 0 { std.sys.Poll.deregister(mut p, bus_fd) ?? () }
     if way_fd >= 0 { std.sys.Poll.deregister(mut p, way_fd) ?? () }
+    if speech_fd >= 0 { std.sys.Poll.deregister(mut p, speech_fd) ?? () }
     std.sys.Poll.close(mut p)?
 }
 
@@ -290,14 +291,22 @@ priv fn background(move paths: Paths) -> u8 needs { Platform } {
 }
 
 priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { Platform } {
-    if Host.events_init() != 1 { return 1u8 }
     let .Some(way) = Wayland.open() else { return 1u8 }
+    let verbose = std.sys.Env.var("MURMUR_DEBUG").is_some()
+    let speech_res = try Speech.start(verbose)
+    let speech = match move speech_res {
+        .Ok(s) => s,
+        .Err(err) => {
+            way.close()
+            log("stopped: ${err.kind.message()} ${err.path}")
+            return 1u8
+        },
+    }
     try {
-        let a = App.start(move paths, move way)?
+        let a = App.start(move paths, move way, move speech)?
         let icon = a.tray_icon(64)
         if !a.start_tray(icon.px, 64) { log("no tray icon, use `murmur show` to open the window") }
         if a.register_shortcuts() { a.bind() } else { log("no Hyprland here, bind a key to `murmur toggle`") }
-        Host.speech_start()
         let served = try serve(move a, watcher)
         served?
         log("bye")
@@ -337,5 +346,9 @@ priv fn run(args: [str]) -> u8 needs { Platform } {
 }
 
 pub fn main() -> u8 {
-    provide { http.Client.Host, std.os.Libc, http.Client.Redirects(http.RedirectConfig {}), Host, ClipOs, WayOs, std.Unsafe } { run(std.os.args()) }
+    provide { std.Unsafe } {
+        provide { http.Client.Host, std.os.Libc, http.Client.Redirects(http.RedirectConfig {}), ClipOs, WayOs, CudaOs } {
+            run(std.os.args())
+        }
+    }
 }

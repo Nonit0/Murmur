@@ -11,12 +11,12 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 ## Requirements
 
 - Linux with Hyprland and PipeWire 1.2 or later
+- An NVIDIA driver (`libcuda.so.1`, compute capability 7.5 or newer) for GPU acceleration, or CPU fallback
 - [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer, to build from source
-- whisper.cpp and ggml, plus the ggml CUDA backend to use an NVIDIA GPU
 
-Install the packages on Arch Linux.
+Install the build toolchain on Arch Linux.
 
-	sudo pacman -S clang whisper-cpp ggml-cuda pipewire
+	sudo pacman -S clang pipewire
 
 ## Install
 
@@ -111,7 +111,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 ## How it is built
 
-Blood runs the app: state, drawing, layout, text cleanup, settings, downloads, the control socket, the tray, the clipboard, fonts, Wayland, typing, Hyprland, and the microphone. A thin C layer in `host/` still connects whisper.cpp.
+Blood runs the entire app with zero C files and zero external libraries: state, drawing, layout, text cleanup, settings, HTTPS downloads, SHA-256 checks, the control socket, D-Bus tray, Wayland surfaces and clipboard, virtual keyboard typing, XKB keymaps, WOFF2 and TrueType font rasterization, PipeWire audio capture, Hyprland shortcuts, and Whisper speech inference with CUDA PTX kernels loaded directly via `libcuda.so.1`.
 
 Render any view to a file to check a design change.
 

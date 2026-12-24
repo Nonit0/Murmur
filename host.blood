@@ -1,5 +1,4 @@
-/// The C host: Wayland, PipeWire, speech engines and the tray. Everything it reports
-/// arrives as five-integer events. Every decision about them is made in Blood.
+/// Shared event, surface, cursor, font, and asset constants.
 namespace murmur
 
 pub const EV_QUIT: i32 = 1
@@ -12,21 +11,13 @@ pub const EV_AXIS: i32 = 7
 pub const EV_KEY: i32 = 8
 pub const EV_TEXT: i32 = 9
 pub const EV_FRAME: i32 = 10
-pub const EV_TRAY: i32 = 11
 pub const EV_SHORTCUT: i32 = 12
-pub const EV_SPEECH: i32 = 14
-pub const EV_GPUS: i32 = 15
 pub const EV_SCALE: i32 = 17
 pub const EV_REC_CONFIGURE: i32 = 18
 
 pub const TRAY_ACTIVATE: i32 = 1
 pub const TRAY_OPEN: i32 = 2
 pub const TRAY_QUIT: i32 = 3
-
-pub const SPEECH_LOADED: i32 = 1
-pub const SPEECH_TEXT: i32 = 2
-pub const SPEECH_LOAD_FAILED: i32 = 3
-pub const SPEECH_RUN_FAILED: i32 = 4
 
 pub const SURF_WINDOW: i32 = 0
 pub const SURF_RECORDER: i32 = 1
@@ -46,21 +37,3 @@ pub const FACE_SANS: i32 = 3
 
 pub const ASSET_DROP: i32 = 0
 pub const ASSET_SPLATTER: i32 = 1
-
-pub extern service Host {
-    fn events_init() -> i32 = "murmur_events_init"
-    fn fd(which: i32) -> i32 = "murmur_fd"
-    fn pump_begin() -> i32 = "murmur_pump_begin"
-    fn pump_end() = "murmur_pump_end"
-    fn poll(mut out: [i32]) -> i32 = "murmur_poll"
-
-
-    fn speech_parakeet_ok() -> i32 = "murmur_speech_parakeet_ok"
-    fn speech_start() = "murmur_speech_start"
-    fn speech_gpu(index: i32, id: i32, mut out: [u8]) -> i32 = "murmur_speech_gpu"
-    fn speech_load(path: [u8], engine: i32, gpu: [u8]) -> i32 = "murmur_speech_load"
-    fn speech_run(pcm: [f32], prompt: [u8], lang: [u8], job: i32) -> i32 = "murmur_speech_run"
-    fn speech_cancel() = "murmur_speech_cancel"
-    fn speech_unload() = "murmur_speech_unload"
-    fn speech_text(mut out: [u8]) -> i32 = "murmur_speech_text"
-}

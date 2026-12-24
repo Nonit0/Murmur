@@ -1,0 +1,504 @@
+/// Runs Whisper on the processor. Weights stay quantized in the mapped file, and each matrix is
+/// expanded just before it is used.
+namespace murmur
+
+/// Rows of a weight matrix that one panel interleaves, which is two vector registers.
+priv const PANEL: u64 = 16
+/// Rows of input the micro kernel handles at once.
+priv const STRIP: u64 = 6
+/// Input columns per cache block.
+priv const DEPTH: u64 = 1024
+priv const TASK_ROWS: u64 = 48
+priv const NORM_EPSILON: f32 = 0.00001f32
+
+/// The state a decoder keeps between tokens, as layer, head, position, width.
+pub struct CpuState {
+    cross_key: Vec<f16> = []
+    cross_value: Vec<f16> = []
+    self_key: Vec<f16> = []
+    self_value: Vec<f16> = []
+    decoded: Vec<f32> = []
+}
+
+pub fn CpuState.new(h: Hparams) -> CpuState {
+    let zero = std.f16.from_bits(0u16)
+    let cross = h.n_text_layer * h.n_audio_ctx * h.n_text_state
+    let own = h.n_text_layer * h.n_text_ctx * h.n_text_state
+    CpuState {
+        cross_key: Vec.filled<f16>(cross, zero),
+        cross_value: Vec.filled<f16>(cross, zero),
+        self_key: Vec.filled<f16>(own, zero),
+        self_value: Vec.filled<f16>(own, zero),
+        decoded: [],
+    }
+}
+
+@inline
+priv fn dot(a: [f32], b: [f32]) -> f32 {
+    let n = std.num.min(a.len(), b.len())
+    let s0 = std.simd.f32x8.splat(0.0f32)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i + 32 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(b, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(b, i + 8), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 16), std.simd.f32x8.load_slice(b, i + 16), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 24), std.simd.f32x8.load_slice(b, i + 24), s3)
+        i += 32
+    }
+    std.simd.f32x8.reduce_add(s0 + s1 + s2 + s3)
+}
+
+/// Multiplies up to 6 rows of `x` by one panel and adds the result to `out`.
+priv fn strip_times_panel(x: [f32], stride: u64, rows: u64, panel: [f32], depth: u64, mut out: [f32]) {
+    if rows == STRIP {
+        let x0 = x[0..depth]
+        let x1 = x[stride..stride + depth]
+        let x2 = x[stride * 2..stride * 2 + depth]
+        let x3 = x[stride * 3..stride * 3 + depth]
+        let x4 = x[stride * 4..stride * 4 + depth]
+        let x5 = x[stride * 5..stride * 5 + depth]
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let a0 = zero
+        let b0 = zero
+        let a1 = zero
+        let b1 = zero
+        let a2 = zero
+        let b2 = zero
+        let a3 = zero
+        let b3 = zero
+        let a4 = zero
+        let b4 = zero
+        let a5 = zero
+        let b5 = zero
+        for k in 0..depth {
+            let l = std.simd.f32x8.load_slice(panel, k * PANEL)
+            let h = std.simd.f32x8.load_slice(panel, k * PANEL + 8)
+            let v0 = std.simd.f32x8.splat(x0[k])
+            a0 = std.simd.f32x8.fma(v0, l, a0)
+            b0 = std.simd.f32x8.fma(v0, h, b0)
+            let v1 = std.simd.f32x8.splat(x1[k])
+            a1 = std.simd.f32x8.fma(v1, l, a1)
+            b1 = std.simd.f32x8.fma(v1, h, b1)
+            let v2 = std.simd.f32x8.splat(x2[k])
+            a2 = std.simd.f32x8.fma(v2, l, a2)
+            b2 = std.simd.f32x8.fma(v2, h, b2)
+            let v3 = std.simd.f32x8.splat(x3[k])
+            a3 = std.simd.f32x8.fma(v3, l, a3)
+            b3 = std.simd.f32x8.fma(v3, h, b3)
+            let v4 = std.simd.f32x8.splat(x4[k])
+            a4 = std.simd.f32x8.fma(v4, l, a4)
+            b4 = std.simd.f32x8.fma(v4, h, b4)
+            let v5 = std.simd.f32x8.splat(x5[k])
+            a5 = std.simd.f32x8.fma(v5, l, a5)
+            b5 = std.simd.f32x8.fma(v5, h, b5)
+        }
+        add_pair(a0, b0, mut out, 0)
+        add_pair(a1, b1, mut out, 1)
+        add_pair(a2, b2, mut out, 2)
+        add_pair(a3, b3, mut out, 3)
+        add_pair(a4, b4, mut out, 4)
+        add_pair(a5, b5, mut out, 5)
+        return
+    }
+    for r in 0..rows {
+        let row = x[stride * r..stride * r + depth]
+        let a = std.simd.f32x8.splat(0.0f32)
+        let b = a
+        for k in 0..depth {
+            let v = std.simd.f32x8.splat(row[k])
+            a = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(panel, k * PANEL), a)
+            b = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(panel, k * PANEL + 8), b)
+        }
+        add_pair(a, b, mut out, r)
+    }
+}
+
+@inline(always)
+priv fn add_pair(a: simd<f32, 8>, b: simd<f32, 8>, mut out: [f32], row: u64) {
+    let at = row * PANEL
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, at) + a, mut out, at)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, at + 8) + b, mut out, at + 8)
+}
+
+/// Writes `rows` rows of `x` times the packed matrix of `m` rows and `k` columns.
+priv fn rows_times_packed(x: [f32], stride: u64, rows: u64, packed: [f32], m: u64, k: u64, mut out: [f32]) {
+    for i in 0..rows * m { out[i] = 0.0f32 }
+    let from: u64 = 0
+    while from < k {
+        let depth = std.num.min(DEPTH, k - from)
+        for p in 0..panels(m) {
+            let panel = packed[(p * k + from) * PANEL..(p * k + from + depth) * PANEL]
+            let width = std.num.min(PANEL, m - p * PANEL)
+            let r: u64 = 0
+            while r < rows {
+                let count = std.num.min(STRIP, rows - r)
+                let tile: [f32; 96] = [0.0f32; 96]
+                strip_times_panel(x[r * stride + from..], stride, count, panel, depth, mut tile)
+                for i in 0..count {
+                    let to = (r + i) * m + p * PANEL
+                    if width == PANEL {
+                        for half in 0..2u64 {
+                            let sum = std.simd.f32x8.load_slice(out, to + half * 8) + std.simd.f32x8.load_slice(tile, i * PANEL + half * 8)
+                            std.simd.f32x8.store_slice(sum, mut out, to + half * 8)
+                        }
+                    } else {
+                        for j in 0..width { out[to + j] += tile[i * PANEL + j] }
+                    }
+                }
+                r += count
+            }
+        }
+        from += depth
+    }
+}
+
+priv fn panels(m: u64) -> u64 { (m + PANEL - 1) / PANEL }
+
+/// Interleaves up to 16 rows of `k` floats into a panel.
+priv fn interleave(rows: [f32], count: u64, k: u64, mut panel: [f32]) {
+    for j in 0..count {
+        let row = rows[j * k..(j + 1) * k]
+        for i in 0..k { panel[i * PANEL + j] = row[i] }
+    }
+}
+
+/// Expands a weight matrix and packs it into panels.
+priv fn pack_weights(file: [u8], t: Tensor, mut packed: Vec<f32>) needs { std.tasks.Tasks } {
+    let k = t.cols
+    let row_bytes = t.row_bytes()
+    let src = t.bytes(file)
+    let need = panels(t.rows) * k * PANEL
+    if packed.len() < need { packed = Vec.filled<f32>(need, 0.0f32) }
+    std.tasks.par_for_chunks_mut(mut packed.items.slice_mut(0, need), k * PANEL) { (p: u64, mut panel: [f32]) -> () =>
+        let count = std.num.min(PANEL, t.rows - p * PANEL)
+        let rows = Vec.filled<f32>(count * k, 0.0f32)
+        dequantize(t.kind, src[p * PANEL * row_bytes..(p * PANEL + count) * row_bytes], mut rows)
+        interleave(rows, count, k, mut panel)
+    }
+}
+
+/// GELU in the tanh form that whisper.cpp uses.
+@inline
+priv fn gelu_lanes(x: simd<f32, 8>) -> simd<f32, 8> {
+    let t = std.simd.f32x8.fma(x * x, std.simd.f32x8.splat(0.035677407f32), std.simd.f32x8.splat(0.7978846f32)) * x
+    let one = std.simd.f32x8.splat(1.0f32)
+    x / (one + exp_lanes(t * std.simd.f32x8.splat(-2.0f32)))
+}
+
+priv fn add_bias(mut rows: [f32], bias: [f32], gelu: bool) {
+    let width = bias.len()
+    for r in 0..rows.len() / width {
+        let i: u64 = 0
+        while i + 8 <= width {
+            let v = std.simd.f32x8.load_slice(rows, r * width + i) + std.simd.f32x8.load_slice(bias, i)
+            std.simd.f32x8.store_slice(if gelu { gelu_lanes(v) } else { v }, mut rows, r * width + i)
+            i += 8
+        }
+        if i < width {
+            let tail: [f32; 8] = [0.0f32; 8]
+            for j in i..width { tail[j - i] = rows[r * width + j] + bias[j] }
+            let v = std.simd.f32x8.load_slice(tail, 0)
+            if gelu { std.simd.f32x8.store_slice(gelu_lanes(v), mut tail, 0) }
+            for j in i..width { rows[r * width + j] = tail[j - i] }
+        }
+    }
+}
+
+priv fn floats(file: [u8], t: Tensor) -> Vec<f32> {
+    let out = Vec.filled<f32>(t.elements(), 0.0f32)
+    dequantize(t.kind, t.bytes(file), mut out)
+    out
+}
+
+/// `n` rows of `x` through packed weights, then the bias and an optional GELU.
+priv fn multiply(x: [f32], stride: u64, n: u64, packed: [f32], k: u64, bias: [f32], gelu: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let m = bias.len()
+    let out = Vec.filled<f32>(n * m, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, TASK_ROWS * m) { (c: u64, mut rows: [f32]) -> () =>
+        rows_times_packed(x[c * TASK_ROWS * stride..], stride, rows.len() / m, packed, m, k, mut rows)
+        add_bias(mut rows, bias, gelu)
+    }
+    out
+}
+
+/// Layer normalization of rows as wide as the norm.
+priv fn normalize(file: [u8], norm: Norm<Tensor>, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let scale = floats(file, norm.scale)
+    let bias = floats(file, norm.bias)
+    let width = scale.len()
+    let out = Vec.filled<f32>(x.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, TASK_ROWS * width) { (c: u64, mut rows: [f32]) -> () =>
+        for r in 0..rows.len() / width {
+            let from = (c * TASK_ROWS + r) * width
+            normalize_row(x[from..from + width], scale, bias, mut rows[r * width..(r + 1) * width])
+        }
+    }
+    out
+}
+
+priv fn normalize_row(x: [f32], scale: [f32], bias: [f32], mut out: [f32]) {
+    let width = x.len()
+    let sum = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i < width {
+        sum = sum + std.simd.f32x8.load_slice(x, i)
+        i += 8
+    }
+    let mean = std.simd.f32x8.splat(std.simd.f32x8.reduce_add(sum) / width.to_f32())
+    let spread = std.simd.f32x8.splat(0.0f32)
+    i = 0
+    while i < width {
+        let v = std.simd.f32x8.load_slice(x, i) - mean
+        spread = std.simd.f32x8.fma(v, v, spread)
+        i += 8
+    }
+    let variance = std.simd.f32x8.reduce_add(spread) / width.to_f32()
+    let shrink = std.simd.f32x8.splat(1.0f32 / (variance + NORM_EPSILON).sqrt())
+    i = 0
+    while i < width {
+        let v = (std.simd.f32x8.load_slice(x, i) - mean) * shrink
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(scale, i), std.simd.f32x8.load_slice(bias, i)), mut out, i)
+        i += 8
+    }
+}
+
+priv fn softmax(mut row: [f32]) {
+    let top = highest(row)
+    let shift = std.simd.f32x8.splat(top)
+    let sum = std.simd.f32x8.splat(0.0f32)
+    let whole = row.len() / 8 * 8
+    let i: u64 = 0
+    while i < whole {
+        let v = exp_lanes(std.simd.f32x8.load_slice(row, i) - shift)
+        std.simd.f32x8.store_slice(v, mut row, i)
+        sum = sum + v
+        i += 8
+    }
+    let total = std.simd.f32x8.reduce_add(sum)
+    while i < row.len() {
+        row[i] = std.f32.exp(row[i] - top)
+        total += row[i]
+        i += 1
+    }
+    let shrink = 1.0f32 / total
+    for v in mut row { v *= shrink }
+}
+
+priv fn add_rows(mut to: Vec<f32>, more: [f32]) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut to, 65536) { (c: u64, mut part: [f32]) -> () =>
+        let from = c * 65536
+        for i in 0..part.len() { part[i] += more[from + i] }
+    }
+}
+
+/// Full self-attention over `n` rows, as the encoder needs it.
+priv fn attend_all(query: [f32], key: [f32], value: [f32], n: u64, heads: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let state = query.len() / n
+    let width = state / heads
+    let shrink = 1.0f32 / width.to_f32().sqrt()
+    let key_size = panels(n) * width * PANEL
+    let keys = Vec.filled<f32>(heads * key_size, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut keys, key_size) { (h: u64, mut packed: [f32]) -> () =>
+        for t in 0..n {
+            let at = t / PANEL * width * PANEL + t % PANEL
+            for i in 0..width { packed[at + i * PANEL] = key[t * state + h * width + i] * shrink }
+        }
+    }
+    let value_size = n * panels(width) * PANEL
+    let values = Vec.filled<f32>(heads * value_size, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut values, value_size) { (h: u64, mut packed: [f32]) -> () =>
+        for t in 0..n {
+            for i in 0..width { packed[(i / PANEL * n + t) * PANEL + i % PANEL] = value[t * state + h * width + i] }
+        }
+    }
+    let out = Vec.filled<f32>(query.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, TASK_ROWS * state) { (c: u64, mut rows: [f32]) -> () =>
+        let count = rows.len() / state
+        let scores = Vec.filled<f32>(count * n, 0.0f32)
+        let mixed = Vec.filled<f32>(count * width, 0.0f32)
+        for h in 0..heads {
+            let from = c * TASK_ROWS * state + h * width
+            rows_times_packed(query[from..], state, count, keys[h * key_size..(h + 1) * key_size], n, width, mut scores)
+            for r in 0..count { softmax(mut scores[r * n..(r + 1) * n]) }
+            rows_times_packed(scores, n, count, values[h * value_size..(h + 1) * value_size], width, n, mut mixed)
+            for r in 0..count {
+                for i in 0..width { rows[r * state + h * width + i] = mixed[r * width + i] }
+            }
+        }
+    }
+    out
+}
+
+/// A few rows of `x` through a weight matrix that stays quantized.
+priv fn project(file: [u8], t: Tensor, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let k = t.cols
+    let n = x.len() / k
+    let row_bytes = t.row_bytes()
+    let src = t.bytes(file)
+    let turned = Vec.filled<f32>(t.rows * n, 0.0f32)
+    let chunk = std.num.max(16, t.rows / 32)
+    std.tasks.par_for_chunks_mut(mut turned, chunk * n) { (c: u64, mut part: [f32]) -> () =>
+        let row = Vec.filled<f32>(k, 0.0f32)
+        for i in 0..part.len() / n {
+            let at = (c * chunk + i) * row_bytes
+            dequantize(t.kind, src[at..at + row_bytes], mut row)
+            for j in 0..n { part[i * n + j] = dot(row, x[j * k..(j + 1) * k]) }
+        }
+    }
+    if n == 1 { return turned }
+    let out = Vec.filled<f32>(turned.len(), 0.0f32)
+    for i in 0..t.rows { for j in 0..n { out[j * t.rows + i] = turned[i * n + j] } }
+    out
+}
+
+priv fn project_linear(file: [u8], l: Linear<Tensor>, x: [f32], gelu: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = project(file, l.weight, x)
+    let bias = floats(file, l.bias)
+    add_bias(mut out, bias, gelu)
+    out
+}
+
+/// Stores rows as half floats grouped by head. `cache` is one layer with room for `room` rows.
+priv fn remember(rows: [f32], state: u64, heads: u64, past: u64, room: u64, mut cache: [f16]) {
+    let width = state / heads
+    for t in 0..rows.len() / state {
+        for h in 0..heads {
+            for i in 0..width { cache[(h * room + past + t) * width + i] = rows[t * state + h * width + i].to_f16() }
+        }
+    }
+}
+
+/// Attention for a few queries over cached keys. With `causal` set, query r sees the first
+/// `seen - rows + 1 + r` entries.
+priv fn attend_cached(query: [f32], key: [f16], value: [f16], state: u64, heads: u64, room: u64, seen: u64, causal: bool) -> Vec<f32> needs { std.tasks.Tasks } {
+    let width = state / heads
+    let shrink = 1.0f32 / width.to_f32().sqrt()
+    let rows = query.len() / state
+    let out = Vec.filled<f32>(query.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, width) { (c: u64, mut mixed: [f32]) -> () =>
+        let head = c % heads
+        let count = if causal { seen + 1 + c / heads - rows } else { seen }
+        let q = query[c * width..(c + 1) * width]
+        let keys = key[head * room * width..(head * room + count) * width]
+        let values = value[head * room * width..(head * room + count) * width]
+        let scores = Vec.filled<f32>(count, 0.0f32)
+        for t in 0..count {
+            let sum = std.simd.f32x8.splat(0.0f32)
+            let i: u64 = 0
+            while i < width {
+                let v = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(keys, t * width + i))
+                sum = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(q, i), sum)
+                i += 8
+            }
+            scores[t] = std.simd.f32x8.reduce_add(sum) * shrink
+        }
+        softmax(mut scores)
+        for t in 0..count {
+            let weight = std.simd.f32x8.splat(scores[t])
+            let i: u64 = 0
+            while i < width {
+                let v = std.simd.f16x8.to_f32(std.simd.f16x8.load_slice(values, t * width + i))
+                std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, weight, std.simd.f32x8.load_slice(mixed, i)), mut mixed, i)
+                i += 8
+            }
+        }
+    }
+    out
+}
+
+/// Encodes one window of frames and keeps the keys and values the decoder needs.
+pub fn CpuState.encode(mut s: CpuState, file: [u8], parts: WhisperParts<Tensor>, h: Hparams, mel: [f32], abort: AbortFlag) needs { std.tasks.Tasks } fails { SpeechError } {
+    let state = h.n_audio_state
+    let frames = h.n_audio_ctx
+    let packed: Vec<f32> = []
+    let padded = Vec.filled<f32>((frames * 2 + 2) * h.n_mels, 0.0f32)
+    for i in 0..mel.len() { padded[h.n_mels + i] = mel[i] }
+    pack_floats(convolution_rows(file, parts.conv1.weight), h.n_mels * 3, mut packed)
+    let first = multiply(padded, h.n_mels, frames * 2, packed, h.n_mels * 3, floats(file, parts.conv1.bias), true)
+    let spaced = Vec.filled<f32>((frames * 2 + 2) * state, 0.0f32)
+    for i in 0..first.len() { spaced[state + i] = first[i] }
+    pack_floats(convolution_rows(file, parts.conv2.weight), state * 3, mut packed)
+    let hidden = multiply(spaced, state * 2, frames, packed, state * 3, floats(file, parts.conv2.bias), true)
+    add_rows(mut hidden, floats(file, parts.encoder_positions))
+    let no_bias = Vec.filled<f32>(state, 0.0f32)
+    for block in parts.encoder {
+        if abort.is_set() { fail SpeechError.Cancelled }
+        let a = block.attention
+        let x = normalize(file, a.norm, hidden)
+        pack_weights(file, a.query.weight, mut packed)
+        let query = multiply(x, state, frames, packed, state, floats(file, a.query.bias), false)
+        pack_weights(file, a.key, mut packed)
+        let key = multiply(x, state, frames, packed, state, no_bias, false)
+        pack_weights(file, a.value.weight, mut packed)
+        let value = multiply(x, state, frames, packed, state, floats(file, a.value.bias), false)
+        let mixed = attend_all(query, key, value, frames, h.n_audio_head)
+        pack_weights(file, a.out.weight, mut packed)
+        add_rows(mut hidden, multiply(mixed, state, frames, packed, state, floats(file, a.out.bias), false))
+        if abort.is_set() { fail SpeechError.Cancelled }
+        let y = normalize(file, block.mlp.norm, hidden)
+        pack_weights(file, block.mlp.up.weight, mut packed)
+        let wide = multiply(y, state, frames, packed, state, floats(file, block.mlp.up.bias), true)
+        pack_weights(file, block.mlp.down.weight, mut packed)
+        add_rows(mut hidden, multiply(wide, state * 4, frames, packed, state * 4, floats(file, block.mlp.down.bias), false))
+    }
+    let heard = normalize(file, parts.encoder_norm, hidden)
+    let layer = frames * state
+    for i in 0..parts.decoder.len() {
+        if abort.is_set() { fail SpeechError.Cancelled }
+        let a = parts.decoder[i].cross
+        pack_weights(file, a.key, mut packed)
+        let key = multiply(heard, state, frames, packed, state, no_bias, false)
+        remember(key, state, h.n_text_head, 0, frames, mut s.cross_key.items.slice_mut(i * layer, (i + 1) * layer))
+        pack_weights(file, a.value.weight, mut packed)
+        let value = multiply(heard, state, frames, packed, state, floats(file, a.value.bias), false)
+        remember(value, state, h.n_text_head, 0, frames, mut s.cross_value.items.slice_mut(i * layer, (i + 1) * layer))
+    }
+}
+
+priv fn pack_floats(rows: [f32], k: u64, mut packed: Vec<f32>) {
+    let m = rows.len() / k
+    let need = panels(m) * k * PANEL
+    if packed.len() < need { packed = Vec.filled<f32>(need, 0.0f32) }
+    for p in 0..panels(m) {
+        let count = std.num.min(PANEL, m - p * PANEL)
+        interleave(rows[p * PANEL * k..], count, k, mut packed.items.slice_mut(p * k * PANEL, (p + 1) * k * PANEL))
+    }
+}
+
+/// Runs embedded tokens through the decoder, after `past` tokens it has already seen.
+pub fn CpuState.decode(mut s: CpuState, file: [u8], parts: WhisperParts<Tensor>, h: Hparams, move hidden: Vec<f32>, past: u64) needs { std.tasks.Tasks } {
+    let state = h.n_text_state
+    let heads = h.n_text_head
+    let n = hidden.len() / state
+    let own = h.n_text_ctx * state
+    let cross = h.n_audio_ctx * state
+    for i in 0..parts.decoder.len() {
+        let block = parts.decoder[i]
+        let x = normalize(file, block.attention.norm, hidden)
+        let query = project_linear(file, block.attention.query, x, false)
+        let key = project(file, block.attention.key, x)
+        let value = project_linear(file, block.attention.value, x, false)
+        remember(key, state, heads, past, h.n_text_ctx, mut s.self_key.items.slice_mut(i * own, (i + 1) * own))
+        remember(value, state, heads, past, h.n_text_ctx, mut s.self_value.items.slice_mut(i * own, (i + 1) * own))
+        let mixed = attend_cached(query, s.self_key[i * own..(i + 1) * own], s.self_value[i * own..(i + 1) * own], state, heads, h.n_text_ctx, past + n, true)
+        add_rows(mut hidden, project_linear(file, block.attention.out, mixed, false))
+        let y = normalize(file, block.cross.norm, hidden)
+        let asked = project_linear(file, block.cross.query, y, false)
+        let heard = attend_cached(asked, s.cross_key[i * cross..(i + 1) * cross], s.cross_value[i * cross..(i + 1) * cross], state, heads, h.n_audio_ctx, h.n_audio_ctx, false)
+        add_rows(mut hidden, project_linear(file, block.cross.out, heard, false))
+        let z = normalize(file, block.mlp.norm, hidden)
+        let wide = project_linear(file, block.mlp.up, z, true)
+        add_rows(mut hidden, project_linear(file, block.mlp.down, wide, false))
+    }
+    s.decoded = normalize(file, parts.decoder_norm, hidden)
+}
+
+/// Scores every vocabulary entry for row `row` of the last `decode` call.
+pub fn CpuState.logits(s: CpuState, file: [u8], parts: WhisperParts<Tensor>, row: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let width = parts.tokens.cols
+    let scores = project(file, parts.tokens, s.decoded[row * width..(row + 1) * width])
+    for i in 0..out.len() { out[i] = scores[i] }
+}

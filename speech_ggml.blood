@@ -1,0 +1,246 @@
+/// Whisper model files in the GGML format that whisper.cpp converts and quantizes.
+namespace murmur
+
+pub enum SpeechError {
+    Malformed { what: str }
+    Device { call: str, code: i32 }
+    Cancelled
+}
+
+@derive(Copy, Eq)
+pub enum TensorKind { F32, F16, Q5_0, Q5_1, Q8_0 }
+
+pub const QUANT_BLOCK: u64 = 32
+priv const GGML_MAGIC: u32 = 0x67676d6cu32
+priv const MAX_DIM: u64 = 1048576
+
+/// The GGML type number, or `.None` for a format this engine does not read.
+pub fn TensorKind.from_ggml(id: u32) -> Option<TensorKind> {
+    match id {
+        0 => .Some(.F32),
+        1 => .Some(.F16),
+        6 => .Some(.Q5_0),
+        7 => .Some(.Q5_1),
+        8 => .Some(.Q8_0),
+        _ => .None,
+    }
+}
+
+pub fn TensorKind.is_quantized(k: TensorKind) -> bool { !(k is .F32 | .F16) }
+
+pub fn TensorKind.byte_len(k: TensorKind, elements: u64) -> u64 {
+    match k {
+        .F32 => elements * 4,
+        .F16 => elements * 2,
+        .Q5_0 => elements / QUANT_BLOCK * 22,
+        .Q5_1 => elements / QUANT_BLOCK * 24,
+        .Q8_0 => elements / QUANT_BLOCK * 34,
+    }
+}
+
+/// Where one tensor sits in the file. `cols` is the dimension that varies fastest.
+@derive(Copy)
+pub struct Tensor {
+    pub kind: TensorKind
+    pub cols: u64
+    pub rows: u64
+    pub depth: u64
+    pub at: u64
+    pub len: u64
+    /// Biases, norms and positions, which apply per element instead of as a matrix.
+    pub elementwise: bool
+}
+
+pub fn Tensor.elements(t: Tensor) -> u64 { t.cols * t.rows * t.depth }
+
+pub fn Tensor.row_bytes(t: Tensor) -> u64 { t.kind.byte_len(t.cols) }
+
+pub fn Tensor.bytes(t: Tensor, file: [u8]) -> [u8] from { file } { file[t.at..t.at + t.len] }
+
+pub struct Hparams {
+    pub n_vocab: u64
+    pub n_audio_ctx: u64
+    pub n_audio_state: u64
+    pub n_audio_head: u64
+    pub n_audio_layer: u64
+    pub n_text_ctx: u64
+    pub n_text_state: u64
+    pub n_text_head: u64
+    pub n_text_layer: u64
+    pub n_mels: u64
+    pub ftype: u64
+}
+
+pub struct MelFilters { pub n_mels: u64, pub n_bins: u64, pub weights: Vec<f32> }
+
+pub struct WhisperFile {
+    pub hparams: Hparams
+    pub filters: MelFilters
+    pub vocab: Vocab
+    pub tensors: Map<str, Tensor>
+}
+
+priv fn need<T>(move got: Option<T>) -> T fails { SpeechError } {
+    match move got {
+        .Some(v) => v,
+        .None => fail SpeechError.Malformed { what: "the file ends early" },
+    }
+}
+
+priv fn word(mut r: std.bytes.Reader) -> u64 fails { SpeechError } { need(r.u32_le())?.to_u64() }
+
+priv fn Hparams.check(h: Hparams) fails { SpeechError } {
+    let sizes: [u64; 10] = [
+        h.n_vocab, h.n_audio_ctx, h.n_audio_state, h.n_audio_head, h.n_audio_layer,
+        h.n_text_ctx, h.n_text_state, h.n_text_head, h.n_text_layer, h.n_mels,
+    ]
+    for n in sizes {
+        if n == 0 || n > MAX_DIM { fail SpeechError.Malformed { what: "a model dimension is out of range" } }
+    }
+    if h.n_audio_state % (h.n_audio_head * QUANT_BLOCK) != 0
+        || h.n_text_state % (h.n_text_head * QUANT_BLOCK) != 0
+        || h.n_audio_state != h.n_text_state
+    {
+        fail SpeechError.Malformed { what: "the attention heads do not divide the state" }
+    }
+    if h.n_vocab < MULTILINGUAL_VOCAB { fail SpeechError.Malformed { what: "English-only models are not supported" } }
+}
+
+pub fn WhisperFile.parse(file: [u8]) -> WhisperFile fails { SpeechError } {
+    let r = std.bytes.Reader.new(file)
+    if need(r.u32_le())? != GGML_MAGIC { fail SpeechError.Malformed { what: "not a GGML model" } }
+    let hparams = Hparams {
+        n_vocab: word(mut r)?,
+        n_audio_ctx: word(mut r)?,
+        n_audio_state: word(mut r)?,
+        n_audio_head: word(mut r)?,
+        n_audio_layer: word(mut r)?,
+        n_text_ctx: word(mut r)?,
+        n_text_state: word(mut r)?,
+        n_text_head: word(mut r)?,
+        n_text_layer: word(mut r)?,
+        n_mels: word(mut r)?,
+        ftype: word(mut r)?,
+    }
+    hparams.check()?
+    let n_mels = word(mut r)?
+    let n_bins = word(mut r)?
+    if n_mels != hparams.n_mels || n_bins != MEL_BINS {
+        fail SpeechError.Malformed { what: "the mel filterbank has the wrong shape" }
+    }
+    let weights = Vec.with_capacity<f32>(n_mels * n_bins)
+    for _ in 0..n_mels * n_bins { weights.push(std.f32.from_bits(need(r.u32_le())?)) }
+    let vocab = Vocab.new(hparams.n_vocab)
+    for _ in 0..word(mut r)? {
+        let len = word(mut r)?
+        vocab.push(need(r.take(len))?)
+    }
+    let tensors: Map<str, Tensor> = Map.new()
+    while !r.is_empty() {
+        let (name, t) = read_tensor(mut r)?
+        tensors.insert(move name, t)
+    }
+    WhisperFile { hparams, filters: MelFilters { n_mels, n_bins, weights: move weights }, vocab: move vocab, tensors: move tensors }
+}
+
+priv fn read_tensor(mut r: std.bytes.Reader) -> (str, Tensor) fails { SpeechError } {
+    let dims = word(mut r)?
+    let name_len = word(mut r)?
+    let .Some(kind) = TensorKind.from_ggml(need(r.u32_le())?) else {
+        fail SpeechError.Malformed { what: "a tensor uses an unsupported format" }
+    }
+    if dims == 0 || dims > 3 { fail SpeechError.Malformed { what: "a tensor has too many dimensions" } }
+    let shape: [u64; 3] = [1, 1, 1]
+    for i in 0..dims {
+        shape[i] = word(mut r)?
+        if shape[i] == 0 || shape[i] > MAX_DIM { fail SpeechError.Malformed { what: "a tensor dimension is out of range" } }
+    }
+    let raw = need(r.take(name_len))?
+    let name = std.text.from_utf8_slice(raw) ?? ""
+    if kind.is_quantized() && shape[0] % QUANT_BLOCK != 0 {
+        fail SpeechError.Malformed { what: "a quantized row is not whole blocks" }
+    }
+    let len = kind.byte_len(shape[0] * shape[1] * shape[2])
+    let at = r.pos()
+    need(r.skip(len))?
+    let elementwise = dims == 1 || !name.ends_with(".weight")
+    (move name, Tensor { kind, cols: shape[0], rows: shape[1], depth: shape[2], at, len, elementwise })
+}
+
+/// Finds a tensor and checks its element count and row length.
+pub fn WhisperFile.tensor(f: WhisperFile, name: str, cols: u64, rows: u64) -> Tensor fails { SpeechError } {
+    let .Some(t) = f.tensors.get_cloned(name) else { fail SpeechError.Malformed { what: "$name is missing" } }
+    if t.elements() != cols * rows || (t.kind.is_quantized() && t.cols != cols) {
+        fail SpeechError.Malformed { what: "$name has the wrong shape" }
+    }
+    t
+}
+
+priv fn u16_at(src: [u8], at: u64) -> u16 { src[at].to_u16() | (src[at + 1].to_u16() << 8u16) }
+
+priv fn f16_at(src: [u8], at: u64) -> f32 { std.f16.from_bits(u16_at(src, at)).to_f32() }
+
+priv fn u32_at(src: [u8], at: u64) -> u32 { u16_at(src, at).to_u32() | (u16_at(src, at + 2).to_u32() << 16u32) }
+
+/// Expands `src` into `out.len()` floats. Quantized input covers whole blocks of 32 values.
+pub fn dequantize(kind: TensorKind, src: [u8], mut out: [f32]) {
+    match kind {
+        .F32 => { for i in 0..out.len() { out[i] = std.f32.from_bits(u32_at(src, i * 4)) } },
+        .F16 => { for i in 0..out.len() { out[i] = f16_at(src, i * 2) } },
+        .Q5_0 => {
+            for b in 0..out.len() / QUANT_BLOCK {
+                let block = src[b * 22..b * 22 + 22]
+                let scale = f16_at(block, 0)
+                expand_q5(scale, -16.0f32 * scale, block[2..22], mut out[b * QUANT_BLOCK..(b + 1) * QUANT_BLOCK])
+            }
+        },
+        .Q5_1 => {
+            for b in 0..out.len() / QUANT_BLOCK {
+                let block = src[b * 24..b * 24 + 24]
+                expand_q5(f16_at(block, 0), f16_at(block, 2), block[4..24], mut out[b * QUANT_BLOCK..(b + 1) * QUANT_BLOCK])
+            }
+        },
+        .Q8_0 => {
+            for b in 0..out.len() / QUANT_BLOCK {
+                let block = src[b * 34..b * 34 + 34]
+                expand_q8(f16_at(block, 0), block[2..34], mut out[b * QUANT_BLOCK..(b + 1) * QUANT_BLOCK])
+            }
+        },
+    }
+}
+
+priv fn store_scaled(q: simd<i16, 16>, scale: simd<f32, 8>, offset: simd<f32, 8>, mut out: [f32], at: u64) {
+    let wide = std.simd.i16x16.to_array(q)
+    for half in 0..2u64 {
+        let part = std.simd.i16x8.load_slice(wide, half * 8)
+        let v = std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(part))
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, scale, offset), mut out, at + half * 8)
+    }
+}
+
+/// `packed` holds 32 high bits, then 32 low nibbles: first all the even halves, then the odd ones.
+priv fn expand_q5(scale: f32, offset: f32, packed: [u8], mut out: [f32]) {
+    let s = std.simd.f32x8.splat(scale)
+    let o = std.simd.f32x8.splat(offset)
+    let nibbles = std.simd.u8x16.load(packed, 4)
+    let low = nibbles & std.simd.u8x16.splat(15u8)
+    let high = nibbles >> std.simd.u8x16.splat(4u8)
+    let bit = std.simd.u8x16.from_array([1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8])
+    let spread = std.simd.u8x16.from_array([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8])
+    let zero = std.simd.u8x16.splat(0u8)
+    let sixteen = std.simd.u8x16.splat(16u8)
+    let tops = std.simd.u8x16.load_tail(packed[0..4], 0, 0u8)
+    let first = std.simd.u8x16.swizzle(tops, spread) & bit
+    let second = std.simd.u8x16.swizzle(tops, spread + std.simd.u8x16.splat(2u8)) & bit
+    let a = low | std.simd.u8x16.select(first == zero, zero, sixteen)
+    let b = high | std.simd.u8x16.select(second == zero, zero, sixteen)
+    store_scaled(std.simd.i16x16.widen_u8(a), s, o, mut out, 0)
+    store_scaled(std.simd.i16x16.widen_u8(b), s, o, mut out, 16)
+}
+
+priv fn expand_q8(scale: f32, packed: [u8], mut out: [f32]) {
+    let s = std.simd.f32x8.splat(scale)
+    let o = std.simd.f32x8.splat(0.0f32)
+    store_scaled(std.simd.i16x16.widen_i8(std.simd.i8x16.load(packed, 0)), s, o, mut out, 0)
+    store_scaled(std.simd.i16x16.widen_i8(std.simd.i8x16.load(packed, 16)), s, o, mut out, 16)
+}
