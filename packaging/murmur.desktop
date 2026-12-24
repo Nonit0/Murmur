@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Murmur
+GenericName=Voice dictation
+Comment=Dictate into the focused app using local speech recognition
+Exec=murmur open
+Icon=murmur
+Terminal=false
+Categories=Utility;Accessibility;
+Keywords=Speech;Voice;Dictation;Whisper;Parakeet;
+StartupWMClass=murmur

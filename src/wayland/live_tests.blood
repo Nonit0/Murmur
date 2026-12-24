@@ -249,3 +249,47 @@ test "live: a held key repeats until it is let go" {
         w.close()
     }
 }
+
+test "live: dictation keeps the clipboard until an explicit copy" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            assert Settings {}.preserve_clipboard
+            let .Some(path) = sway() else { return }
+            let root = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+            assert path == std.path.join(root, std.sys.Env.var("WAYLAND_DISPLAY") ?? "")
+            let paths = Paths { config: root.clone(), data: root.clone(), runtime: root.clone() }
+            let speech = Speech.start(false)?
+            let .Some(hands) = connect() else { speech.close(); return }
+            let a = App.start(move paths, move hands, move speech)?
+            let .Some(w) = connect() else { a.finish(); return }
+            show_window(mut w, 0xff000000)
+            a.settings.keep_history = false
+            assert a.copy_text("original")
+            a.ended = now_ms()
+            a.insert_transcript("hello world")
+            let heard: Vec<[i32; 5]> = []
+            while a.phase is .Typing {
+                a.pump_way(now_ms())
+                a.step_typing()
+                heard.append_move(listen(mut w, 3.0))
+            }
+            heard.append_move(listen(mut w, 100.0))
+            assert typed(heard) == "Hello world "
+            assert a.paste_text() == "original"
+            assert a.command("copy-last") == "ok\n"
+            assert a.paste_text() == "Hello world"
+            assert a.history.is_empty()
+            a.phase = .Transcribing
+            a.focus_moved()
+            a.insert_transcript("keep this")
+            assert a.phase is .Idle
+            assert a.paste_text() == "Hello world"
+            assert a.command("copy-last") == "ok\n"
+            assert a.paste_text() == "Keep this"
+            assert a.command("clear") == "ok\n"
+            assert a.command("copy-last").starts_with("error: ")
+            a.finish()
+            w.close()
+        }
+    }
+}

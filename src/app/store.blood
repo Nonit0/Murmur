@@ -10,6 +10,7 @@ pub struct Settings {
     pub mic: str = "auto"
     pub shortcut: str = "Control_R"
     pub clean_up: bool = true
+    pub preserve_clipboard: bool = true
     pub keep_history: bool = true
     pub show_recording_bar: bool = true
     pub language: str = "en"
@@ -22,9 +23,13 @@ pub struct Entry { pub at: i64, pub text: str }
 
 pub struct Paths { pub config: str, pub data: str, pub runtime: str }
 
+pub fn config_root() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".config")
+}
+
 pub fn Paths.find() -> Paths needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
-    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let config = config_root()
     let data = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
     Paths {
         config: std.path.join(config, "murmur"),

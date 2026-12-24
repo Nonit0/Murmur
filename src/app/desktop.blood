@@ -48,9 +48,14 @@ pub fn rules_lua(corner: i64) -> str {
 /// Binds the hold-to-speak key, replacing an earlier bind of ours.
 pub fn bind_lua(key: str) -> str {
     """
-    if murmur_bind then pcall(function() murmur_bind:remove() end) end
+    ${release_hold_lua()}
     murmur_bind = hl.bind("$key", hl.dsp.global("murmur:dictate"), { ignore_mods = true, description = "Murmur: hold to dictate" })
     """
+}
+
+/// The hold key next to Omarchy's own dictation keys. Omarchy already binds Right Alt, so a second bind would start twice.
+pub fn hold_lua(key: str, omarchy: bool) -> str {
+    if omarchy && key == "Alt_R" { release_hold_lua() } else { bind_lua(key) }
 }
 
 /// Escape belongs to Murmur only while it records or transcribes.
@@ -59,8 +64,12 @@ pub fn escape_lua(on: bool) -> str {
     if on { "$off murmur_escape = hl.bind(\"Escape\", hl.dsp.global(\"murmur:cancel\"), { ignore_mods = true, description = \"Murmur: cancel dictation\" })" } else { off }
 }
 
+pub fn release_hold_lua() -> str {
+    "if murmur_bind then pcall(function() murmur_bind:remove() end) murmur_bind = nil end"
+}
+
 pub fn unbind_lua() -> str {
-    "if murmur_bind then pcall(function() murmur_bind:remove() end) murmur_bind = nil end ${escape_lua(false)}"
+    "${release_hold_lua()} ${escape_lua(false)}"
 }
 
 /// Hold-to-speak choices: Hyprland's key name and ours.
@@ -71,4 +80,9 @@ pub fn shortcut_choices() -> Vec<(str, str)> {
 pub fn shortcut_name(key: str) -> str {
     for c in shortcut_choices() { if c.0 == key { return c.1.clone() } }
     key.clone()
+}
+
+pub fn omarchy_selected() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let backend = std.sys.Fs.read_text(std.path.join(config_root(), "omarchy/defaults/dictation")) ?? ""
+    backend.trim() == "murmur"
 }

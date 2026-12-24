@@ -37,6 +37,8 @@ pub linear struct App {
     pub settings: Settings
     pub history: Vec<Entry>
     pub quit: bool
+    omarchy: bool
+    last_error: str
     hypr: Option<str>
     kit: Kit
     still: bool
@@ -70,6 +72,7 @@ pub linear struct App {
     fetch_seen: u64
     fetch_checking: bool
     said: str
+    focus_changed: bool
     pasting: bool
 
     capsule: Capsule
@@ -127,8 +130,10 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         settings.model = models()[0].id.clone()
     }
     let history = load_history(paths)
-    log("${history.len()} dictations in history, model ${settings.model}, hold ${shortcut_name(settings.shortcut)}")
+    log("${history.len()} dictations in history")
     App {
+        omarchy: omarchy_selected(),
+        last_error: "",
         hypr: hypr_dir(paths),
         paths,
         settings: move settings,
@@ -165,6 +170,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         fetch_seen: 0,
         fetch_checking: false,
         said: "",
+        focus_changed: false,
         pasting: false,
         capsule: Capsule {},
         rec_open: false,
@@ -234,7 +240,7 @@ pub fn App.pump_clipboard(mut a: App) -> bool needs { Platform } {
 
 pub fn App.drop_clipboard(mut a: App) needs { Platform } { a.set_clipboard(.None) }
 
-priv fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
+pub fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
     a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     if move taken is .Some(c) {
@@ -245,7 +251,7 @@ priv fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
     false
 }
 
-priv fn App.paste_text(mut a: App) -> str needs { Platform } {
+pub fn App.paste_text(mut a: App) -> str needs { Platform } {
     a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     if move taken is .Some(c) {
@@ -298,6 +304,7 @@ pub fn App.pump_tray(mut a: App) -> bool needs { Platform } {
 }
 
 pub fn App.start_portal_shortcuts(mut a: App) -> bool needs { Platform } {
+    if a.omarchy { return true }
     let started = PortalShortcuts.start(a.settings.shortcut)
     if move started is .Some(p) {
         a.replace_portal(.Some(move p))
@@ -400,11 +407,21 @@ pub fn App.finish(move a: App) needs { Platform } {
 }
 
 /// Applies window rules and the shortcut. Hyprland forgets both when its configuration reloads.
-pub fn App.bind(a: App) needs { Platform } {
+pub fn App.bind(mut a: App) needs { Platform } {
+    let managed = omarchy_selected()
+    if a.omarchy && !managed {
+        a.cancel()
+        a.quit = true
+        return
+    }
+    a.omarchy = managed
     let .Some(dir) = a.hypr else { return }
-    if hypr_eval(dir, rules_lua(19)) && hypr_eval(dir, bind_lua(a.settings.shortcut)) {
+    if !hypr_eval(dir, rules_lua(19)) { return }
+    if hypr_eval(dir, hold_lua(a.settings.shortcut, managed)) {
         log("hold ${shortcut_name(a.settings.shortcut)} to dictate")
     }
+    a.win_dirty = true
+    a.tell_tray()
 }
 
 /// Captures waiting for the audio worker.
@@ -420,13 +437,14 @@ pub fn App.set_still(mut a: App, still: bool) {
 }
 
 priv fn App.status(a: App) -> str needs { Platform } {
+    if a.gpus.is_empty() { return "Detecting hardware" }
     if a.fetch is .Some(f) {
         return if f.is_hashing() { "Checking" } else { "Downloading ${a.fetch_seen}%" }
     }
     match a.phase {
         .Listening | .Ending => "Listening",
         .Transcribing | .Typing => "Transcribing",
-        .Idle => if !has_model(a.paths, model_by_id(a.settings.model)) { "Model missing" }
+        .Idle => if !a.last_error.is_empty() { a.last_error.clone() } else if !has_model(a.paths, model_by_id(a.settings.model)) { "Model missing" }
             else if a.engine_loaded && !a.engine_warm { "Warming up" } else { "Ready" },
     }
 }
@@ -506,7 +524,7 @@ priv fn App.step_fetch(mut a: App) needs { Platform } {
         return
     }
     a.stop_fetch()
-    if state is .Done { a.load_engine() }
+    if state is .Done { a.load_engine() } else { a.report_error("Model download failed") }
     a.win_dirty = true
     a.tell_tray()
 }
@@ -515,23 +533,33 @@ priv fn App.step_fetch(mut a: App) needs { Platform } {
 pub fn App.load_engine(mut a: App) needs { Platform } {
     let m = model_by_id(a.settings.model)
     let path = std.path.join(a.paths.models(), m.file)
+    a.last_error = ""
     a.load_request = a.speech.load(path, m.engine, a.settings.gpu)
     a.engine_loaded = true
     a.engine_used = now_ms()
 }
 
-priv fn App.listen(mut a: App, trigger: Trigger) needs { Platform } {
-    if !(a.phase is .Idle) { return }
+priv fn App.report_error(mut a: App, text: str) needs { Platform } {
+    a.last_error = text.clone()
+    a.notice(text)
+    a.win_dirty = true
+    a.tell_tray()
+}
+
+priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
+    if a.phase is .Listening { return "ok\n" }
+    if !(a.phase is .Idle) { return "error: busy\n" }
+    if a.gpus.is_empty() { return "error: detecting hardware\n" }
     if !a.need_model() {
         let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
         a.notice(text)
-        return
+        return "error: $text\n"
     }
     // Focus has to be back in the app that receives the text.
     if a.win_open && a.win_focused { a.hide_window() }
     if !a.mic.start(a.settings.mic) {
-        a.notice("No microphone")
-        return
+        a.report_error("No microphone")
+        return "error: No microphone\n"
     }
     debug("listening")
     a.phase = .Listening
@@ -539,6 +567,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) needs { Platform } {
     a.began = now_ms()
     a.level = 0.0
     a.pcm.clear()
+    a.said = ""
     if a.settings.show_recording_bar || trigger is .Button {
         a.capsule = Capsule { still: a.still }
         a.show_capsule()
@@ -549,6 +578,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) needs { Platform } {
     a.load_engine()
     a.win_dirty = true
     a.tell_tray()
+    "ok\n"
 }
 
 /// Ends capture. The text follows once the engine is done.
@@ -560,6 +590,7 @@ pub fn App.accept(mut a: App) needs { Platform } {
         a.cancel()
         return
     }
+    a.focus_changed = false
     a.phase = .Ending
     a.ended = now
     a.tail_speech = 0.0
@@ -661,8 +692,14 @@ priv fn App.transcribe(mut a: App) needs { Platform } {
 /// Handles a report from the speech worker. Reports for older jobs are dropped.
 priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform } {
     match move event {
-        .Gpus { list } => {
+        .Gpus { list, most_free } => {
             a.gpus = device_choices(list)
+            if !(std.sys.Fs.exists(a.paths.settings()) ?? true) {
+                a.settings.model = first_model(a.paths, most_free)
+                save_settings(a.paths, a.settings)
+            }
+            if a.need_model() { a.load_engine() }
+            a.tell_tray()
             a.win_dirty = true
         },
         .Loaded { request, ms, gpu } => {
@@ -679,46 +716,60 @@ priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platfor
             a.engine_loaded = false
             a.engine_warm = false
             a.active_device = ""
-            a.win_dirty = true
-            a.tell_tray()
-            if a.phase is .Idle {
-                a.notice("The model did not load")
-            } else if a.phase is .Transcribing {
-                a.settle()
-                a.notice("The model did not load")
-            }
+            if a.phase is .Listening | .Ending | .Transcribing { a.cancel() }
+            a.report_error("The model did not load")
         },
         .RunFailed { job, .. } => {
             if !(a.phase is .Transcribing) || job != a.job { return }
             a.settle()
-            a.notice("Transcription failed")
+            a.report_error("Transcription failed")
         },
         .Text { job, text: raw_text, .. } => {
             if !(a.phase is .Transcribing) || job != a.job { return }
-            let text = finish_text(raw_text, a.settings.clean_up, a.settings.words)
-            if text.is_empty() {
-                a.settle()
-                a.notice("No speech heard")
-                return
-            }
-            if a.settings.keep_history { a.remember(text) }
-            a.said = text.clone()
-            a.phase = .Typing
-            // Pasting lands in one go, and leaves the text on the clipboard to paste again elsewhere.
-            a.pasting = a.copy_text("$text ") && a.way.type_paste()
-            if a.pasting { return }
-            let keys: Vec<u32> = []
-            for c: u32 in "$text ".chars() { keys.push(c) }
-            if !a.way.type_start(keys) {
-                log("this desktop has no virtual keyboard")
-                a.offer_copy(text)
-            }
+            a.insert_transcript(raw_text)
         },
     }
 }
 
+pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
+    let text = finish_text(raw_text, a.settings.clean_up, a.settings.words)
+    if text.is_empty() {
+        a.settle()
+        a.notice("No speech heard")
+        return
+    }
+    if a.settings.keep_history { a.remember(text) }
+    a.said = text.clone()
+    if a.focus_changed {
+        a.prevent_insertion()
+        return
+    }
+    a.phase = .Typing
+    a.pasting = !a.settings.preserve_clipboard && a.copy_text("$text ") && a.way.type_paste()
+    if a.pasting { return }
+    let keys: Vec<u32> = []
+    for c: u32 in "$text ".chars() { keys.push(c) }
+    if !a.way.type_start(keys) {
+        log("this desktop has no virtual keyboard")
+        a.offer_copy(text)
+    }
+}
+
+pub fn App.focus_moved(mut a: App) needs { Platform } {
+    if a.phase is .Ending | .Transcribing { a.focus_changed = true }
+    if a.phase is .Typing {
+        a.way.type_stop()
+        a.prevent_insertion()
+    }
+}
+
+priv fn App.prevent_insertion(mut a: App) needs { Platform } {
+    a.settle()
+    a.notice("Focus changed. Use copy-last")
+}
+
 /// Moves the text along, and finishes the dictation once the app has all of it.
-priv fn App.step_typing(mut a: App) needs { Platform } {
+pub fn App.step_typing(mut a: App) needs { Platform } {
     if a.way.type_step() { return }
     let how = if a.pasting { "pasted" } else { "typed" }
     log("$how ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
@@ -726,10 +777,13 @@ priv fn App.step_typing(mut a: App) needs { Platform } {
     a.leave_capsule()
 }
 
-/// The way out when typing fails: the text waits on the clipboard.
 priv fn App.offer_copy(mut a: App, text: str) needs { Platform } {
-    let copied = a.copy_text(text)
     a.settle()
+    if a.settings.preserve_clipboard {
+        a.report_error(if a.settings.keep_history { "Copy from History" } else { "Run murmur copy-last" })
+        return
+    }
+    let copied = a.copy_text(text)
     a.notice(if copied { "Copied. Press Ctrl+V to paste" } else { "Could not type the text" })
 }
 
@@ -744,6 +798,7 @@ priv fn App.remember(mut a: App, text: str) needs { Platform } {
 }
 
 pub fn App.forget(mut a: App) needs { Platform } {
+    a.said = ""
     a.history.clear()
     save_history(a.paths, a.history)
     a.win.revision += 1
@@ -994,6 +1049,10 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
             a.settings.clean_up = !a.settings.clean_up
             save_settings(a.paths, a.settings)
         },
+        .PreserveClipboard => {
+            a.settings.preserve_clipboard = !a.settings.preserve_clipboard
+            save_settings(a.paths, a.settings)
+        },
         .KeepHistory => {
             a.settings.keep_history = !a.settings.keep_history
             save_settings(a.paths, a.settings)
@@ -1003,7 +1062,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
             save_settings(a.paths, a.settings)
         },
         .Hint => a.open_tab(TAB_SETTINGS),
-        .Record => a.listen(.Button),
+        .Record => { let _ = a.listen(.Button) },
         .None | .Drag | .Hear | .Write | .Filter => (),
     }
 }
@@ -1295,7 +1354,7 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
                 if e[2] == 1 { a.cancel() }
             } else if e[2] == 1 {
                 // Pressing the key also ends a dictation that began with a click.
-                if a.phase is .Listening && !a.held { a.accept() } else { a.listen(.Hold) }
+                if a.phase is .Listening && !a.held { a.accept() } else { let _ = a.listen(.Hold) }
             } else if a.held {
                 a.accept()
             }
@@ -1312,7 +1371,7 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
         if a.mic.take_error() || (a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty()) {
             a.mic.stop()
             a.settle()
-            a.notice("No microphone")
+            a.report_error("No microphone")
         } else if a.phase is .Listening && ms > LONGEST_MS {
             a.accept()
         } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, now) {
@@ -1359,14 +1418,19 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
 /// Answers one line from the control socket.
 pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
     match line.trim() {
-        "start" => a.listen(.Command),
+        "start" => return a.listen(.Command),
         "stop" => a.accept(),
-        "toggle" => if a.phase is .Listening { a.accept() } else { a.listen(.Command) },
+        "toggle" => if a.phase is .Listening { a.accept() } else { return a.listen(.Command) },
         "cancel" => a.cancel(),
         "show" => a.show_window(),
         "hide" => a.hide_window(),
         "quit" => a.quit = true,
         "clear" => a.forget(),
+        "copy-last" => {
+            if a.said.is_empty() { return "error: no recent dictation\n" }
+            let text = a.said.clone()
+            if !a.copy_text(text) { return "error: clipboard unavailable\n" }
+        },
         "status" => {
             let device = if a.active_device.is_empty() { "" } else { ", ${a.active_device}" }
             return "${a.status()}, ${model_by_id(a.settings.model).name}$device, hold ${a.shortcut_label()}\n"

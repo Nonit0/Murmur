@@ -1,0 +1,23 @@
+#!/bin/bash
+# omarchy:summary=Record dictation using Murmur
+# omarchy:args=<start|stop|toggle>
+set -eu
+
+case "${1:-}" in
+  stop) exec murmur stop ;;
+  start|toggle) ;;
+  *) echo "Usage: omarchy-dictation-murmur <start|stop|toggle>" >&2; exit 2 ;;
+esac
+
+if ! murmur status >/dev/null 2>&1; then
+  systemctl --user start murmur.service
+fi
+
+for ((i = 0; i < 60; i++)); do
+  if status=$(murmur status 2>/dev/null) && [[ $status != "Detecting hardware"* ]]; then
+    exec murmur "$1"
+  fi
+  sleep 0.05
+done
+echo "Murmur did not start. Check journalctl --user -u murmur.service." >&2
+exit 1

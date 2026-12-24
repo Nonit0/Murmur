@@ -30,6 +30,8 @@ echo "==> blood check"
 blood check --all-errors
 echo "==> blood test"
 blood test
+echo "==> Omarchy adapters"
+tools/test-omarchy.sh
 echo "==> blood lint"
 findings=$(blood --json lint | jq -r '.findings[] | select(.def_name | startswith("murmur.")) | "\(.def_name): \(.rule): \(.message)"')
 if [ -n "$findings" ]; then

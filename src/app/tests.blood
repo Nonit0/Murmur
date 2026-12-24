@@ -40,7 +40,7 @@ test "finished text is one line" {
 }
 
 test "settings survive a round trip and an older file" {
-    let s = Settings { model: "parakeet", gpu: "0000:04:00.0", mic: "alsa_input.usb-mic", show_recording_bar: false, words: [Word { hear: "a \"b\"", write: "c" }] }
+    let s = Settings { model: "parakeet", gpu: "0000:04:00.0", mic: "alsa_input.usb-mic", preserve_clipboard: false, show_recording_bar: false, words: [Word { hear: "a \"b\"", write: "c" }] }
     let back = std.json.decode<Settings>(std.json.encode(s))?
     assert back == s
     let old = std.json.decode<Settings>("{\"shortcut\":\"F9\"}")?
@@ -49,6 +49,7 @@ test "settings survive a round trip and an older file" {
     assert old.gpu == "auto"
     assert old.mic == "auto"
     assert old.show_recording_bar
+    assert old.preserve_clipboard
 }
 
 test "GPU preferences follow the card when the engine changes device order" {
@@ -442,4 +443,31 @@ test "release tail waits for delayed speech and caps on noise" {
     assert !tail_done(1000.0, 1260.0, 1350.0)
     assert tail_done(1000.0, 1260.0, 1380.0)
     assert tail_done(1000.0, 1440.0, 1450.0)
+}
+
+test "first download fits available video memory" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let paths = Paths { config: "/settings", data: "/data", runtime: "/tmp" }
+            let limit = memory_needed(model_by_id("whisper-large-v3").bytes)
+            assert first_model(paths, 0) == "parakeet"
+            assert first_model(paths, limit - 1) == "parakeet"
+            assert first_model(paths, limit) == "whisper-large-v3"
+        }
+    }
+}
+
+test "dictation cannot type control keys from dictionary replacements" {
+    let words = [Word { hear: "line", write: "hello\r\nthere\tand\u{1b}more" }]
+    assert finish_text("line", false, words) == "hello there and more"
+    assert finish_text("café 日本語", false, []) == "café 日本語"
+}
+
+test "unbinding the dictation key leaves cancellation available" {
+    assert !release_hold_lua().contains("murmur_escape")
+    assert unbind_lua().contains("murmur_escape")
+    assert bind_lua("Control_R").contains(release_hold_lua())
+    assert hold_lua("Control_R", true) == bind_lua("Control_R")
+    assert hold_lua("Alt_R", false) == bind_lua("Alt_R")
+    assert hold_lua("Alt_R", true) == release_hold_lua()
 }

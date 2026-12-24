@@ -28,6 +28,7 @@ pub enum Target {
     Mic,
     Shortcut,
     CleanUp,
+    PreserveClipboard,
     KeepHistory,
     ShowRecordingBar,
     Choice(u64),
@@ -483,9 +484,9 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
 priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
     let x = view.x + m.gutter
     let w = view.w - m.gutter * 2.0
-    let labels: [str; 7] = ["Model", "GPU", "Microphone", "Hold to speak", "Clean up speech", "Keep history", "Show recording bar"]
+    let labels: [str; 8] = ["Model", "GPU", "Microphone", "Hold to speak", "Clean up speech", "Keep history", "Preserve clipboard", "Show recording bar"]
     let count = labels.len()
-    let row = std.f64.clamp(view.h / count.to_f64(), m.e * 2.25, m.e * if m.narrow { 4.4 } else { 3.6 })
+    let row = std.f64.clamp(view.h / count.to_f64(), m.e * 1.95, m.e * if m.narrow { 4.4 } else { 3.6 })
     let y = view.y - v.scroll
     for i in 0..count {
         let cy = y + (row - m.px) * 0.5
@@ -497,6 +498,7 @@ priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metric
             3 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.shortcut, s.shortcuts, .Shortcut),
             4 => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, .CleanUp),
             5 => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, .KeepHistory),
+            6 => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, .PreserveClipboard),
             _ => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, .ShowRecordingBar),
         }
         if i + 1 < count { c.fill(Rect { x, y: y + row - m.px, w, h: m.px }.snap(), 0.0, 0x311c23ffu32) }

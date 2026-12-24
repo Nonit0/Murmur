@@ -1,0 +1,13 @@
+#!/bin/bash
+# omarchy:summary=Remove Murmur and keep its models, settings, and history
+# omarchy:requires-sudo=true
+set -eu
+
+root=${XDG_CONFIG_HOME:-$HOME/.config}
+systemctl --user disable --now murmur.service
+if [[ $(omarchy-default-dictation 2>/dev/null || true) == murmur ]]; then
+  rm -f -- "$root/omarchy/defaults/dictation"
+fi
+rm -f -- "$root/murmur/omarchy"
+omarchy-restart-hyprctl
+omarchy-pkg-drop murmur-dictation-bin

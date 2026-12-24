@@ -126,7 +126,13 @@ pub fn replace_words(s: str, words: [Word]) -> str {
 /// The full path from engine output to finished text.
 pub fn finish_text(raw: str, clean: bool, words: [Word]) -> str {
     let line = one_line(strip_annotations(raw))
-    replace_words(if clean { tidy(line) } else { line }, words)
+    let replaced = replace_words(if clean { tidy(line) } else { line }, words)
+    let safe = ""
+    for ch in replaced.chars() {
+        let cp: u32 = ch
+        if cp < 32 || (cp >= 127 && cp < 160) { safe.push(" ") } else { std.text.push_char(mut safe, ch) }
+    }
+    one_line(safe)
 }
 
 /// Whisper leans toward spellings it has just seen, so it gets the dictionary's right-hand side.
