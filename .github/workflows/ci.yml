@@ -15,15 +15,22 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install Blood 0.0.20
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.20/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
-          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.20
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=blood-0.0.20-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.20/$archive" -o "$archive"
+          echo "84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7  $archive" | sha256sum --check
+          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/toolchains/v0.0.20"
+          tar -xzf "$archive" -C "$HOME/.blood/toolchains/v0.0.20"
+          ln -s ../toolchains/v0.0.20/blood "$HOME/.blood/bin/blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, lint, and audit

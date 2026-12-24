@@ -1,5 +1,11 @@
 # Murmur
 
+[![CI](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml)
+[![Blood Security](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml)
+[![Latest release](https://img.shields.io/github/v/release/mattmartinez/Murmur?style=flat-square&label=release&color=2da44e)](https://github.com/mattmartinez/Murmur/releases/latest)
+[![Blood 0.0.20](https://img.shields.io/badge/Blood-0.0.20-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.20)
+[![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
+
 Murmur is background dictation for Linux Wayland desktops, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
 
 ![Murmur on Hyprland with Dictionary, History, and Settings side by side and the active recorder below](docs/overview.png)

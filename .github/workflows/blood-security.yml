@@ -1,0 +1,56 @@
+name: Blood Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Scan Blood sources and permissions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify blood-scanner 0.2.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/hashgraph-online/blood-scanner/releases/download/v0.2.0/blood-scanner-linux-x86_64 -o blood-scanner
+          echo "7e2d49db2674c5bfb6d612494660d997a58f2b06837e9de001929308b9325609  blood-scanner" | sha256sum --check
+          chmod +x blood-scanner
+
+      - name: Scan the checkout and report changes in access
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n $BASE && $BASE != 0000000000000000000000000000000000000000 ]]; then
+            mkdir "$RUNNER_TEMP/base"
+            git archive "$BASE" | tar -x -C "$RUNNER_TEMP/base"
+            args+=(--diff-base "$RUNNER_TEMP/base")
+          fi
+          "$RUNNER_TEMP/blood-scanner" scan . --profile public-registry "${args[@]}" \
+            --format markdown --report "json=$RUNNER_TEMP/scan.json" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Reject high severity findings outside Murmur's native interface
+        run: |
+          jq -e '
+            .schemaVersion == "blood-scan-result.v2" and
+            (.rules | length > 0) and
+            all(.rules[];
+              .outcome != "failed" or
+              (.severity != "high" and .severity != "critical") or
+              (.severity == "high" and (.id == "UNSAFE_CODE" or .id == "FFI_SELF"))
+            )
+          ' "$RUNNER_TEMP/scan.json"
