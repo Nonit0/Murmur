@@ -53,26 +53,33 @@ To start it with Hyprland, add this line to `~/.config/hypr/hyprland.lua` with t
 
 1. Hold Right Ctrl and speak.
 2. Release the key. Murmur types the text into the focused app.
+   To talk without holding the key, tap it twice quickly, speak, and press it once to finish.
 3. Press Escape to cancel.
+4. Press Super+Alt+V to type your last dictation again.
 
 The first run downloads a speech model. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
 
-A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. You can pick another key under **Hold to speak** in Settings.
+A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap, and Escape cancels the recording. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
 
-Click the tray drop to open the window. In Dictionary, pair what Murmur hears with what you want it to write.
+Click the tray drop to open the window. Rest the pointer on a setting to see what it does. In Dictionary, pair what Murmur hears with what you want it to write.
+
+To fix a dictation, click its text in History, edit it, and press Enter. Escape keeps the old text. Murmur then lists the phrases you changed, and **Add to dictionary** makes it write them your way from then on. The text you already typed into another app does not change.
 
 | Dictionary | Settings |
 |---|---|
-| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, shortcut, cleanup, history, clipboard, and recording bar](docs/settings.png) |
+| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, and recording bar](docs/settings.png) |
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
 - **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it.
+- **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU when the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off. Escape still cancels.
 
 If you switch windows on Hyprland after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation.
 
-Run `murmur status` to see the loaded model and device, and `murmur help` for every command. If your desktop has no global shortcuts, bind a key to `murmur toggle`.
+If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
+
+Run `murmur status` to see the loaded model and device, and `murmur help` for every command. If your desktop has no global shortcuts, bind keys to `murmur toggle` and `murmur paste-last`.
 
 ## Models
 
@@ -95,7 +102,7 @@ Murmur checks every download against a pinned SHA-256 hash. It frees the model a
 | `~/.local/share/murmur/models/` | Speech models |
 | `~/.cache/murmur/cuda/` | Compiled GPU code |
 
-Set `"language"` in the settings file to a code such as `"de"`, or to `""` to detect it. The default is `"en"`. Restart Murmur after you edit the file.
+Whisper knows more languages than Settings lists. To use one, set `"language"` in the settings file to its code, such as `"th"`, and restart Murmur.
 
 Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 

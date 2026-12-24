@@ -2,13 +2,22 @@
 namespace murmur
 
 priv const RATE: u64 = 16000
+/// How long the pointer rests on a control before its tip shows.
+priv const TIP_MS: f64 = 2000.0
 priv const TAP_MS: f64 = 300.0
+/// The longest gap between the two taps that keep the microphone on.
+priv const DOUBLE_TAP_MS: f64 = 300.0
 priv const TAIL_MS: f64 = 220.0
 priv const TAIL_QUIET_MS: f64 = 120.0
 priv const TAIL_MAX_MS: f64 = 450.0
 priv const TAIL_SPEECH_RMS: f64 = 0.012
 priv const DEAF_MS: f64 = 1500.0
 priv const NOTICE_MS: f64 = 2100.0
+priv const RETRY_NOTICE_MS: f64 = 6000.0
+priv const FOCUS_RETURN_MS: f64 = 300.0
+/// How long pasting waits for the shortcut keys to come up.
+priv const KEYS_UP_MS: f64 = 3000.0
+priv const SPEECH_PEAK: f64 = 0.003
 priv const OPEN_MS: f64 = 350.0
 priv const CLOSE_MS: f64 = 200.0
 priv const BLOOM_MS: f64 = 600.0
@@ -45,12 +54,16 @@ pub linear struct App {
 
     phase: Phase
     held: bool
+    /// When the last tap of the hold key ended.
+    tapped: f64
     began: f64
     ended: f64
     tail_speech: f64
     level: f64
     pcm: Vec<f32>
     chunk: Vec<f32>
+    /// The audio of the last failed dictation. It stays in memory until a dictation succeeds.
+    failed: Vec<f32>
     job: i32
     engine_used: f64
     engine_loaded: bool
@@ -72,8 +85,14 @@ pub linear struct App {
     fetch_seen: u64
     fetch_checking: bool
     said: str
+    /// The window that had focus last, as Hyprland names it.
+    active: str
     focus_changed: bool
+    /// Focus moves before this time come from closing our own window.
+    focus_settled: f64
     pasting: bool
+    /// Typing gives up at this time while keys stay down. Zero once typing has begun.
+    keys_deadline: f64
 
     capsule: Capsule
     rec_open: bool
@@ -95,6 +114,9 @@ pub linear struct App {
     win_canvas: Canvas
     win_moved: Canvas
     copied_until: f64
+    /// Where the pointer is over the window, and when resting there shows a tip. 0 is never.
+    pointer: (f64, f64)
+    tip_due: f64
 }
 
 pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ClipOs, WayOs, CudaOs, ParakeetCudaOs, std.Unsafe }
@@ -143,12 +165,14 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         still: false,
         phase: .Idle,
         held: false,
+        tapped: 0.0,
         began: 0.0,
         ended: 0.0,
         tail_speech: 0.0,
         level: 0.0,
         pcm: [],
         chunk: Vec.filled<f32>(65536, 0.0),
+        failed: [],
         job: 0,
         engine_used: 0.0,
         engine_loaded: false,
@@ -170,8 +194,11 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         fetch_seen: 0,
         fetch_checking: false,
         said: "",
+        active: "",
         focus_changed: false,
+        focus_settled: 0.0,
         pasting: false,
+        keys_deadline: 0.0,
         capsule: Capsule {},
         rec_open: false,
         rec_ready: false,
@@ -191,6 +218,8 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         win_canvas: Canvas.new(0, 0),
         win_moved: Canvas.new(0, 0),
         copied_until: 0.0,
+        pointer: (0.0, 0.0),
+        tip_due: 0.0,
     }
 }
 
@@ -305,7 +334,7 @@ pub fn App.pump_tray(mut a: App) -> bool needs { Platform } {
 
 pub fn App.start_portal_shortcuts(mut a: App) -> bool needs { Platform } {
     if a.omarchy { return true }
-    let started = PortalShortcuts.start(a.settings.shortcut)
+    let started = PortalShortcuts.start(ShortcutKeys { dictate: a.settings.shortcut.clone(), paste: a.settings.paste_shortcut.clone() })
     if move started is .Some(p) {
         a.replace_portal(.Some(move p))
         return true
@@ -360,6 +389,8 @@ pub fn App.pump_portal(mut a: App) -> bool needs { Platform } {
         match ev {
             .Pressed => a.on_event([EV_SHORTCUT, 0, 1, 0, 0]),
             .Released => a.on_event([EV_SHORTCUT, 0, 0, 0, 0]),
+            // The desktop can remember a key that Settings has since turned off.
+            .PasteLast => { if !a.settings.paste_shortcut.is_empty() { a.on_event([EV_SHORTCUT, 2, 1, 0, 0]) } },
             .TriggerChanged => {
                 a.win_dirty = true
                 a.tell_tray()
@@ -392,8 +423,12 @@ pub fn App.pump_speech(mut a: App) needs { Platform } {
 
 /// Releases everything and puts Hyprland back as it was.
 pub fn App.finish(move a: App) needs { Platform } {
+    a.save_edit()
     a.speech.cancel()
-    if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
+    if a.hypr is .Some(dir) {
+        let _ = hypr_eval(dir, unbind_lua())
+        if a.took_right_alt() { hypr_reload(dir) }
+    }
     a.way.type_stop()
     let App { way, mic, speech, clipboard, tray, portal, fetch, fetcher, .. } = move a
     speech.close()
@@ -419,6 +454,9 @@ pub fn App.bind(mut a: App) needs { Platform } {
     if !hypr_eval(dir, rules_lua(19)) { return }
     if hypr_eval(dir, hold_lua(a.settings.shortcut, managed)) {
         log("hold ${shortcut_name(a.settings.shortcut)} to dictate")
+    }
+    if hypr_eval(dir, paste_lua(a.settings.paste_shortcut)) && !a.settings.paste_shortcut.is_empty() {
+        log("press ${shortcut_name(a.settings.paste_shortcut)} to paste the last dictation")
     }
     a.win_dirty = true
     a.tell_tray()
@@ -451,6 +489,10 @@ priv fn App.status(a: App) -> str needs { Platform } {
 
 priv fn App.shortcut_label(a: App) -> str {
     if a.portal is .Some(p) { p.display_shortcut() } else { shortcut_name(a.settings.shortcut) }
+}
+
+priv fn App.paste_label(a: App) -> str {
+    if a.portal is .Some(p) && !a.settings.paste_shortcut.is_empty() { p.display_paste() } else { shortcut_name(a.settings.paste_shortcut) }
 }
 
 /// The tray's hover text.
@@ -546,15 +588,28 @@ priv fn App.report_error(mut a: App, text: str) needs { Platform } {
     a.tell_tray()
 }
 
+/// Why a dictation cannot begin now, or nothing when it can.
+priv fn App.blocker(mut a: App) -> Option<str> needs { Platform } {
+    if !(a.phase is .Idle) { return .Some("busy") }
+    if a.gpus.is_empty() { return .Some("detecting hardware") }
+    if a.need_model() { return .None }
+    let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
+    a.notice(text)
+    .Some(move text)
+}
+
+priv fn App.start_capsule(mut a: App, trigger: Trigger, move capsule: Capsule) needs { Platform } {
+    if a.settings.show_recording_bar || trigger is .Button {
+        a.capsule = move capsule
+        a.show_capsule()
+    } else if a.rec_open {
+        a.close_capsule()
+    }
+}
+
 priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     if a.phase is .Listening { return "ok\n" }
-    if !(a.phase is .Idle) { return "error: busy\n" }
-    if a.gpus.is_empty() { return "error: detecting hardware\n" }
-    if !a.need_model() {
-        let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
-        a.notice(text)
-        return "error: $text\n"
-    }
+    if a.blocker() is .Some(why) { return "error: $why\n" }
     // Focus has to be back in the app that receives the text.
     if a.win_open && a.win_focused { a.hide_window() }
     if !a.mic.start(a.settings.mic) {
@@ -567,13 +622,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     a.began = now_ms()
     a.level = 0.0
     a.pcm.clear()
-    a.said = ""
-    if a.settings.show_recording_bar || trigger is .Button {
-        a.capsule = Capsule { still: a.still }
-        a.show_capsule()
-    } else if a.rec_open {
-        a.close_capsule()
-    }
+    a.start_capsule(trigger, Capsule { still: a.still })
     a.escape(true)
     a.load_engine()
     a.win_dirty = true
@@ -581,13 +630,74 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     "ok\n"
 }
 
+/// Gives focus back to the app that receives the text, and waits for the keys that asked for it.
+priv fn App.begin_without_mic(mut a: App) needs { Platform } {
+    a.ended = now_ms()
+    if a.win_open && a.win_focused {
+        a.drop_window()
+        a.focus_settled = a.ended + FOCUS_RETURN_MS
+    }
+    a.focus_changed = false
+    a.held = false
+}
+
+/// The latest dictation, from this session or from history.
+pub fn App.last_text(a: App) -> str {
+    if !a.said.is_empty() || a.history.is_empty() { a.said.clone() } else { a.history[0].text.clone() }
+}
+
+/// Types the last dictation into the focused app.
+priv fn App.paste_last(mut a: App) -> str needs { Platform } {
+    if !(a.phase is .Idle) { return "error: busy\n" }
+    a.save_edit()
+    let text = a.last_text()
+    if text.is_empty() {
+        a.notice("No recent dictation")
+        return "error: no recent dictation\n"
+    }
+    debug("pasting the last dictation")
+    a.said = move text
+    a.begin_without_mic()
+    a.escape(true)
+    a.type_said()
+    "ok\n"
+}
+
+/// Transcribes the last failed dictation again with the current model and settings.
+priv fn App.retry(mut a: App, trigger: Trigger) -> str needs { Platform } {
+    if a.failed.is_empty() { return "error: nothing to retry\n" }
+    if a.blocker() is .Some(why) { return "error: $why\n" }
+    log("retrying ${a.failed.len() / RATE} s of audio")
+    a.begin_without_mic()
+    a.pcm = a.failed.clone()
+    a.start_capsule(trigger, Capsule { ms: a.pcm.len().to_f64() * 1000.0 / RATE.to_f64(), thinking: true, still: a.still })
+    a.escape(true)
+    a.load_engine()
+    a.run_speech()
+    a.tell_tray()
+    "ok\n"
+}
+
+/// Ends a dictation that went wrong, and keeps its audio when it holds speech.
+priv fn App.fail_dictation(mut a: App, why: str) needs { Platform } {
+    a.mic.stop()
+    let audio = std.mem.replace(mut a.pcm, [])
+    a.settle()
+    a.report_error(why)
+    if loudest(audio) < SPEECH_PEAK { return }
+    a.failed = move audio
+    log("kept ${a.failed.len() / RATE} s of audio for a retry")
+    a.capsule.notice = "$why. Click to retry"
+    a.capsule.retry = true
+    a.notice_until = now_ms() + RETRY_NOTICE_MS
+}
+
 /// Ends capture. The text follows once the engine is done.
 pub fn App.accept(mut a: App) needs { Platform } {
     if !(a.phase is .Listening) { return }
     let now = now_ms()
     if now - a.began < TAP_MS {
-        debug("tap ignored")
-        a.cancel()
+        a.on_tap(now)
         return
     }
     a.focus_changed = false
@@ -595,6 +705,18 @@ pub fn App.accept(mut a: App) needs { Platform } {
     a.ended = now
     a.tail_speech = 0.0
     a.capsule.thinking = true
+}
+
+/// The second of two quick taps of the hold key keeps the microphone on until the next press. Any other tap is dropped.
+priv fn App.on_tap(mut a: App, now: f64) needs { Platform } {
+    if a.held && a.began - a.tapped <= DOUBLE_TAP_MS {
+        debug("double tap, listening until the next press")
+        a.held = false
+        return
+    }
+    debug("tap ignored")
+    if a.held { a.tapped = now }
+    a.cancel()
 }
 
 pub fn App.cancel(mut a: App) needs { Platform } {
@@ -610,9 +732,11 @@ pub fn App.cancel(mut a: App) needs { Platform } {
 
 priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
 
-/// Back to idle, with Escape returned to the user.
+/// Back to idle, with Escape returned to the user and the audio dropped.
 priv fn App.settle(mut a: App) needs { Platform } {
     a.phase = .Idle
+    a.pcm = []
+    a.keys_deadline = 0.0
     a.escape(false)
     if a.reload_pending { a.reload_engine() }
     a.engine_used = now_ms()
@@ -663,15 +787,19 @@ pub fn loudest(pcm: [f32]) -> f64 {
     std.f64.sqrt(best)
 }
 
-priv fn App.transcribe(mut a: App) needs { Platform } {
+pub fn App.transcribe(mut a: App) needs { Platform } {
     a.mic.stop()
     let peak = loudest(a.pcm)
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4")
-    if peak < 0.003 {
+    if peak < SPEECH_PEAK {
         a.settle()
         a.notice(if a.pcm.is_empty() { "No microphone" } else { "No speech heard" })
         return
     }
+    a.run_speech()
+}
+
+priv fn App.run_speech(mut a: App) needs { Platform } {
     // Whisper rejects clips under one second.
     let shortest = RATE * 11 / 10
     if a.pcm.len() < shortest {
@@ -682,15 +810,12 @@ priv fn App.transcribe(mut a: App) needs { Platform } {
     a.job = next_job(a.job)
     let prompt = prompt_for(a.settings.words)
     let ok = a.speech.run(a.pcm, prompt, a.settings.language, a.job)
-    if !ok {
-        a.settle()
-        a.notice("Out of memory")
-    }
+    if !ok { a.fail_dictation("Transcription failed") }
     a.win_dirty = true
 }
 
 /// Handles a report from the speech worker. Reports for older jobs are dropped.
-priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform } {
+pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform } {
     match move event {
         .Gpus { list, most_free } => {
             a.gpus = device_choices(list)
@@ -716,13 +841,17 @@ priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platfor
             a.engine_loaded = false
             a.engine_warm = false
             a.active_device = ""
-            if a.phase is .Listening | .Ending | .Transcribing { a.cancel() }
-            a.report_error("The model did not load")
+            let why = "The model did not load"
+            match a.phase {
+                // The run that follows loads the model again, with everything said until then.
+                .Listening | .Ending => (),
+                .Transcribing => a.fail_dictation(why),
+                .Idle | .Typing => a.report_error(why),
+            }
         },
         .RunFailed { job, .. } => {
             if !(a.phase is .Transcribing) || job != a.job { return }
-            a.settle()
-            a.report_error("Transcription failed")
+            a.fail_dictation("Transcription failed")
         },
         .Text { job, text: raw_text, .. } => {
             if !(a.phase is .Transcribing) || job != a.job { return }
@@ -732,30 +861,62 @@ priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platfor
 }
 
 pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
-    let text = finish_text(raw_text, a.settings.clean_up, a.settings.words)
+    let text = finish_text(raw_text, a.settings.clean_up, a.settings.language, a.settings.words)
     if text.is_empty() {
         a.settle()
         a.notice("No speech heard")
         return
     }
+    a.failed = []
     if a.settings.keep_history { a.remember(text) }
     a.said = text.clone()
     if a.focus_changed {
         a.prevent_insertion()
         return
     }
+    a.type_said()
+}
+
+/// Sends the last dictation to the focused app. The keys of a shortcut may still be down, or the hold key down again.
+priv fn App.type_said(mut a: App) needs { Platform } {
     a.phase = .Typing
-    a.pasting = !a.settings.preserve_clipboard && a.copy_text("$text ") && a.way.type_paste()
+    if a.hypr.is_some() { a.keys_deadline = now_ms() + KEYS_UP_MS } else { a.start_typing() }
+}
+
+priv fn App.start_typing(mut a: App) needs { Platform } {
+    a.keys_deadline = 0.0
+    let text = "${a.said} "
+    a.pasting = !a.settings.preserve_clipboard && a.copy_text(text) && a.way.type_paste()
     if a.pasting { return }
     let keys: Vec<u32> = []
-    for c: u32 in "$text ".chars() { keys.push(c) }
+    for c: u32 in text.chars() { keys.push(c) }
     if !a.way.type_start(keys) {
         log("this desktop has no virtual keyboard")
-        a.offer_copy(text)
+        a.offer_copy(a.said.clone())
     }
 }
 
-pub fn App.focus_moved(mut a: App) needs { Platform } {
+/// Begins typing once the shortcut keys are up, or gives up when they stay down.
+priv fn App.await_keys(mut a: App) needs { Platform } {
+    let held = if a.hypr is .Some(dir) { keys_held(dir) } else { false }
+    if !held {
+        a.start_typing()
+    } else if now_ms() >= a.keys_deadline {
+        a.settle()
+        a.notice("Keys are still down. Use copy-last")
+    }
+}
+
+/// Learns which window has focus before the first event names one.
+pub fn App.find_focus(mut a: App) needs { Platform } {
+    if a.hypr is .Some(dir) { a.active = active_window(dir) }
+}
+
+/// Stops the text when another window takes focus. A new title on the same window is not a move.
+pub fn App.focus_moved(mut a: App, window: str) needs { Platform } {
+    if window == a.active { return }
+    a.active = window.clone()
+    if now_ms() < a.focus_settled { return }
     if a.phase is .Ending | .Transcribing { a.focus_changed = true }
     if a.phase is .Typing {
         a.way.type_stop()
@@ -765,11 +926,16 @@ pub fn App.focus_moved(mut a: App) needs { Platform } {
 
 priv fn App.prevent_insertion(mut a: App) needs { Platform } {
     a.settle()
+    log("kept the text back because another window took focus")
     a.notice("Focus changed. Use copy-last")
 }
 
 /// Moves the text along, and finishes the dictation once the app has all of it.
 pub fn App.step_typing(mut a: App) needs { Platform } {
+    if a.keys_deadline > 0.0 {
+        a.await_keys()
+        return
+    }
     if a.way.type_step() { return }
     let how = if a.pasting { "pasted" } else { "typed" }
     log("$how ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
@@ -792,13 +958,70 @@ priv fn App.remember(mut a: App, text: str) needs { Platform } {
     a.history.insert(0, Entry { at, text: text.clone() }) ?? ()
     a.history.truncate(HISTORY_MAX)
     save_history(a.paths, a.history)
+    a.win.history_grew(a.history.len())
     a.win.revision += 1
     a.win.copied = .None
     a.win_dirty = true
 }
 
+/// Opens a dictation for correction, with the caret at the end.
+priv fn App.begin_edit(mut a: App, i: u64) needs { Platform } {
+    if i >= a.history.len() { return }
+    debug("correcting a dictation")
+    a.win.draft.text = a.history[i].text.clone()
+    a.win.draft.end()
+    a.win.edit = .Some(i)
+    a.win.focus = .Draft
+    a.win.reveal = .Some(i)
+    a.win.revision += 1
+}
+
+/// Closes the correction without keeping it.
+priv fn App.drop_edit(mut a: App) {
+    a.win.edit = .None
+    a.win.draft.clear()
+    if a.win.focus is .Draft { a.win.focus = .None }
+    a.win.revision += 1
+    a.win_dirty = true
+}
+
+/// Keeps the correction and offers its changed phrases for the dictionary.
+priv fn App.save_edit(mut a: App) needs { Platform } {
+    let .Some(i) = a.win.edit else { return }
+    let text = typeable(a.win.draft.text)
+    a.drop_edit()
+    let before = a.history[i].text.clone()
+    if text.is_empty() || text == before {
+        debug("the correction changed nothing")
+        return
+    }
+    if i == 0 && a.said == before { a.said = text.clone() }
+    // A second correction of the same entry still teaches what the first one did.
+    let heard = before
+    for o in a.win.offers { if o.entry == i { heard = o.heard.clone() } }
+    a.win.offers.retain(|o| o.entry != i)
+    let learned = learn_words(heard, text, a.settings.words)
+    log("corrected a dictation, ${learned.len()} phrases to learn")
+    if !learned.is_empty() { a.win.reveal = .Some(i) }
+    for word in move learned { a.win.offers.push(WordOffer { entry: i, heard: heard.clone(), word: move word, added: false }) }
+    a.history[i].text = move text
+    save_history(a.paths, a.history)
+}
+
+/// Adds an offered phrase to the dictionary.
+priv fn App.learn(mut a: App, j: u64) needs { Platform } {
+    if j >= a.win.offers.len() || a.win.offers[j].added { return }
+    teach(mut a.settings.words, a.win.offers[j].word)
+    a.win.offers[j].added = true
+    save_settings(a.paths, a.settings)
+    log("learned a phrase, ${a.settings.words.len()} in the dictionary")
+}
+
 pub fn App.forget(mut a: App) needs { Platform } {
     a.said = ""
+    a.failed = []
+    a.drop_edit()
+    a.win.offers.clear()
     a.history.clear()
     save_history(a.paths, a.history)
     a.win.revision += 1
@@ -903,6 +1126,9 @@ pub fn App.hide_window(mut a: App) needs { Platform } {
 }
 
 priv fn App.drop_window(mut a: App) needs { Platform } {
+    a.save_edit()
+    a.hide_tip()
+    a.win.offers.retain(|o| !o.added)
     a.way.win_close()
     debug("window closed")
     a.win_open = false
@@ -918,10 +1144,14 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     let wall = std.sys.Clock.wall()
     let names: Vec<str> = []
     for m in models() { names.push(m.name.clone()) }
+    let languages: Vec<str> = []
+    for l in language_choices() { languages.push(l.1.clone()) }
     let keys: Vec<str> = []
+    let paste_keys: Vec<str> = []
     let portal_configure = if a.portal is .Some(p) { p.can_configure() } else { false }
     if !portal_configure {
         for c in shortcut_choices() { keys.push(c.1.clone()) }
+        for c in paste_choices() { paste_keys.push(c.1.clone()) }
     }
     let devices: Vec<str> = []
     let selected = if a.gpus.is_empty() { "Detecting" } else { gpu_name(a.gpus, a.settings.gpu) }
@@ -956,10 +1186,14 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
         gpus: move devices,
         mic: move selected_mic,
         mics: move mic_labels,
+        language: language_name(a.settings.language),
+        languages: move languages,
         now: wall.ns / 1000000000,
         offset: std.sys.Clock.zone_offset(wall) ?? 0,
         models: move names,
         shortcuts: move keys,
+        paste_shortcut: a.paste_label(),
+        paste_shortcuts: move paste_keys,
     }
 }
 
@@ -970,6 +1204,11 @@ priv fn App.draw_window(mut a: App, now: f64) needs { Platform } {
     }
     if a.win.copied.is_some() && now >= a.copied_until {
         a.win.copied = .None
+        a.win_dirty = true
+    }
+    if a.tip_due > 0.0 && now >= a.tip_due {
+        a.tip_due = 0.0
+        a.win.tip = .Some(a.pointer)
         a.win_dirty = true
     }
     if !a.win_ready { return }
@@ -1012,7 +1251,8 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
     let menu = a.win.menu
     a.win.menu = .None
     a.win_dirty = true
-    if what is .Hear | .Write | .Filter { a.win.focus = what }
+    if !(what is .Draft | .None | .Drag) { a.save_edit() }
+    if what is .Hear | .Write | .Filter | .Draft { a.win.focus = what }
     match what {
         .Minimize | .Close => a.hide_window(),
         .Tab(i) => a.open_tab(i),
@@ -1029,18 +1269,24 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
                 a.copied_until = now_ms() + COPIED_MS
             }
         },
+        .Edit(i) => a.begin_edit(i),
+        .Learn(j) => a.learn(j),
+        .Skip(j) => {
+            let _ = a.win.offers.try_remove(j)
+            a.win.revision += 1
+        },
         .Add => a.add_word(),
         .Remove(i) => {
             if a.settings.words.try_remove(i).is_some() { save_settings(a.paths, a.settings) }
         },
-        .Model | .Gpu => { if menu != what { a.win.menu = what } },
+        .Model | .Gpu | .Language => { if menu != what { a.win.menu = what } },
         .Mic => {
             if menu != what {
                 a.mics = list_audio_sources()
                 a.win.menu = what
             }
         },
-        .Shortcut => {
+        .Shortcut | .PasteShortcut => {
             if a.configure_portal_shortcuts() { return }
             if menu != what { a.win.menu = what }
         },
@@ -1063,11 +1309,13 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .Hint => a.open_tab(TAB_SETTINGS),
         .Record => { let _ = a.listen(.Button) },
-        .None | .Drag | .Hear | .Write | .Filter => (),
+        .None | .Drag | .Row(_) | .Hear | .Write | .Filter | .Draft | .Save => (),
     }
 }
 
 priv fn App.open_tab(mut a: App, i: u64) needs { Platform } {
+    a.save_edit()
+    a.win.offers.retain(|o| !o.added)
     a.win.tab = i
     if i == TAB_SETTINGS { a.mics = list_audio_sources() }
     a.win.search = false
@@ -1112,6 +1360,7 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         log("model set to ${all[i].name}")
         a.stop_fetch()
         a.reload_engine()
+        a.check_language()
     } else if menu is .Gpu {
         if i >= a.gpus.len() || a.gpus[i].id == a.settings.gpu { return }
         a.settings.gpu = a.gpus[i].id.clone()
@@ -1120,18 +1369,39 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         if i >= a.mics.len() || a.mics[i].id == a.settings.mic { return }
         a.settings.mic = a.mics[i].id.clone()
         log("microphone set to ${a.mics[i].name}")
+    } else if menu is .Language {
+        let all = language_choices()
+        if i >= all.len() || all[i].0 == a.settings.language { return }
+        a.settings.language = all[i].0.clone()
+        log("language set to ${all[i].1}")
+        a.check_language()
     } else {
-        let keys = shortcut_choices()
-        if i >= keys.len() { return }
-        a.settings.shortcut = keys[i].0.clone()
-        if a.portal.is_some() {
-            if !a.start_portal_shortcuts() { a.drop_portal() }
-        } else {
-            a.bind()
-        }
+        a.choose_keys(menu is .PasteShortcut, i)
     }
     save_settings(a.paths, a.settings)
     a.tell_tray()
+}
+
+/// Whether our hold key replaced Omarchy's own bind of Right Alt.
+priv fn App.took_right_alt(a: App) -> bool { a.omarchy && a.settings.shortcut == "Alt_R" }
+
+/// Says so when the chosen model cannot hear the chosen language.
+priv fn App.check_language(mut a: App) needs { Platform } {
+    let model = model_by_id(a.settings.model)
+    if !model.speaks(a.settings.language) { a.notice("${model.name} has no ${language_name(a.settings.language)}") }
+}
+
+priv fn App.choose_keys(mut a: App, pastes: bool, i: u64) needs { Platform } {
+    let keys = if pastes { paste_choices() } else { shortcut_choices() }
+    if i >= keys.len() { return }
+    let took_alt = a.took_right_alt()
+    if pastes { a.settings.paste_shortcut = keys[i].0.clone() } else { a.settings.shortcut = keys[i].0.clone() }
+    if a.portal.is_none() {
+        a.bind()
+        if took_alt && !a.took_right_alt() && a.hypr is .Some(dir) { hypr_reload(dir) }
+    } else if !a.start_portal_shortcuts() {
+        a.drop_portal()
+    }
 }
 
 /// A resize edge under the pointer: 1 top, 2 bottom, 4 left, 8 right.
@@ -1146,23 +1416,32 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
     if surface == SURF_RECORDER {
         let t = if a.capsule.notice.is_empty() { rec_target(x, y) } else { RecTarget.None }
         a.capsule.hover = t
-        a.way.set_cursor(if t is .None { CUR_DEFAULT } else { CUR_POINTER })
+        a.way.set_cursor(if t is .None && !a.capsule.retry { CUR_DEFAULT } else { CUR_POINTER })
         return
     }
     let edge = a.edge_at(x, y)
     let t = if edge != 0 { Target.None } else { a.win.target_at(x, y) }
     if t != a.win.hover || !a.win.inside {
+        a.hide_tip()
         a.win.hover = t
         a.win.inside = true
         a.win_dirty = true
     }
+    a.pointer = (x, y)
+    if a.win.tip.is_none() { a.tip_due = if tip_text(t).is_empty() { 0.0 } else { now_ms() + TIP_MS } }
     a.way.set_cursor(match edge {
         1 | 2 => CUR_NS,
         4 | 8 => CUR_EW,
         5 | 10 => CUR_NWSE,
         6 | 9 => CUR_NESW,
-        _ => if t is .None | .Drag { CUR_DEFAULT } else if t is .Filter | .Hear | .Write { CUR_TEXT } else { CUR_POINTER },
+        _ => if t is .None | .Drag | .Row(_) { CUR_DEFAULT } else if t is .Filter | .Hear | .Write | .Edit(_) | .Draft { CUR_TEXT } else { CUR_POINTER },
     })
+}
+
+priv fn App.hide_tip(mut a: App) {
+    a.tip_due = 0.0
+    if a.win.tip.is_some() { a.win_dirty = true }
+    a.win.tip = .None
 }
 
 pub fn App.on_leave(mut a: App, surface: i32) {
@@ -1170,6 +1449,7 @@ pub fn App.on_leave(mut a: App, surface: i32) {
         a.capsule.hover = .None
         return
     }
+    a.hide_tip()
     a.win.hover = .None
     a.win.inside = false
     a.win_dirty = true
@@ -1177,7 +1457,11 @@ pub fn App.on_leave(mut a: App, surface: i32) {
 
 pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) needs { Platform } {
     if surface == SURF_RECORDER {
-        if pressed || !a.capsule.notice.is_empty() { return }
+        if pressed { return }
+        if !a.capsule.notice.is_empty() {
+            if a.capsule.retry { let _ = a.retry(.Button) }
+            return
+        }
         match rec_target(x, y) {
             .Cancel => a.cancel(),
             .Accept => a.accept(),
@@ -1186,6 +1470,7 @@ pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) ne
         return
     }
     let t = a.win.target_at(x, y)
+    a.hide_tip()
     a.win_dirty = true
     if pressed {
         a.win.outline = false
@@ -1201,11 +1486,24 @@ pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) ne
     }
     let same = t == a.win.down
     a.win.down = .None
-    if same { a.press(t) }
+    if same { a.press_at(t, x, y) }
+}
+
+/// Presses a control. On text, the caret goes where the pointer is.
+priv fn App.press_at(mut a: App, t: Target, x: f64, y: f64) needs { Platform } {
+    // Pressing can save another correction and move the rows, so the place comes first.
+    let caret: Option<u64> = match t {
+        .Edit(i) if i < a.history.len() => .Some(a.win.offset_at(mut a.kit, a.history[i].text, (x, y))),
+        .Draft => .Some(a.win.offset_at(mut a.kit, a.win.draft.text.clone(), (x, y))),
+        _ => .None,
+    }
+    a.press(t)
+    if caret is .Some(at) { a.win.draft.caret = at }
 }
 
 pub fn App.on_axis(mut a: App, surface: i32, delta: f64) {
     if surface != SURF_WINDOW { return }
+    a.hide_tip()
     a.win.scroll = std.f64.clamp(a.win.scroll + delta * 3.0 * a.win.scale, 0.0, a.win.scroll_max)
     a.win.menu = .None
     a.win_dirty = true
@@ -1229,7 +1527,7 @@ priv const KEY_BACK_TAB: i32 = 0xfe20
 priv const KEY_SPACE: i32 = 0x20
 priv const KEY_V: i32 = 0x76
 
-priv fn App.in_field(a: App) -> bool { a.win.focus is .Filter | .Hear | .Write }
+priv fn App.in_field(a: App) -> bool { a.win.focus is .Filter | .Hear | .Write | .Draft }
 
 /// Changes the focused field and keeps the search results in step.
 priv fn App.edit(mut a: App, key: i32, text: str) {
@@ -1238,6 +1536,10 @@ priv fn App.edit(mut a: App, key: i32, text: str) {
         .Filter => edit_field(mut a.win.filter, key, text),
         .Hear => edit_field(mut a.win.hear, key, text),
         .Write => edit_field(mut a.win.write, key, text),
+        .Draft => {
+            edit_field(mut a.win.draft, key, text)
+            a.win.reveal = a.win.edit
+        },
         _ => (),
     }
     if a.win.focus is .Filter { a.win.scroll = 0.0 }
@@ -1264,27 +1566,37 @@ pub fn App.on_text(mut a: App, cp: i32) {
 }
 
 pub fn App.on_key(mut a: App, key: i32, ctrl: bool) needs { Platform } {
+    a.hide_tip()
     a.win_dirty = true
     match key {
         KEY_ESCAPE => {
             if !(a.win.menu is .None) { a.win.menu = .None }
+            else if a.win.edit.is_some() { a.drop_edit() }
             else if a.win.search { a.open_tab(TAB_HISTORY) }
             else { a.hide_window() }
         },
         KEY_TAB => a.move_focus(true),
         KEY_BACK_TAB => a.move_focus(false),
         KEY_ENTER | KEY_PAD_ENTER => {
-            if a.win.focus is .Hear | .Write { a.add_word() } else if !a.in_field() { a.press_focus() }
+            if a.win.focus is .Hear | .Write { a.add_word() } else if a.win.focus is .Draft { a.save_edit() } else if !a.in_field() { a.press_focus() }
         },
         KEY_SPACE => { if !a.in_field() { a.press_focus() } },
         KEY_BACKSPACE if ctrl => match a.win.focus {
             .Filter => a.win.filter.backspace_word(),
             .Hear => a.win.hear.backspace_word(),
             .Write => a.win.write.backspace_word(),
+            .Draft => {
+                a.win.draft.backspace_word()
+                a.win.reveal = a.win.edit
+            },
             _ => (),
         },
         KEY_BACKSPACE | KEY_DELETE | KEY_LEFT | KEY_RIGHT | KEY_HOME | KEY_END => a.edit(key, ""),
-        KEY_V if ctrl => { if a.in_field() { let text = a.paste_text(); a.edit(0, text) } },
+        KEY_V if ctrl => { if a.in_field() { let text = a.paste_text().replace("\n", " "); a.edit(0, text) } },
+        KEY_UP | KEY_DOWN if a.win.focus is .Draft => {
+            a.win.step += if key == KEY_UP { -1 } else { 1 }
+            a.win.reveal = a.win.edit
+        },
         KEY_UP => a.on_axis(SURF_WINDOW, -14.0),
         KEY_DOWN => a.on_axis(SURF_WINDOW, 14.0),
         KEY_PAGE_UP => a.on_axis(SURF_WINDOW, -80.0),
@@ -1303,7 +1615,7 @@ priv fn App.move_focus(mut a: App, forward: bool) {
     let stops: Vec<Target> = []
     let skip = !(a.win.menu is .None)
     for h in a.win.hits {
-        if h.what is .None | .Drag { continue }
+        if h.what is .None | .Drag | .Row(_) { continue }
         if skip && !(h.what is .Choice(_)) { continue }
         stops.push(h.what)
     }
@@ -1352,8 +1664,10 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
         EV_SHORTCUT => {
             if e[1] == 1 {
                 if e[2] == 1 { a.cancel() }
+            } else if e[1] == 2 {
+                if e[2] == 1 { let _ = a.paste_last() }
             } else if e[2] == 1 {
-                // Pressing the key also ends a dictation that began with a click.
+                // Pressing the key also ends a dictation that began with a click or a double tap.
                 if a.phase is .Listening && !a.held { a.accept() } else { let _ = a.listen(.Hold) }
             } else if a.held {
                 a.accept()
@@ -1369,9 +1683,7 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
         a.hear(now, dt)
         let ms = now - a.began
         if a.mic.take_error() || (a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty()) {
-            a.mic.stop()
-            a.settle()
-            a.report_error("No microphone")
+            a.fail_dictation(if a.pcm.is_empty() { "No microphone" } else { "The microphone stopped" })
         } else if a.phase is .Listening && ms > LONGEST_MS {
             a.accept()
         } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, now) {
@@ -1397,7 +1709,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     let wait: Option<f64> = .None
     let sooner: f64 = 1.0e12
     if a.phase is .Listening | .Ending { sooner = 16.0 }
-    if a.phase is .Typing { sooner = 3.0 }
+    if a.phase is .Typing { sooner = if a.keys_deadline > 0.0 { 5.0 } else { 3.0 } }
     if a.rec_open {
         let due = if a.rec_ready { std.f64.max(0.0, a.rec_drawn + FRAME_MS - now) } else { 50.0 }
         sooner = std.f64.min(sooner, due)
@@ -1406,6 +1718,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
         let moving = a.win_closing.is_some() || a.win_shown == 0.0 || (!a.still && now - a.win_shown < BLOOM_MS)
         if a.win_ready && (moving || a.win_dirty) { sooner = 0.0 } else if moving { sooner = std.f64.min(sooner, 50.0) }
         if a.win.copied.is_some() { sooner = std.f64.min(sooner, std.f64.max(1.0, a.copied_until - now)) }
+        if a.tip_due > 0.0 { sooner = std.f64.min(sooner, std.f64.max(1.0, a.tip_due - now)) }
     }
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
@@ -1422,13 +1735,16 @@ pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
         "stop" => a.accept(),
         "toggle" => if a.phase is .Listening { a.accept() } else { return a.listen(.Command) },
         "cancel" => a.cancel(),
+        "retry" => return a.retry(.Command),
         "show" => a.show_window(),
         "hide" => a.hide_window(),
         "quit" => a.quit = true,
         "clear" => a.forget(),
+        "paste-last" => return a.paste_last(),
         "copy-last" => {
-            if a.said.is_empty() { return "error: no recent dictation\n" }
-            let text = a.said.clone()
+            a.save_edit()
+            let text = a.last_text()
+            if text.is_empty() { return "error: no recent dictation\n" }
             if !a.copy_text(text) { return "error: clipboard unavailable\n" }
         },
         "status" => {

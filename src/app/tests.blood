@@ -2,13 +2,13 @@
 namespace murmur
 
 test "tidy drops fillers and keeps sentences whole" {
-    assert tidy("um just finished the first build and uh wrote this") == "Just finished the first build and wrote this"
-    assert tidy("So, um, I think it works.") == "So, I think it works."
-    assert tidy("Um, the pods are fine, uh. next one") == "The pods are fine. Next one"
-    assert tidy("The umbrella is uhm red") == "The umbrella is red"
-    assert tidy("um") == ""
-    assert tidy("iPhone calls drop") == "iPhone calls drop"
-    assert tidy("être ou ne pas être") == "Être ou ne pas être"
+    assert tidy("um just finished the first build and uh wrote this", "en") == "Just finished the first build and wrote this"
+    assert tidy("So, um, I think it works.", "en") == "So, I think it works."
+    assert tidy("Um, the pods are fine, uh. next one", "en") == "The pods are fine. Next one"
+    assert tidy("The umbrella is uhm red", "en") == "The umbrella is red"
+    assert tidy("um", "en") == ""
+    assert tidy("iPhone calls drop", "en") == "iPhone calls drop"
+    assert tidy("être ou ne pas être", "en") == "Être ou ne pas être"
 }
 
 test "annotations from the engine never reach the cursor" {
@@ -35,8 +35,73 @@ test "dictionary replaces whole words in any case" {
 
 test "finished text is one line" {
     let words: Vec<Word> = [Word { hear: "blood line", write: "Bloodline" }]
-    assert finish_text(" um open the\nblood line demo \n", true, words) == "Open the Bloodline demo"
-    assert finish_text(" um open the\nblood line demo \n", false, words) == "um open the Bloodline demo"
+    assert finish_text(" um open the\nblood line demo \n", true, "en", words) == "Open the Bloodline demo"
+    assert finish_text(" um open the\nblood line demo \n", false, "en", words) == "um open the Bloodline demo"
+}
+
+test "cleanup takes words that end in any letter" {
+    assert finish_text("I went to a café. um, voilà!", true, "en", []) == "I went to a café. Voilà!"
+    assert finish_text("я пришёл в кафе, привет.", true, "ru", []) == "Я пришёл в кафе, привет."
+    assert finish_text("これは日本語です。", true, "ja", []) == "これは日本語です。"
+    assert finish_text("مرحبا بكم في المقهى", true, "ar", []) == "مرحبا بكم في المقهى"
+    assert finish_text("é", true, "", []) == "É"
+}
+
+test "um stays a word outside English" {
+    assert tidy("Wir treffen uns um acht, uh, vor dem Haus.", "de") == "Wir treffen uns um acht, vor dem Haus."
+    assert tidy("um carro", "") == "Um carro"
+    assert finish_text("um carro", true, "pt", []) == "Um carro"
+}
+
+priv fn learned(before: str, after: str) -> str {
+    let out = ""
+    for w in learn_words(before, after, [Word { hear: "blood line", write: "Bloodline" }]) { out.push("${w.hear}>${w.write};") }
+    out
+}
+
+test "a correction teaches the phrases it changed" {
+    assert learned("I use hyper land and cube control daily.", "I use Hyprland and kubectl daily.") == "hyper land>Hyprland;cube control>kubectl;"
+    assert learned("Hyper land, please", "Hyprland please") == "Hyper land>Hyprland;"
+    assert learned("push it to github", "push it to GitHub") == "github>GitHub;"
+    assert learned("I like Hyperland's bar", "I like Hyprland's bar") == "Hyperland>Hyprland;"
+    assert learned("café owe lay", "café olé") == "owe lay>olé;"
+    // The same mistake twice is one phrase.
+    assert learned("jason in, jason out", "JSON in, JSON out") == "jason>JSON;"
+}
+
+test "a correction that is not a spelling teaches nothing" {
+    assert learned("same words", "same words") == ""
+    assert learned("wait, the pods are fine", "Wait. The pods are fine!") == ""
+    assert learned("Run It", "Run it") == ""
+    assert learned("go to far", "go too far") == ""
+    assert learned("the pods", "the new pods") == ""
+    assert learned("the the pods", "the pods") == ""
+    assert learned("open blood line", "open Bloodline") == ""
+    assert learned("we could maybe look at this one tomorrow", "it can wait") == ""
+    assert learned("", "words") == ""
+    // The comma would keep this phrase from matching.
+    assert learned("use cube, control now", "use kubectl now") == ""
+}
+
+test "a learned phrase fixes the next dictation" {
+    let words: Vec<Word> = [Word { hear: "hyper land", write: "Hyprland" }]
+    teach(mut words, Word { hear: "Hyprland lock", write: "Hyprlock" })
+    assert finish_text("open hyper land lock", false, "en", words) == "open Hyprlock"
+    teach(mut words, Word { hear: "Hyper  Land", write: "Hyperland" })
+    assert words.len() == 2
+    assert words[0].write == "Hyperland"
+}
+
+test "every language in Settings is one that Whisper knows" {
+    let vocab = Vocab.new(MULTILINGUAL_VOCAB)
+    for c in language_choices() { assert c.0.is_empty() || vocab.language(c.0).is_some() }
+    assert language_name("") == "Automatic"
+    assert language_name("de") == "German"
+    assert language_name("th") == "th"
+    assert model_by_id("parakeet").speaks("de")
+    assert model_by_id("parakeet").speaks("")
+    assert !model_by_id("parakeet").speaks("ja")
+    assert model_by_id("whisper-small").speaks("ja")
 }
 
 test "settings survive a round trip and an older file" {
@@ -45,9 +110,11 @@ test "settings survive a round trip and an older file" {
     assert back == s
     let old = std.json.decode<Settings>("{\"shortcut\":\"F9\"}")?
     assert old.shortcut == "F9"
+    assert old.paste_shortcut == "SUPER + ALT + V"
     assert old.model == "whisper-large-v3"
     assert old.gpu == "auto"
     assert old.mic == "auto"
+    assert old.language == "en"
     assert old.show_recording_bar
     assert old.preserve_clipboard
 }
@@ -459,15 +526,25 @@ test "first download fits available video memory" {
 
 test "dictation cannot type control keys from dictionary replacements" {
     let words = [Word { hear: "line", write: "hello\r\nthere\tand\u{1b}more" }]
-    assert finish_text("line", false, words) == "hello there and more"
-    assert finish_text("café 日本語", false, []) == "café 日本語"
+    assert finish_text("line", false, "en", words) == "hello there and more"
+    assert finish_text("café 日本語", false, "en", []) == "café 日本語"
+}
+
+test "active window events name each window, and nothing else does" {
+    let events = "windowtitlev2>>5634a1,activewindowv2>>no\nactivewindow>>code,notes\nactivewindowv2>>5634a1\nactivewindowv2>>\nactivewindowv2>>5634b2\n"
+    assert active_windows(events) == ["5634a1", "", "5634b2"]
+    assert active_windows("openwindow>>5634a1,1,code,notes\n").is_empty()
 }
 
 test "unbinding the dictation key leaves cancellation available" {
     assert !release_hold_lua().contains("murmur_escape")
     assert unbind_lua().contains("murmur_escape")
+    assert unbind_lua().contains(paste_lua(""))
+    assert paste_lua("SUPER + ALT + V").contains("hl.bind(\"SUPER + ALT + V\", hl.dsp.global(\"murmur:paste-last\")")
+    assert !paste_lua("").contains("hl.bind")
+    assert shortcut_name("") == "Off"
     assert bind_lua("Control_R").contains(release_hold_lua())
     assert hold_lua("Control_R", true) == bind_lua("Control_R")
     assert hold_lua("Alt_R", false) == bind_lua("Alt_R")
-    assert hold_lua("Alt_R", true) == release_hold_lua()
+    assert hold_lua("Alt_R", true) == "hl.unbind(\"ALT + Alt_R\") ${bind_lua("Alt_R")}"
 }

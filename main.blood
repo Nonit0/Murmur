@@ -22,17 +22,19 @@ priv fn usage() -> str {
       murmur stop       Finish dictation and type the text
       murmur toggle     Begin or finish
       murmur cancel     Drop the current dictation
+      murmur retry      Transcribe the last failed dictation again
       murmur open       Start if needed and open the window
       murmur show       Open the window
-      murmur copy-last  Copy the latest dictation from this session
+      murmur paste-last Type the latest dictation into the focused app
+      murmur copy-last  Copy the latest dictation
       murmur hide       Close the window
       murmur status     Print what it is doing
-      murmur clear      Delete the history
+      murmur clear      Delete the history and any audio kept for a retry
       murmur quit       Stop Murmur
 
     Design check:
       murmur render VIEW FILE.png [WIDTH HEIGHT SCALE PROGRESS]
-      VIEW is history, dictionary, settings, menu, search, recorder, thinking or notice.
+      VIEW is history, dictionary, settings, menu, tip, search, correction, recorder, thinking or notice.
 
     Environment:
       MURMUR_SOURCE     PipeWire source to record from, instead of the default microphone
@@ -127,6 +129,7 @@ priv fn serve(move a: App, watcher: std.sys.SignalWatcher) needs { Platform } fa
         },
     }
     let hypr = hypr_stream(a.paths)
+    a.find_focus()
     let served = scope {
         let (queue, jobs_rx, done_tx) = FetchQueue.open()
         a.set_fetcher(move queue)
@@ -270,7 +273,7 @@ priv fn handle_poll_event(
                 if hypr is .Some(fd) { std.sys.Poll.deregister(mut p, fd.borrow().raw_fd())? }
             } else {
                 let events = text.to_str() ?? ""
-                if events.contains("activewindowv2>>") { a.focus_moved() }
+                for window in active_windows(events) { a.focus_moved(window) }
                 if says_reload(events) { a.bind() }
             }
         },
@@ -403,7 +406,7 @@ priv fn run(args: [str]) -> u8 needs { Platform } {
         return background(move paths, false)
     }
     if verb == "render" && args.len() >= 3 { return render_command(args) }
-    let known: Vec<str> = ["start", "stop", "toggle", "cancel", "show", "copy-last", "hide", "status", "clear", "quit"]
+    let known: Vec<str> = ["start", "stop", "toggle", "cancel", "retry", "show", "paste-last", "copy-last", "hide", "status", "clear", "quit"]
     if args.len() != 1 || !known.contains(verb) {
         std.sys.Stdio.write_out(usage()) ?? ()
         return if verb == "help" || verb == "--help" || verb == "-h" { 0u8 } else { 2u8 }

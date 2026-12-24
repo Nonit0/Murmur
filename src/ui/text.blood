@@ -96,35 +96,73 @@ pub fn Fonts.fit(mut f: Fonts, t: Type, text: str, max: f64) -> str needs { Font
     "${text[..end]}…"
 }
 
+/// Whether the glyphs of a line run from right to left, as in Arabic and Hebrew.
+priv fn Run.is_rtl(r: Run) -> bool { !r.glyphs.is_empty() && r.glyphs[0].byte > r.glyphs[r.glyphs.len() - 1].byte }
+
+/// The right edge of glyph `i`.
+priv fn Run.edge(r: Run, i: u64) -> f64 { if i + 1 < r.glyphs.len() { r.glyphs[i + 1].x } else { r.width } }
+
+/// Where the caret stands before the character at `byte`.
+pub fn Fonts.caret(mut f: Fonts, t: Type, text: str, byte: u64) -> f64 needs { FontHost } {
+    let before = f.width(t, text[..byte])
+    let run = f.shape(t, text)
+    if run.is_rtl() { run.width - before } else { before }
+}
+
+/// The place between two characters closest to `x`, as an offset into the text.
+pub fn Fonts.nearest(mut f: Fonts, t: Type, text: str, x: f64) -> u64 needs { FontHost } {
+    let run = f.shape(t, text)
+    let rtl = run.is_rtl()
+    // The place left of each glyph is before its character, or after it when the line runs from right to left.
+    let left = if rtl { text.len() } else { 0u64 }
+    for i in 0..run.glyphs.len() {
+        if !rtl { left = run.glyphs[i].byte }
+        if x < (run.glyphs[i].x + run.edge(i)) * 0.5 { return left }
+        if rtl { left = run.glyphs[i].byte }
+    }
+    if rtl { 0 } else { text.len() }
+}
+
 /// Breaks text into lines no wider than `max`, at spaces when it can.
 pub fn Fonts.wrap(mut f: Fonts, t: Type, text: str, max: f64) -> Vec<str> needs { FontHost } {
-    let run = f.shape(t, text)
     let lines: Vec<str> = []
+    for s in f.wrap_at(t, text, max) { lines.push(text[s.0..s.1].clone()) }
+    lines
+}
+
+/// Where each wrapped line starts and ends in the text.
+pub fn Fonts.wrap_at(mut f: Fonts, t: Type, text: str, max: f64) -> Vec<(u64, u64)> needs { FontHost } {
+    let run = f.shape(t, text)
+    let lines: Vec<(u64, u64)> = []
     let from: u64 = 0
     let from_x = 0.0
     let space: Option<(u64, f64)> = .None
     let n = run.glyphs.len()
+    let rtl = run.is_rtl()
     let i: u64 = 0
     while i < n {
-        let p = run.glyphs[i]
-        let end = if i + 1 < n { run.glyphs[i + 1].x } else { run.width }
+        // Lines fill in reading order, so a right-to-left line is measured from its right edge.
+        let g = if rtl { n - 1 - i } else { i }
+        let p = run.glyphs[g]
+        let start = if rtl { run.width - run.edge(g) } else { p.x }
+        let end = if rtl { run.width - p.x } else { run.edge(g) }
         if text.byte(p.byte) == ' ' {
             space = .Some((p.byte, end))
         } else if end - from_x > max && p.byte > from {
             if space is .Some(s) {
-                lines.push(text[from..s.0].clone())
+                lines.push((from, s.0))
                 from = s.0 + 1
                 from_x = s.1
             } else {
-                lines.push(text[from..p.byte].clone())
+                lines.push((from, p.byte))
                 from = p.byte
-                from_x = p.x
+                from_x = start
             }
             space = .None
             continue
         }
         i += 1
     }
-    lines.push(text[from..].clone())
+    lines.push((from, text.len()))
     lines
 }

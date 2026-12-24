@@ -19,6 +19,12 @@ pub enum Target {
     Filter,
     CloseFind,
     Copy(u64),
+    /// The text of a dictation. A press starts a correction.
+    Edit(u64),
+    Draft,
+    Save,
+    Learn(u64),
+    Skip(u64),
     Hear,
     Write,
     Add,
@@ -26,11 +32,15 @@ pub enum Target {
     Model,
     Gpu,
     Mic,
+    Language,
     Shortcut,
+    PasteShortcut,
     CleanUp,
     PreserveClipboard,
     KeepHistory,
     ShowRecordingBar,
+    /// The row of a setting around its control. It only shows a tip.
+    Row(u64),
     Choice(u64),
     Hint,
     Record,
@@ -47,8 +57,16 @@ pub struct Kit {
     pub plate: Canvas = Canvas.new(0, 0)
 }
 
+/// A corrected phrase of a history entry that could join the dictionary.
+/// `heard` is the text of that entry before its first correction.
+pub struct WordOffer { pub entry: u64, pub heard: str, pub word: Word, pub added: bool }
+
 /// A history entry laid out at the current width. `y` is relative to the top of the list.
 priv struct Row { entry: u64, y: f64, h: f64, lines: Vec<str> }
+
+/// The columns of the history list, in device pixels.
+@derive(Copy)
+priv struct Lane { x: f64, w: f64, text_x: f64, room: f64, button: f64 }
 
 pub struct Window {
     pub w: f64 = 829.0
@@ -65,12 +83,25 @@ pub struct Window {
     pub hover: Target = .None
     pub down: Target = .None
     pub menu: Target = .None
+    /// Where the pointer rested long enough for a tip, in logical pixels.
+    pub tip: Option<(f64, f64)> = .None
     /// The scrollbar shows only while the pointer is over the window.
     pub inside: bool = false
     pub scroll: f64 = 0.0
     pub scroll_max: f64 = 0.0
     pub copied: Option<u64> = .None
     pub hits: Vec<Hit> = []
+    /// Where the text of each visible history entry is.
+    areas: Vec<(u64, Rect)> = []
+    /// The history entry being corrected, and its text so far.
+    pub edit: Option<u64> = .None
+    pub draft: Field = Field { max: 20000 }
+    draft_lines: Vec<(u64, u64)> = []
+    /// How many lines the arrow keys want to move the caret.
+    pub step: i64 = 0
+    /// The entry to scroll into view.
+    pub reveal: Option<u64> = .None
+    pub offers: Vec<WordOffer> = []
     /// Goes up whenever history changes, so the list is laid out again.
     pub revision: u64 = 0
     rows: Vec<Row> = []
@@ -87,11 +118,15 @@ pub struct Scene {
     pub gpus: Vec<str>
     pub mic: str
     pub mics: Vec<str>
+    pub language: str
+    pub languages: Vec<str>
     pub shortcut: str
     pub now: i64
     pub offset: i64
     pub models: Vec<str>
     pub shortcuts: Vec<str>
+    pub paste_shortcut: str
+    pub paste_shortcuts: Vec<str>
 }
 
 /// Sizes for one frame, in device pixels.
@@ -220,6 +255,7 @@ pub fn Window.draw(mut v: Window, mut k: Kit, mut c: Canvas, s: Scene, st: Setti
     let m = metrics(v)
     v.prepare(mut k.art, m)
     v.hits.clear()
+    v.areas.clear()
     if bloom >= 1.0 {
         c = Canvas { w: v.rest.w, h: v.rest.h, px: v.rest.px.clone(), clip: v.rest.clip }
     } else {
@@ -247,6 +283,7 @@ pub fn Window.draw(mut v: Window, mut k: Kit, mut c: Canvas, s: Scene, st: Setti
     c.unclip()
     v.draw_foot(mut k, mut c, m, s)
     v.draw_menu(mut k, mut c, m, s, st)
+    v.draw_tip(mut k, mut c, m)
     if v.outline {
         for h in v.hits.clone() {
             if h.what == v.focus { c.border(h.r.grow(m.px * 4.0), m.e * 0.3, m.px * 1.5, 0xff2946ffu32) }
@@ -330,7 +367,7 @@ priv fn Window.draw_field(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, 
     let room = r.w - m.px * 2.0 - m.e * 1.56
     let on = v.focus == what
     let shift = 0.0
-    let caret = k.fonts.width(mono(m.e), field.text[..field.caret])
+    let caret = k.fonts.caret(mono(m.e), field.text, field.caret)
     if on && caret > room { shift = caret - room }
     c.clip_to(Rect { x, y: std.f64.max(r.y, view.y), w: room + m.px * 2.0, h: std.f64.min(r.bottom(), view.bottom()) - std.f64.max(r.y, view.y) })
     if field.text.is_empty() {
@@ -351,18 +388,39 @@ priv fn Window.layout_rows(mut v: Window, mut k: Kit, m: Metrics, history: [Entr
     let t = body_type(m)
     let y = 0.0
     for i in 0..history.len() {
-        if !want.is_empty() && !std.text.lower(history[i].text).contains(want) { continue }
+        // An entry with a correction stays, even when its new text no longer matches the search.
+        if !want.is_empty() && !v.is_open(i) && !std.text.lower(history[i].text).contains(want) { continue }
         let lines = k.fonts.wrap(t, history[i].text, room)
-        let text_h = lines.len().to_f64() * t.size * if m.narrow { 1.4 } else { 1.46 }
-        let h = if m.narrow {
-            std.f64.max(m.e * 6.4, m.e * (0.86 * 1.4 + 0.23 + 1.2) + text_h + m.px)
-        } else {
-            std.f64.max(m.e * 5.319, text_h + m.e * 0.9 + m.px)
-        }
+        let h = row_height(m, lines.len())
         v.rows.push(Row { entry: i, y, h, lines: move lines })
         y += h
     }
     v.rows_key = move key
+}
+
+priv fn Window.is_open(v: Window, entry: u64) -> bool {
+    if v.edit == .Some(entry) { return true }
+    for o in v.offers { if o.entry == entry { return true } }
+    false
+}
+
+priv fn line_height(m: Metrics) -> f64 { body_type(m).size * if m.narrow { 1.4 } else { 1.46 } }
+
+priv fn offer_height(m: Metrics) -> f64 { m.e * 2.6 }
+
+/// The height of a history row with this many lines of text.
+priv fn row_height(m: Metrics, lines: u64) -> f64 {
+    let text_h = lines.to_f64() * line_height(m)
+    if m.narrow { return std.f64.max(m.e * 6.4, m.e * (0.86 * 1.4 + 0.23 + 1.2) + text_h + m.px) }
+    std.f64.max(m.e * 5.319, text_h + m.e * 0.9 + m.px)
+}
+
+/// Where the text of a row lands, for a row that starts at `y`.
+priv fn text_area(m: Metrics, lane: Lane, y: f64, lines: u64) -> Rect {
+    let h = lines.to_f64() * line_height(m)
+    let cy = y + (row_height(m, lines) - m.px) * 0.5
+    let below = if m.narrow { m.e * (0.86 * 1.4 + 0.23) * 0.5 } else { 0.0 }
+    Rect { x: lane.text_x, y: cy + below - h * 0.5, w: lane.room, h }
 }
 
 priv fn body_type(m: Metrics) -> Type {
@@ -370,27 +428,102 @@ priv fn body_type(m: Metrics) -> Type {
     Type { face: FACE_SANS, size, spacing: size * 0.003 }
 }
 
+/// How much taller a row is with its correction and its offers.
+priv fn Window.extra(v: Window, m: Metrics, i: u64) -> f64 {
+    let entry = v.rows[i].entry
+    let more = 0.0
+    if v.edit == .Some(entry) { more += row_height(m, v.draft_lines.len()) - v.rows[i].h }
+    for o in v.offers { if o.entry == entry { more += offer_height(m) } }
+    more
+}
+
+/// The top of row `i`, relative to the top of the list.
+priv fn Window.row_top(v: Window, m: Metrics, i: u64) -> f64 {
+    let y = v.rows[i].y
+    for j in 0..i { if v.is_open(v.rows[j].entry) { y += v.extra(m, j) } }
+    y
+}
+
+/// The line of the draft that holds the caret.
+priv fn Window.caret_line(v: Window) -> u64 {
+    let line: u64 = 0
+    for i in 0..v.draft_lines.len() { if v.draft_lines[i].0 <= v.draft.caret { line = i } }
+    line
+}
+
+priv fn Window.caret_x(v: Window, mut k: Kit, m: Metrics) -> f64 needs { FontHost } {
+    let (from, to) = v.draft_lines[v.caret_line()]
+    k.fonts.caret(body_type(m), v.draft.text[from..to], v.draft.caret - from)
+}
+
+/// The place in the text of an entry under a point in logical pixels, as the last frame showed it.
+pub fn Window.offset_at(v: Window, mut k: Kit, entry_text: str, at: (f64, f64)) -> u64 needs { FontHost } {
+    let m = metrics(v)
+    let x = at.0 * v.scale
+    let y = at.1 * v.scale
+    for a in v.areas {
+        if !a.1.grow(m.e * 0.35).has(x, y) { continue }
+        let lines = k.fonts.wrap_at(body_type(m), entry_text, a.1.w)
+        let line = std.f64.floor((y - a.1.y) / line_height(m)).to_i64()
+        let (from, to) = lines[std.num.clamp(line, 0, lines.len().to_i64() - 1).to_u64()]
+        return from + k.fonts.nearest(body_type(m), entry_text[from..to], x - a.1.x)
+    }
+    entry_text.len()
+}
+
+/// Wraps the draft and moves the caret as many lines as the arrow keys asked for.
+priv fn Window.settle_draft(mut v: Window, mut k: Kit, m: Metrics, lane: Lane) needs { FontHost } {
+    if v.edit.is_none() { return }
+    v.draft_lines = k.fonts.wrap_at(body_type(m), v.draft.text, lane.room)
+    if v.step == 0 { return }
+    let x = v.caret_x(mut k, m)
+    let (from, to) = v.draft_lines[std.num.clamp(v.caret_line().to_i64() + v.step, 0, v.draft_lines.len().to_i64() - 1).to_u64()]
+    v.draft.caret = from + k.fonts.nearest(body_type(m), v.draft.text[from..to], x)
+    v.step = 0
+}
+
+/// Scrolls to the caret, or to the end of an entry with new offers. `head` is the height above the list.
+priv fn Window.show_reveal(mut v: Window, m: Metrics, lane: Lane, view: Rect, head: f64) {
+    let .Some(entry) = v.reveal else { return }
+    v.reveal = .None
+    for i in 0..v.rows.len() {
+        if v.rows[i].entry != entry { continue }
+        let y = head + v.row_top(m, i)
+        let from = y
+        let to = y + v.rows[i].h + v.extra(m, i)
+        if v.edit == .Some(entry) {
+            from = text_area(m, lane, y, v.draft_lines.len()).y + v.caret_line().to_f64() * line_height(m) - m.e * 0.6
+            to = from + line_height(m) + m.e * 1.2
+        }
+        if to > v.scroll + view.h { v.scroll = to - view.h }
+        if from < v.scroll { v.scroll = from }
+    }
+}
+
 priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, history: [Entry]) -> f64 needs { FontHost } {
     let x = view.x + m.gutter
     let w = view.w - m.gutter * 2.0
+    let meta_w = k.fonts.width(mono(m.e * 0.86), "00:00")
+    let button = m.e * 2.0
+    let lane = if m.narrow {
+        Lane { x, w, text_x: x, room: w - button - m.e, button }
+    } else {
+        Lane { x, w, text_x: x + meta_w + m.e * 1.15, room: w - meta_w - button - m.e * 2.3, button }
+    }
+    let field_h = m.e * 2.5 + m.px * 2.0
+    let head = if v.search { m.e + field_h } else { 0.0 }
+    v.layout_rows(mut k, m, history, lane.room)
+    v.settle_draft(mut k, m, lane)
+    v.show_reveal(m, lane, view, head)
     let top = view.y - v.scroll
-    let head = 0.0
     if v.search {
-        let h = m.e * 2.5 + m.px * 2.0
         let side = m.e * 1.35
-        let r = Rect { x, y: top + m.e * 0.9, w: w - side - m.e, h }
+        let r = Rect { x, y: top + m.e * 0.9, w: w - side - m.e, h: field_h }
         v.draw_field(mut k, mut c, m, view, r, v.filter.clone(), "Search dictations…", .Filter)
-        let b = mid(x + w - side, r.cy(), side, h)
+        let b = mid(x + w - side, r.cy(), side, field_h)
         k.art.icon(mut c, .Cross, b.cx(), b.cy(), side, side, if v.hover == Target.CloseFind { 0xff2946ffu32 } else { 0xfff3ecffu32 })
         v.hit_in(b, view, .CloseFind)
-        head = m.e + h
     }
-    let meta = mono(m.e * 0.86)
-    let meta_w = k.fonts.width(meta, "00:00")
-    let body = body_type(m)
-    let button = m.e * 2.0
-    let room = if m.narrow { w - button - m.e } else { w - meta_w - button - m.e * 2.3 }
-    v.layout_rows(mut k, m, history, room)
     if v.rows.is_empty() {
         let text = if history.is_empty() { "Nothing here yet. Hold ${s.shortcut} and speak." } else { "No matching dictations." }
         let y = top + head + m.e * 1.7
@@ -400,40 +533,109 @@ priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics
         }
         return head + m.e * 2.4
     }
-    let line_h = body.size * if m.narrow { 1.4 } else { 1.46 }
     let n = v.rows.len()
-    let total = head + v.rows[n - 1].y + v.rows[n - 1].h
+    let more = 0.0
     for i in 0..n {
-        let y = top + head + v.rows[i].y
-        let h = v.rows[i].h
+        let y = top + head + v.rows[i].y + more
+        let extra = if v.is_open(v.rows[i].entry) { v.extra(m, i) } else { 0.0 }
+        let h = v.rows[i].h + extra
+        more += extra
         if y + h < view.y || y > view.bottom() { continue }
-        let entry = v.rows[i].entry
-        let cy = y + (h - m.px) * 0.5
-        let text_h = line_h * v.rows[i].lines.len().to_f64()
-        let when = when_text(history[entry].at, s.now, s.offset)
-        let tx = x
-        let ty = cy - text_h * 0.5
-        if m.narrow {
-            let meta_h = m.e * 0.86 * 1.4
-            let block = meta_h + m.e * 0.23 + text_h
-            let _ = k.fonts.put(mut c, meta, when, x, cy - block * 0.5 + meta_h * 0.5, 0xa99499ffu32)
-            ty = cy + block * 0.5 - text_h
-        } else {
-            let _ = k.fonts.put(mut c, meta, when, x, cy, 0xa99499ffu32)
-            tx = x + meta_w + m.e * 1.15
-        }
-        for line in v.rows[i].lines {
-            let _ = k.fonts.put(mut c, body, line, tx, ty + line_h * 0.5, 0xf1e5e3ffu32)
-            ty += line_h
-        }
-        let b = mid(x + w - button, cy, button, m.e * 2.4)
-        let did = v.copied is .Some(at) && at == entry
-        let color = if did || v.hover == Target.Copy(entry) { 0xff2946ffu32 } else { 0x9e878dffu32 }
-        k.art.icon(mut c, if did { .Check } else { .Copy }, b.cx(), cy, m.e * 1.35, m.e * 1.35, color)
-        v.hit_in(b, view, .Copy(entry))
+        v.draw_entry(mut k, mut c, m, view, lane, i, y, when_text(history[v.rows[i].entry].at, s.now, s.offset))
         if i + 1 < n { c.fill(Rect { x, y: y + h - m.px, w, h: m.px }.snap(), 0.0, 0x302023ffu32) }
     }
-    total
+    head + v.rows[n - 1].y + v.rows[n - 1].h + more
+}
+
+/// One dictation with its time, its text or draft, its button, and its offers.
+priv fn Window.draw_entry(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, lane: Lane, i: u64, y: f64, when: str) needs { FontHost } {
+    let entry = v.rows[i].entry
+    let editing = v.edit == .Some(entry)
+    let count = if editing { v.draft_lines.len() } else { v.rows[i].lines.len() }
+    let area = text_area(m, lane, y, count)
+    v.areas.push((entry, area))
+    let meta = mono(m.e * 0.86)
+    let h = row_height(m, count)
+    let cy = y + (h - m.px) * 0.5
+    let when_y = if m.narrow { area.y - m.e * (0.23 + 0.86 * 0.7) } else { cy }
+    let _ = k.fonts.put(mut c, meta, when, lane.x, when_y, 0xa99499ffu32)
+    if editing {
+        v.draw_draft(mut k, mut c, m, view, area)
+    } else {
+        let box = area.grow(m.e * 0.35)
+        if v.hover == Target.Edit(entry) { c.border(box.snap(), m.e * 0.42, m.px, 0x372027ffu32) }
+        let ty = area.y
+        for line in v.rows[i].lines {
+            let _ = k.fonts.put(mut c, body_type(m), line, area.x, ty + line_height(m) * 0.5, 0xf1e5e3ffu32)
+            ty += line_height(m)
+        }
+        v.hit_in(box, view, .Edit(entry))
+    }
+    let b = mid(lane.x + lane.w - lane.button, cy, lane.button, m.e * 2.4)
+    let what = if editing { Target.Save } else { Target.Copy(entry) }
+    let done = editing || v.copied == .Some(entry)
+    let color = if done || v.hover == what { 0xff2946ffu32 } else { 0x9e878dffu32 }
+    k.art.icon(mut c, if done { .Check } else { .Copy }, b.cx(), cy, m.e * 1.35, m.e * 1.35, color)
+    v.hit_in(b, view, what)
+    let oy = y + h - m.px - m.e * 0.3
+    for j in 0..v.offers.len() {
+        if v.offers[j].entry != entry { continue }
+        v.draw_offer(mut k, mut c, m, view, lane, j, oy + offer_height(m) * 0.5)
+        oy += offer_height(m)
+    }
+}
+
+/// The text being corrected, in a box that keeps every line where it was.
+priv fn Window.draw_draft(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, area: Rect) needs { FontHost } {
+    let box = area.grow(m.e * 0.35)
+    c.fill(box.snap(), m.e * 0.42, 0x190d12ffu32)
+    c.border(box.snap(), m.e * 0.42, m.px, 0x54313affu32)
+    let line_h = line_height(m)
+    for i in 0..v.draft_lines.len() {
+        let (from, to) = v.draft_lines[i]
+        let _ = k.fonts.put(mut c, body_type(m), v.draft.text[from..to], area.x, area.y + line_h * (i.to_f64() + 0.5), 0xfff0efffu32)
+    }
+    if v.focus is .Draft {
+        let x = std.f64.min(area.x + v.caret_x(mut k, m), box.right() - m.px * 2.0)
+        c.fill(mid(std.f64.round(x), area.y + line_h * (v.caret_line().to_f64() + 0.5), m.px, m.e * 1.25).snap(), 0.0, 0xfff0efffu32)
+    }
+    v.hit_in(box, view, .Draft)
+}
+
+/// One corrected phrase, with a button that adds it to the dictionary.
+priv fn Window.draw_offer(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, lane: Lane, j: u64, cy: f64) needs { FontHost } {
+    let t = mono(m.e * 0.94)
+    let end = lane.x + lane.w - lane.button - m.e
+    let added = v.offers[j].added
+    let label = if added { "Added" } else if m.narrow { "Add" } else { "Add to dictionary" }
+    let bw = k.fonts.width(t, label) + m.e * 1.6
+    let b = mid(end - bw, cy, bw, m.e * 1.9).snap()
+    if added {
+        let _ = k.fonts.put(mut c, t, label, b.x + m.e * 0.8, cy, 0xa99499ffu32)
+    } else {
+        c.fill(b, t.size * 0.42, if v.hover == Target.Learn(j) { 0x4a1a25ffu32 } else { 0x190d12ffu32 })
+        c.border(b, t.size * 0.42, m.px, 0x54313affu32)
+        let _ = k.fonts.put(mut c, t, label, b.x + m.e * 0.8, cy, 0xf2d2d6ffu32)
+        v.hit_in(b, view, .Learn(j))
+    }
+    let arrow = k.fonts.width(t, "→") + m.e * 1.2
+    let half = (b.x - m.e - lane.text_x - arrow) * 0.5
+    let hear = k.fonts.fit(t, v.offers[j].word.hear, half)
+    let x = lane.text_x
+    x += k.fonts.put(mut c, t, hear, x, cy, 0xc4a5adffu32) + m.e * 0.6
+    x += k.fonts.put(mut c, t, "→", x, cy, 0xff2946ffu32) + m.e * 0.6
+    let write = k.fonts.fit(t, v.offers[j].word.write, half)
+    let _ = k.fonts.put(mut c, t, write, x, cy, 0xfff3ecffu32)
+    let r = mid(lane.x + lane.w - lane.button, cy, lane.button, m.e * 1.9)
+    k.art.icon(mut c, .Cross, r.cx(), cy, m.e * 1.2, m.e * 1.2, if v.hover == Target.Skip(j) { 0xff2946ffu32 } else { 0x9e878dffu32 })
+    v.hit_in(r, view, .Skip(j))
+}
+
+/// Keeps corrections with their entries after a new dictation joins the top of a list that is now `len` long.
+pub fn Window.history_grew(mut v: Window, len: u64) {
+    if v.edit is .Some(i) { v.edit = if i + 1 < len { .Some(i + 1) } else { .None } }
+    for o in mut v.offers { o.entry += 1 }
+    v.offers.retain(|o| o.entry < len)
 }
 
 priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, st: Settings) -> f64 needs { FontHost } {
@@ -481,39 +683,87 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
     y - view.y + v.scroll
 }
 
-priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
-    let x = view.x + m.gutter
-    let w = view.w - m.gutter * 2.0
-    let labels: [str; 8] = ["Model", "GPU", "Microphone", "Hold to speak", "Clean up speech", "Keep history", "Preserve clipboard", "Show recording bar"]
-    let count = labels.len()
-    let row = std.f64.clamp(view.h / count.to_f64(), m.e * 1.95, m.e * if m.narrow { 4.4 } else { 3.6 })
-    let y = view.y - v.scroll
-    for i in 0..count {
-        let cy = y + (row - m.px) * 0.5
-        let _ = k.fonts.put(mut c, mono(m.e), labels[i], x, cy, 0xfff3ecffu32)
-        match i {
-            0 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.model, s.models, .Model),
-            1 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.gpu, s.gpus, .Gpu),
-            2 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.mic, s.mics, .Mic),
-            3 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.shortcut, s.shortcuts, .Shortcut),
-            4 => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, .CleanUp),
-            5 => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, .KeepHistory),
-            6 => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, .PreserveClipboard),
-            _ => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, .ShowRecordingBar),
-        }
-        if i + 1 < count { c.fill(Rect { x, y: y + row - m.px, w, h: m.px }.snap(), 0.0, 0x311c23ffu32) }
-        y += row
+/// The settings from top to bottom.
+priv const SETTINGS: [(str, Target); 10] = [
+    ("Model", .Model), ("GPU", .Gpu), ("Microphone", .Mic), ("Language", .Language), ("Hold to speak", .Shortcut), ("Paste last", .PasteShortcut),
+    ("Clean up speech", .CleanUp), ("Keep history", .KeepHistory), ("Preserve clipboard", .PreserveClipboard), ("Show recording bar", .ShowRecordingBar),
+]
+
+/// What a control does, for the tip that shows when the pointer rests on it. Controls that say it themselves have none.
+pub fn tip_text(what: Target) -> str {
+    match what {
+        .Row(i) => tip_text(SETTINGS[i].1),
+        .Model => "The speech model. Parakeet is the fastest. Whisper knows the most languages.",
+        .Gpu => "The graphics card that runs the model. Automatic picks the one with the most free memory.",
+        .Mic => "Automatic follows the default microphone of your system.",
+        .Language => "The language you speak. Automatic detects it each time you dictate.",
+        .Shortcut => "Hold this key and talk. Tap it twice to talk hands-free.",
+        .PasteShortcut => "Types your last dictation again.",
+        .CleanUp => "Removes filler words like \"uh\" and starts sentences with a capital.",
+        .KeepHistory => "Keeps your last $HISTORY_MAX dictations on this computer.",
+        .PreserveClipboard => "Types the text and leaves your clipboard alone. When off, Murmur pastes the text and it stays on your clipboard.",
+        .ShowRecordingBar => "Shows the recorder at the bottom of the screen while you talk.",
+        .Edit(_) => "Click to fix this text",
+        .Copy(_) => "Copy",
+        .Save => "Save",
+        .Skip(_) => "Dismiss",
+        .Remove(_) => "Remove",
+        .Find => "Search",
+        _ => "",
     }
-    row * count.to_f64()
 }
 
-priv fn Window.draw_select(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, row: f64, right: f64, cy: f64, value: str, options: [str], what: Target) needs { FontHost } {
+/// The value and the options of a select.
+priv fn choices(s: Scene, what: Target) -> (str, Vec<str>) {
+    match what {
+        .Model => (s.model.clone(), s.models.clone()),
+        .Gpu => (s.gpu.clone(), s.gpus.clone()),
+        .Mic => (s.mic.clone(), s.mics.clone()),
+        .Language => (s.language.clone(), s.languages.clone()),
+        .PasteShortcut => (s.paste_shortcut.clone(), s.paste_shortcuts.clone()),
+        _ => (s.shortcut.clone(), s.shortcuts.clone()),
+    }
+}
+
+/// The row and the column of setting `i`, and how many columns there are.
+priv fn settings_cell(m: Metrics, i: u64) -> (u64, u64, u64) {
+    let rows = SETTINGS.len() / 2
+    if m.narrow { (i, 0, 1) } else { (i % rows, i / rows, 2) }
+}
+
+priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
+    let rows: u64 = 0
+    for i in 0..SETTINGS.len() { rows = std.num.max(rows, settings_cell(m, i).0 + 1) }
+    let row = std.f64.clamp(view.h / rows.to_f64(), m.e * 1.95, m.e * if m.narrow { 4.4 } else { 3.6 })
+    let gap = m.e * 2.4
+    for i in 0..SETTINGS.len() {
+        let (label, what) = SETTINGS[i]
+        let (at, column, columns) = settings_cell(m, i)
+        let w = (view.w - m.gutter * 2.0 - gap * (columns - 1).to_f64()) / columns.to_f64()
+        let x = view.x + m.gutter + (w + gap) * column.to_f64()
+        let y = view.y - v.scroll + row * at.to_f64()
+        let cy = y + (row - m.px) * 0.5
+        v.hit_in(Rect { x, y, w, h: row }, view, .Row(i))
+        let used = k.fonts.put(mut c, mono(m.e), label, x, cy, 0xfff3ecffu32)
+        match what {
+            .CleanUp => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, what),
+            .KeepHistory => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, what),
+            .PreserveClipboard => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, what),
+            .ShowRecordingBar => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, what),
+            _ => v.draw_select(mut k, mut c, m, view, row, x + w, cy, w - used - m.e, s, what),
+        }
+        if at + 1 < rows { c.fill(Rect { x, y: y + row - m.px, w, h: m.px }.snap(), 0.0, 0x311c23ffu32) }
+    }
+    row * rows.to_f64()
+}
+
+/// A select as wide as its value. The open list is as wide as its longest option.
+priv fn Window.draw_select(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, row: f64, right: f64, cy: f64, room: f64, s: Scene, what: Target) needs { FontHost } {
     let t = mono(m.e * 0.94)
+    let (value, options) = choices(s, what)
     let has_menu = !options.is_empty()
-    let widest = k.fonts.width(t, value)
-    for o in options { widest = std.f64.max(widest, k.fonts.width(t, o)) }
     let pad = if has_menu { m.e * 2.75 } else { m.e * 2.0 }
-    let w = std.f64.min(widest + pad, view.w - 2.0 * m.gutter - m.e * 9.0)
+    let w = std.f64.min(k.fonts.width(t, value) + pad, room)
     let h = std.f64.min(m.e * 2.05, std.f64.max(m.e * 1.65, row - m.e * 0.45))
     let r = mid(right - w, cy, w, h).snap()
     let bg = if !has_menu && v.hover == what { 0x2b121affu32 } else { 0x190d12ffu32 }
@@ -542,26 +792,18 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     let at: Option<Rect> = .None
     for h in v.hits { if h.what == v.menu { at = .Some(h.r) } }
     let .Some(r) = at else { return }
-    let options = match v.menu {
-        .Model => s.models.clone(),
-        .Gpu => s.gpus.clone(),
-        .Mic => s.mics.clone(),
-        _ => s.shortcuts.clone(),
-    }
+    let (value, options) = choices(s, v.menu)
     if options.is_empty() { return }
-    let value = match v.menu {
-        .Model => s.model.clone(),
-        .Gpu => s.gpu.clone(),
-        .Mic => s.mic.clone(),
-        _ => s.shortcut.clone(),
-    }
     let t = mono(m.e * 0.94)
     let item = std.f64.min(m.e * 2.2, (m.h - 12.0 * m.px) / options.len().to_f64())
     let h = item * options.len().to_f64() + m.px * 2.0
     let y = r.bottom() + m.px * 4.0
     if y + h > m.h - m.px * 4.0 { y = r.y - m.px * 4.0 - h }
     y = std.f64.max(m.px * 4.0, y)
-    let box = Rect { x: r.x, y, w: r.w, h }.snap()
+    let w = r.w
+    for o in options { w = std.f64.max(w, k.fonts.width(t, o) + m.e * 2.0) }
+    w = std.f64.min(w, m.w - m.gutter * 2.0)
+    let box = Rect { x: std.f64.max(m.gutter, r.right() - w), y, w, h }.snap()
     v.hit(Rect { x: 0.0, y: 0.0, w: m.w, h: m.h }, .None)
     c.shadow(Rect { y: box.y + m.e * 0.6, ..box }, t.size * 0.42, m.e * 2.0, 0x000000aau32)
     c.fill(box, t.size * 0.42, 0x190d12ffu32)
@@ -573,6 +815,29 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
         v.hit(line, .Choice(i))
     }
     c.border(box, t.size * 0.42, m.px, 0x54313affu32)
+}
+
+/// A small note beside the pointer, below it or above it when space is short.
+priv fn Window.draw_tip(v: Window, mut k: Kit, mut c: Canvas, m: Metrics) needs { FontHost } {
+    let .Some(at) = v.tip else { return }
+    let text = tip_text(v.hover)
+    if text.is_empty() { return }
+    let t = mono(m.e * 0.8)
+    let lines = k.fonts.wrap(t, text, std.f64.min(m.e * 20.0, m.w - m.e * 4.0))
+    let w = 0.0
+    for line in lines { w = std.f64.max(w, k.fonts.width(t, line)) }
+    let line_h = t.size * 1.45
+    let edge = m.e * 0.5
+    let r = Rect { x: at.0 * v.scale, y: at.1 * v.scale + m.e * 1.4, w: w + m.e * 1.3, h: lines.len().to_f64() * line_h + m.e * 0.8 }
+    r.x = std.f64.max(edge, std.f64.min(r.x, m.w - r.w - edge))
+    if r.bottom() > m.h - edge { r.y = at.1 * v.scale - r.h - m.e * 0.6 }
+    let box = r.snap()
+    c.shadow(Rect { y: box.y + m.e * 0.3, ..box }, t.size * 0.42, m.e, 0x000000aau32)
+    c.fill(box, t.size * 0.42, 0x2b121affu32)
+    c.border(box, t.size * 0.42, m.px, 0x7c3941ffu32)
+    for i in 0..lines.len() {
+        let _ = k.fonts.put(mut c, t, lines[i], box.x + m.e * 0.65, box.y + m.e * 0.4 + line_h * (i.to_f64() + 0.5), 0xf2d2d6ffu32)
+    }
 }
 
 priv fn Window.draw_foot(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s: Scene) needs { FontHost } {

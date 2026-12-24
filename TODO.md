@@ -1,12 +1,5 @@
 # Murmur TODO
 
-## 0.4 Everyday reliability
-
-- [ ] Retry a failed dictation from the audio still in memory.
-- [ ] Add a shortcut that pastes the last dictation.
-- [ ] Add language selection in Settings.
-- [ ] Learn dictionary words from corrections.
-
 ## 0.5 Developer dictation
 
 - [ ] Add per-app profiles with their own dictionary and cleanup.

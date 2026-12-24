@@ -5,14 +5,15 @@ namespace murmur
 @derive(std.Json, Eq)
 pub struct Word { pub hear: str, pub write: str }
 
-priv fn is_filler(token: str) -> bool {
+/// "um" is a word in German and Portuguese, so only English speech loses it.
+priv fn is_filler(token: str, lang: str) -> bool {
     let w = std.text.ascii_lower_str(trim_marks(token))
-    w == "um" || w == "umm" || w == "uh" || w == "uhh" || w == "uhm" || w == "erm"
+    (w == "um" && lang == "en") || w == "umm" || w == "uh" || w == "uhh" || w == "uhm" || w == "erm"
 }
 
 priv fn trim_marks(s: str) -> str {
     let end = s.len()
-    while end > 0 && ",.!?;".contains(s[end - 1..end]) { end -= 1 }
+    while end > 0 && s.byte(end - 1) is ',' | '.' | '!' | '?' | ';' { end -= 1 }
     s[..end].clone()
 }
 
@@ -55,11 +56,11 @@ pub fn capitalize(s: str) -> str {
 }
 
 /// Drops filler words with the commas around them and tidies what remains.
-pub fn tidy(s: str) -> str {
+pub fn tidy(s: str, lang: str) -> str {
     let kept: Vec<str> = []
     let raise = true
     for token in std.text.split_whitespace(s) {
-        if is_filler(token) {
+        if is_filler(token, lang) {
             let ends = token.ends_with(".") || token.ends_with("?") || token.ends_with("!")
             if ends && !kept.is_empty() {
                 let last = kept.pop() ?? ""
@@ -124,15 +125,129 @@ pub fn replace_words(s: str, words: [Word]) -> str {
 }
 
 /// The full path from engine output to finished text.
-pub fn finish_text(raw: str, clean: bool, words: [Word]) -> str {
+pub fn finish_text(raw: str, clean: bool, lang: str, words: [Word]) -> str {
     let line = one_line(strip_annotations(raw))
-    let replaced = replace_words(if clean { tidy(line) } else { line }, words)
+    typeable(replace_words(if clean { tidy(line, lang) } else { line }, words))
+}
+
+/// One line without control characters, which could press keys in the app that gets the text.
+pub fn typeable(s: str) -> str {
     let safe = ""
-    for ch in replaced.chars() {
+    for ch in s.chars() {
         let cp: u32 = ch
         if cp < 32 || (cp >= 127 && cp < 160) { safe.push(" ") } else { std.text.push_char(mut safe, ch) }
     }
     one_line(safe)
+}
+
+priv const LEARN_WORDS: u64 = 4
+priv const LEARN_CHARS: u64 = 36
+priv const LEARN_PAIRS: u64 = 4
+/// Comparing two texts takes a table this large at most.
+priv const LEARN_CELLS: u64 = 4000000
+
+/// The word without the marks around it.
+priv fn bare(token: str) -> str {
+    let s = token.clone()
+    loop {
+        let before = s.len()
+        for mark in ["\"", "'", "(", "[", "“", "‘", "¿", "¡"] { if s.starts_with(mark) { s = s[mark.len()..].clone() } }
+        for mark in [".", ",", "!", "?", ";", ":", "\"", "'", ")", "]", "”", "’", "…"] { if s.ends_with(mark) { s = s[..s.len() - mark.len()].clone() } }
+        if s.len() == before { return s }
+    }
+}
+
+/// The changed runs of words between two texts, as ranges in each.
+priv fn changed_runs(a: [str], b: [str]) -> Vec<(u64, u64, u64, u64)> {
+    let runs: Vec<(u64, u64, u64, u64)> = []
+    let n = a.len()
+    let m = b.len()
+    if (n + 1) * (m + 1) > LEARN_CELLS { return runs }
+    // `same[i, j]` counts the words that a[i..] and b[j..] share in order.
+    let wide = m + 1
+    let same = Vec.filled<u32>((n + 1) * wide, 0u32)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            same[i * wide + j] = if a[i] == b[j] { same[(i + 1) * wide + j + 1] + 1u32 } else { std.num.max(same[(i + 1) * wide + j], same[i * wide + j + 1]) }
+        }
+    }
+    let x: u64 = 0
+    let y: u64 = 0
+    let from_x: u64 = 0
+    let from_y: u64 = 0
+    while x < n && y < m {
+        if a[x] == b[y] {
+            if x > from_x && y > from_y { runs.push((from_x, x, from_y, y)) }
+            x += 1
+            y += 1
+            from_x = x
+            from_y = y
+        } else if same[(x + 1) * wide + y] >= same[x * wide + y + 1] {
+            x += 1
+        } else {
+            y += 1
+        }
+    }
+    if n > from_x && m > from_y { runs.push((from_x, n, from_y, m)) }
+    runs
+}
+
+/// Whether a corrected phrase is worth a dictionary entry.
+priv fn teaches(w: Word, before: str, starts: bool, words: [Word]) -> bool {
+    if w.hear.is_empty() || w.write.is_empty() || w.hear == w.write { return false }
+    if std.text.char_count(w.hear) > LEARN_CHARS || std.text.char_count(w.write) > LEARN_CHARS { return false }
+    if std.text.ascii_lower_str(w.hear) == std.text.ascii_lower_str(w.write) {
+        // Sentence case is not a spelling.
+        if starts || w.write == std.text.ascii_lower_str(w.write) { return false }
+    } else if std.text.char_count(w.hear) < 3 {
+        // Replacing "to" or "an" everywhere would do harm.
+        return false
+    }
+    // Marks inside a phrase, as in "cube, control", keep it from ever matching.
+    replace_words(w.hear, words) != w.write && replace_words(before, [w.clone()]) != before
+}
+
+/// The phrases that a correction changed, as pairs for the dictionary.
+pub fn learn_words(before: str, after: str, words: [Word]) -> Vec<Word> {
+    let old: Vec<str> = []
+    let new: Vec<str> = []
+    let starts: Vec<bool> = [true]
+    for t in std.text.split_whitespace(before) { old.push(bare(t)) }
+    for t in std.text.split_whitespace(after) {
+        new.push(bare(t))
+        starts.push(t.ends_with(".") || t.ends_with("?") || t.ends_with("!"))
+    }
+    let out: Vec<Word> = []
+    for r in changed_runs(old, new) {
+        if r.1 - r.0 > LEARN_WORDS || r.3 - r.2 > LEARN_WORDS || out.len() == LEARN_PAIRS { continue }
+        let hear = std.text.join(old[r.0..r.1].to_vec(), " ")
+        let write = std.text.join(new[r.2..r.3].to_vec(), " ")
+        for end in ["'s", "’s"] {
+            if hear.ends_with(end) && write.ends_with(end) {
+                hear = hear[..hear.len() - end.len()].clone()
+                write = write[..write.len() - end.len()].clone()
+            }
+        }
+        let w = Word { hear: bare(hear), write: bare(write) }
+        if teaches(w, before, starts[r.2], words) && !out.contains(w) { out.push(move w) }
+    }
+    out
+}
+
+/// Adds a learned pair. It goes last, because it was learned from text that the other pairs had already changed.
+pub fn teach(mut words: Vec<Word>, w: Word) {
+    let hear = std.text.ascii_lower_str(one_line(w.hear))
+    for i in 0..words.len() {
+        if std.text.ascii_lower_str(one_line(words[i].hear)) == hear {
+            words[i].write = w.write.clone()
+            return
+        }
+    }
+    words.push(w.clone())
 }
 
 /// Whisper leans toward spellings it has just seen, so it gets the dictionary's right-hand side.

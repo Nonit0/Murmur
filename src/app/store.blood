@@ -9,6 +9,8 @@ pub struct Settings {
     pub gpu: str = "auto"
     pub mic: str = "auto"
     pub shortcut: str = "Control_R"
+    /// Empty turns the shortcut off.
+    pub paste_shortcut: str = "SUPER + ALT + V"
     pub clean_up: bool = true
     pub preserve_clipboard: bool = true
     pub keep_history: bool = true

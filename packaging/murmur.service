@@ -9,6 +9,8 @@ ExecStart=/usr/bin/murmur daemon
 Restart=on-failure
 RestartSec=2
 UMask=0077
+# A core dump would write recorded speech to disk.
+LimitCORE=0
 
 [Install]
 WantedBy=graphical-session.target

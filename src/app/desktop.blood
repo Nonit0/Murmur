@@ -53,9 +53,53 @@ pub fn bind_lua(key: str) -> str {
     """
 }
 
-/// The hold key next to Omarchy's own dictation keys. Omarchy already binds Right Alt, so a second bind would start twice.
+/// The hold key next to Omarchy's own dictation keys. Omarchy also binds Right Alt, and two binds would start twice, so
+/// ours replaces that one. Omarchy's comes back when Hyprland reloads its configuration.
 pub fn hold_lua(key: str, omarchy: bool) -> str {
-    if omarchy && key == "Alt_R" { release_hold_lua() } else { bind_lua(key) }
+    if omarchy && key == "Alt_R" { "hl.unbind(\"ALT + Alt_R\") ${bind_lua(key)}" } else { bind_lua(key) }
+}
+
+/// Binds the keys that paste the last dictation, replacing an earlier bind of ours. An empty chord only removes it.
+pub fn paste_lua(chord: str) -> str {
+    let off = "if murmur_paste then pcall(function() murmur_paste:remove() end) murmur_paste = nil end"
+    if chord.is_empty() { return off }
+    "$off murmur_paste = hl.bind(\"$chord\", hl.dsp.global(\"murmur:paste-last\"), { description = \"Murmur: paste the last dictation\" })"
+}
+
+/// Whether a key of a shortcut is still down. Hyprland merges held keys into typed ones, so "w" with Super held
+/// could close a window. Only Hyprland's Lua configuration can answer. With the older one, nothing counts as held.
+pub fn keys_held(dir: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let lua = "for _, k in ipairs({ \"Super_L\", \"Super_R\", \"Alt_L\", \"Alt_R\", \"Control_L\", \"Control_R\", \"Shift_L\", \"Shift_R\", \"ISO_Level3_Shift\", \"space\", \"v\", \"V\" }) do if hl.is_key_down(k) then error(\"held\", 0) end end"
+    let reply = (try ask(std.path.join(dir, ".socket.sock"), "/eval $lua")).ok() ?? ""
+    reply.contains("held")
+}
+
+/// The windows that Hyprland's events name as active, in order. It names the same window again when its title changes.
+pub fn active_windows(events: str) -> Vec<str> {
+    let head = "activewindowv2>>"
+    let found: Vec<str> = []
+    for line in events.lines() { if line.starts_with(head) { found.push(line[head.len()..].trim().clone()) } }
+    found
+}
+
+/// The address of the window that has focus, as Hyprland's events write it. Empty when there is none.
+pub fn active_window(dir: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    try {
+        let words: Vec<str> = []
+        for word in ask(std.path.join(dir, ".socket.sock"), "activewindow")?.split(" ") { words.push(word.clone()) }
+        if words.len() > 1 && words[0] == "Window" { words[1].clone() } else { "" }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log("cannot ask Hyprland for the active window: ${kind.message()}")
+            ""
+        },
+    }
+}
+
+/// Reloads Hyprland's configuration, which brings back a bind that ours replaced.
+pub fn hypr_reload(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let reply = (try ask(std.path.join(dir, ".socket.sock"), "/reload")).ok() ?? "no answer"
+    log("reloaded Hyprland to give Right Alt back to Omarchy: ${reply.trim()}")
 }
 
 /// Escape belongs to Murmur only while it records or transcribes.
@@ -69,7 +113,7 @@ pub fn release_hold_lua() -> str {
 }
 
 pub fn unbind_lua() -> str {
-    "${release_hold_lua()} ${escape_lua(false)}"
+    "${release_hold_lua()} ${escape_lua(false)} ${paste_lua("")}"
 }
 
 /// Hold-to-speak choices: Hyprland's key name and ours.
@@ -77,8 +121,14 @@ pub fn shortcut_choices() -> Vec<(str, str)> {
     [("Control_R", "Right Ctrl"), ("Alt_R", "Right Alt"), ("Super_R", "Right Super"), ("F9", "F9"), ("Pause", "Pause")]
 }
 
+/// Choices for pasting the last dictation: Hyprland's chord and ours.
+pub fn paste_choices() -> Vec<(str, str)> {
+    [("SUPER + ALT + V", "Super+Alt+V"), ("SUPER + SHIFT + V", "Super+Shift+V"), ("ALT + SHIFT + V", "Alt+Shift+V"), ("", "Off")]
+}
+
 pub fn shortcut_name(key: str) -> str {
     for c in shortcut_choices() { if c.0 == key { return c.1.clone() } }
+    for c in paste_choices() { if c.0 == key { return c.1.clone() } }
     key.clone()
 }
 

@@ -1,0 +1,562 @@
+/// Drives retries and pastes through the app, with a socket pair for a compositor and no speech worker.
+namespace murmur
+
+priv bundle DictationTest = { Platform, std.test.Asserts }
+
+priv linear struct Rig { a: App, peer: std.os.Fd, jobs: std.sync.Receiver<SpeechJob> }
+
+/// An empty file of the right length passes for the model.
+priv fn place_model(paths: Paths, model: Model) needs { DictationTest } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(paths.models())?
+    let file = std.sys.Fs.open(std.path.join(paths.models(), model.file), .ReadWriteCreate)?
+    let sized = try WayOs.ftruncate(file.borrow().raw_fd(), model.bytes.to_i64())
+    std.sys.Fs.close(move file)?
+    assert sized.is_ok()
+}
+
+priv fn Rig.open(root: str) -> Option<Rig> needs { DictationTest } fails { std.sys.IoError } {
+    let paths = Paths { config: root.clone(), data: root.clone(), runtime: root.clone() }
+    let model = model_by_id("parakeet")
+    place_model(paths, model)?
+    let speech = Speech.start(false)?
+    let staged = (try Stage.open()).ok() ?? .None
+    let .Some(stage) = move staged else {
+        speech.close()
+        return .None
+    }
+    let Stage { w, peer, .. } = move stage
+    let started: Option<App> = try App.start(move paths, move w, move speech)
+    match move started {
+        .Some(a) => {
+            a.gpus = device_choices([])
+            a.settings.model = model.id.clone()
+            a.settings.keep_history = false
+            let jobs = a.speech_jobs()
+            .Some(Rig { a: move a, peer: move peer, jobs: move jobs })
+        },
+        .None => {
+            std.sys.Net.close(move peer)?
+            .None
+        },
+    }
+}
+
+priv fn Rig.close(move r: Rig) needs { DictationTest } {
+    let Rig { a, peer, jobs } = move r
+    a.finish()
+    std.sync.Receiver.release(move jobs)
+    std.sys.Net.close(move peer) ?? ()
+}
+
+/// Takes what the app sent to the speech worker. Answers the sample count of each run.
+priv fn Rig.sent(r: Rig) -> Vec<u64> needs { DictationTest } {
+    let runs: Vec<u64> = []
+    while r.jobs.try_recv() is .Ok(job) {
+        match move job {
+            .Run { run } => {
+                runs.push(run.pcm.len())
+                drop_run(move run)
+            },
+            other => drop_speech_job(move other),
+        }
+    }
+    runs
+}
+
+/// Two seconds of a tone at `peak`, already handed to the engine.
+priv fn Rig.dictate(mut r: Rig, peak: f32) needs { DictationTest } {
+    r.a.pcm = []
+    for i in 0..32000 { r.a.pcm.push(if i % 40 < 20 { peak } else { -peak }) }
+    r.a.phase = .Ending
+    r.a.transcribe()
+}
+
+priv fn Rig.fail_run(mut r: Rig) needs { DictationTest } { r.a.on_speech_event(.RunFailed { job: r.a.job, ms: 1 }) }
+
+priv fn retry_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    assert r.a.command("retry") == "error: nothing to retry\n"
+    r.dictate(0.1)
+    assert r.sent() == [32000]
+    r.fail_run()
+    assert r.a.phase is .Idle
+    assert r.a.capsule.retry
+    assert r.a.capsule.notice == "Transcription failed. Click to retry"
+
+    // A click retries, Escape leaves the audio in place, and so does another failure.
+    r.a.on_button(SURF_RECORDER, false, 270.0, 100.0)
+    assert r.a.phase is .Transcribing
+    assert r.sent() == [32000]
+    assert r.a.command("retry") == "error: busy\n"
+    r.a.cancel()
+    assert r.a.command("retry") == "ok\n"
+    r.fail_run()
+    assert r.a.capsule.retry
+
+    // A later dictation without speech does not replace it.
+    r.dictate(0.0001)
+    assert r.a.phase is .Idle
+    assert !r.a.capsule.retry
+    assert r.sent() == [32000]
+
+    assert r.a.command("retry") == "ok\n"
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+    assert r.a.said == "Hello"
+    r.a.cancel()
+    assert r.a.command("retry") == "error: nothing to retry\n"
+    r.close()
+}
+
+priv fn loss_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.phase = .Ending
+    r.a.on_speech_event(.LoadFailed { request: r.a.load_request })
+    assert r.a.phase is .Ending
+    r.dictate(0.1)
+    r.a.on_speech_event(.LoadFailed { request: r.a.load_request })
+    assert r.a.capsule.notice == "The model did not load. Click to retry"
+    assert r.a.command("clear") == "ok\n"
+    assert r.a.command("retry") == "error: nothing to retry\n"
+
+    // A model that fails while the user speaks leaves the microphone on, and the run after it loads the model again.
+    r.a.phase = .Listening
+    r.a.on_speech_event(.LoadFailed { request: r.a.load_request })
+    assert r.a.phase is .Listening
+    r.dictate(0.1)
+    r.a.on_speech_event(.LoadFailed { request: r.a.load_request })
+    assert r.a.capsule.retry
+    assert r.a.command("retry") == "ok\n"
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "kept" })
+    r.a.cancel()
+    assert r.a.pcm.is_empty()
+    assert r.a.failed.is_empty()
+
+    // Audio cut off early still reaches the engine at the length Whisper needs.
+    r.dictate(0.1)
+    r.a.phase = .Listening
+    r.a.pcm.truncate(8000)
+    std.sync.Shared.with_mutex(r.a.mic.heard) { mut h => h.failed = true }
+    r.a.tick(now_ms(), 16.0)
+    assert r.a.capsule.notice == "The microphone stopped. Click to retry"
+
+    // The Murmur window gives focus back first, and that move does not stop the text.
+    r.a.show_window()
+    r.a.win_focused = true
+    let _ = r.sent()
+    assert r.a.command("retry") == "ok\n"
+    assert r.sent() == [17600]
+    assert !r.a.win_open
+    r.a.focus_moved("5634a1")
+    assert !r.a.focus_changed
+    r.a.focus_settled = 0.0
+
+    // Hyprland names the same window again when its title changes.
+    r.a.focus_moved("5634a1")
+    assert !r.a.focus_changed
+    r.a.focus_moved("5634b2")
+    assert r.a.focus_changed
+
+    // The same holds while the text goes out.
+    r.a.phase = .Typing
+    r.a.focus_moved("5634b2")
+    assert r.a.phase is .Typing
+    r.a.focus_moved("5634a1")
+    assert r.a.phase is .Idle
+    assert r.a.capsule.notice == "Focus changed. Use copy-last"
+    r.close()
+}
+
+priv fn paste_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen(std.path.join(root, ".socket.sock"), 8)?
+    let opened: Option<Option<Rig>> = try Rig.open(root)
+    let rig: Option<Rig> = match move opened {
+        .Some(found) => move found,
+        .None => .None,
+    }
+    let .Some(r) = move rig else {
+        assert false
+        std.sys.Net.close(move listener)?
+        return
+    }
+    assert r.a.command("paste-last") == "error: no recent dictation\n"
+    r.a.history.push(Entry { at: 1, text: "from history" })
+    assert r.a.last_text() == "from history"
+    r.dictate(0.1)
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+    assert r.a.command("paste-last") == "error: busy\n"
+    r.a.cancel()
+
+    // A later dictation without speech leaves the last one in place.
+    r.dictate(0.0001)
+    assert r.a.last_text() == "Hello"
+
+    // Text waits for the keys of a toggle such as Alt+Space, and for a hold key that is down again.
+    for held in [true, false] {
+        r.dictate(0.1)
+        r.a.held = held
+        r.a.hypr = .Some(root.clone())
+        r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+        r.a.hypr = .None
+        assert r.a.phase is .Typing
+        assert r.a.keys_deadline > 0.0
+        r.a.cancel()
+    }
+
+    // Nothing is typed until Hyprland says the shortcut keys are up.
+    r.a.hypr = .Some(root.clone())
+    let queries = scope {
+        let hyprland = fork { answer_key_queries(listener) }
+        r.a.on_event([EV_SHORTCUT, 2, 1, 0, 0])
+        assert r.a.keys_deadline > 0.0
+        for _ in 0..2 {
+            r.a.step_typing()
+            assert r.a.phase is .Typing
+            assert r.a.keys_deadline > 0.0
+        }
+        r.a.step_typing()
+        std.tasks.Task.join_ok(move hyprland)
+    }
+    // Hyprland without a Lua configuration cannot say, and that must not stop the text.
+    let old = scope {
+        let hyprland = fork { answer_once(listener, "eval is only supported with the lua config manager") }
+        let held = keys_held(root)
+        std.tasks.Task.join_ok(move hyprland)
+        held
+    }
+    assert !old
+    // The window that has focus at the start is known before any event names it.
+    for (reply, window) in [("Window 5634a1 -> notes - editor:\n\tmapped: 1\n", "5634a1"), ("Invalid", "")] {
+        scope {
+            let hyprland = fork { answer_once(listener, reply) }
+            r.a.find_focus()
+            std.tasks.Task.join_ok(move hyprland)
+        }
+        assert r.a.active == window
+    }
+    std.sys.Net.close(move listener) ?? ()
+    r.a.hypr = .None
+    assert queries == 3
+    assert r.a.keys_deadline == 0.0
+    assert r.a.phase is .Typing
+    r.a.cancel()
+    r.a.forget()
+    assert r.a.command("paste-last") == "error: no recent dictation\n"
+    r.close()
+}
+
+/// Plays Hyprland for one Escape bind and three key queries, with the keys up on the last. Answers the queries seen.
+priv fn answer_key_queries(listener: std.os.Fd) -> u64 needs { std.sys.Unix, std.sys.Net } {
+    let seen: u64 = 0
+    for _ in 0..4 {
+        let conn = try std.sys.Unix.accept(listener)
+        let .Ok(fd) = move conn else { return seen }
+        let got = std.bytes.Bytes.new()
+        while ((try std.sys.Net.recv_upto(fd, mut got, 65536)).ok() ?? 0) > 0 {}
+        let query = (got.to_str() ?? "").contains("is_key_down")
+        if query { seen += 1 }
+        std.sys.Net.send(fd, std.bytes.of_str(if query && seen < 3 { "error: held" } else { "ok" })) ?? ()
+        std.sys.Net.close(move fd) ?? ()
+    }
+    seen
+}
+
+priv fn answer_once(listener: std.os.Fd, reply: str) needs { std.sys.Unix, std.sys.Net } {
+    let conn = try std.sys.Unix.accept(listener)
+    let .Ok(fd) = move conn else { return }
+    let got = std.bytes.Bytes.new()
+    while ((try std.sys.Net.recv_upto(fd, mut got, 65536)).ok() ?? 0) > 0 {}
+    std.sys.Net.send(fd, std.bytes.of_str(reply)) ?? ()
+    std.sys.Net.close(move fd) ?? ()
+}
+
+/// Presses the hold key `gap` ms after the last tap and lets it go again.
+priv fn Rig.tap(mut r: Rig, gap: f64) needs { DictationTest } {
+    r.a.phase = .Listening
+    r.a.held = true
+    r.a.began = now_ms() - 50.0
+    r.a.tapped = r.a.began - gap
+    r.a.on_event([EV_SHORTCUT, 0, 0, 0, 0])
+}
+
+priv fn tap_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.tap(5000.0)
+    assert r.a.phase is .Idle
+    assert now_ms() - r.a.tapped < 1000.0
+    r.tap(400.0)
+    assert r.a.phase is .Idle
+
+    r.tap(200.0)
+    assert r.a.phase is .Listening
+    r.a.began = now_ms() - 5000.0
+    r.a.on_event([EV_SHORTCUT, 0, 1, 0, 0])
+    assert r.a.phase is .Ending
+    r.a.on_event([EV_SHORTCUT, 0, 0, 0, 0])
+    assert r.a.phase is .Ending
+    r.a.cancel()
+
+    r.tap(200.0)
+    r.a.on_event([EV_SHORTCUT, 1, 1, 0, 0])
+    assert r.a.phase is .Idle
+    r.close()
+}
+
+/// Draws the window and answers the middle of a control, 3 pixels from its left edge.
+priv fn Rig.find(mut r: Rig, what: Target) -> (f64, f64) needs { DictationTest } {
+    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, sample_scene(), r.a.settings, r.a.history, 1.0)
+    for h in r.a.win.hits { if h.what == what { return (h.r.x + 3.0, h.r.cy()) } }
+    assert false
+    (0.0, 0.0)
+}
+
+priv fn Rig.click(mut r: Rig, what: Target) needs { DictationTest } {
+    let at = r.find(what)
+    r.a.on_button(SURF_WINDOW, true, at.0, at.1)
+    r.a.on_button(SURF_WINDOW, false, at.0, at.1)
+    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, sample_scene(), r.a.settings, r.a.history, 1.0)
+}
+
+priv fn tip_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.win_open = true
+    r.a.win.tab = TAB_SETTINGS
+    let now = now_ms()
+    let row = r.find(.Row(6))
+    r.a.on_motion(SURF_WINDOW, row.0, row.1)
+    r.a.tick(now + 1000.0, 16.0)
+    assert r.a.win.tip.is_none()
+    // The loop wakes for the tip without another event.
+    assert (r.a.patience(now) ?? 1.0e12) <= 2100.0
+    r.a.tick(now + 2500.0, 16.0)
+    assert r.a.win.tip.is_some()
+    assert tip_text(r.a.win.hover) == tip_text(.CleanUp)
+
+    // Small moves keep it, and another control, a press, or a scroll ends it.
+    r.a.on_motion(SURF_WINDOW, row.0 + 1.0, row.1)
+    assert r.a.win.tip.is_some()
+    let other = r.find(.Row(7))
+    r.a.on_motion(SURF_WINDOW, other.0, other.1)
+    assert r.a.win.tip.is_none()
+    r.a.tick(now + 60000.0, 16.0)
+    assert r.a.win.tip.is_some()
+    r.a.on_button(SURF_WINDOW, true, other.0, other.1)
+    assert r.a.win.tip.is_none()
+    r.a.tick(now + 120000.0, 16.0)
+    assert r.a.win.tip.is_none()
+    // Pressing the row itself changes nothing.
+    let before = r.a.settings.keep_history
+    r.a.on_button(SURF_WINDOW, false, other.0, other.1)
+    assert r.a.settings.keep_history == before
+    // Every setting explains itself.
+    for i in 0..10 { assert !tip_text(.Row(i)).is_empty() }
+    r.a.win_open = false
+    r.close()
+}
+
+priv fn correction_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let enter = 0xff0d
+    let escape = 0xff1b
+    let down = 0xff54
+    r.a.settings.keep_history = true
+    r.a.history = [Entry { at: 2, text: "I use hyper land daily." }, Entry { at: 1, text: "Second one." }]
+    r.a.said = "I use hyper land daily."
+
+    // A click places the caret, and Escape keeps the old text.
+    r.click(.Edit(0))
+    assert r.a.win.edit == .Some(0)
+    assert r.a.win.draft.caret == 0
+    r.a.on_text(0x58)
+    assert r.a.win.draft.text == "XI use hyper land daily."
+    r.a.on_key(escape, false)
+    assert r.a.win.edit.is_none()
+    assert r.a.history[0].text == "I use hyper land daily."
+
+    // Arrow keys move through the lines of a long draft, and the caret stays in view.
+    r.click(.Edit(1))
+    r.a.win.draft.text = std.text.repeat("word ", 400)
+    r.a.win.draft.home()
+    for _ in 0..30 { r.a.on_key(down, false) }
+    let _ = r.find(.Draft)
+    assert r.a.win.draft.caret > 1000
+    assert r.a.win.scroll > 0.0
+    r.a.on_key(escape, false)
+    r.a.win.scroll = 0.0
+
+    r.click(.Edit(0))
+    r.a.win.draft.text = "I use  Hyprland daily. "
+    r.a.on_key(enter, false)
+    assert r.a.history[0].text == "I use Hyprland daily."
+    assert r.a.last_text() == "I use Hyprland daily."
+    assert load_history(r.a.paths)[0].text == "I use Hyprland daily."
+    assert r.a.win.offers.len() == 1
+
+    // A new dictation moves the open correction and the offer down with their entries.
+    r.click(.Edit(1))
+    r.dictate(0.1)
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "newest" })
+    r.a.cancel()
+    assert r.a.history.len() == 3
+    assert r.a.win.edit == .Some(2)
+    assert r.a.win.offers[0].entry == 1
+
+    // Any other control keeps the correction.
+    r.a.win.draft.text = "Second won."
+    r.click(.Learn(0))
+    assert r.a.history[2].text == "Second won."
+    assert r.a.settings.words == [Word { hear: "hyper land", write: "Hyprland" }]
+    assert load_settings(r.a.paths).words == r.a.settings.words
+    assert r.a.win.offers.len() == 2
+    r.click(.Skip(1))
+    assert r.a.win.offers.len() == 1
+
+    // A second correction still offers what the first one taught, and Escape leaves the offers alone.
+    r.a.history = [Entry { at: 2, text: "post gress and jason" }, Entry { at: 1, text: std.text.repeat("word ", 60).trim().clone() }]
+    r.a.said = "post gress and jason"
+    r.a.win.offers.clear()
+    r.a.win.revision += 1
+    r.click(.Edit(0))
+    r.a.win.draft.text = "Postgres and jason"
+    r.a.on_key(enter, false)
+    r.click(.Edit(0))
+    r.a.on_key(escape, false)
+    assert r.a.win.offers.len() == 1
+    r.click(.Edit(0))
+    r.a.win.draft.text = "Postgres and JSON"
+    // The place of a click counts from before the offers above it push the row down.
+    let at = r.find(.Edit(1))
+    r.a.on_button(SURF_WINDOW, true, at.0, at.1)
+    r.a.on_button(SURF_WINDOW, false, at.0, at.1)
+    assert r.a.win.offers.len() == 2
+    assert r.a.win.offers[0].word == Word { hear: "post gress", write: "Postgres" }
+    assert r.a.win.edit == .Some(1)
+    assert r.a.win.draft.caret > 0
+    assert r.a.win.draft.caret < r.a.win.draft.text.len()
+    r.a.on_key(escape, false)
+
+    // A correction that a new recording closes still reaches paste-last.
+    r.click(.Edit(0))
+    r.a.win.draft.text = "Postgres and YAML"
+    r.a.phase = .Listening
+    r.a.win_open = true
+    r.a.hide_window()
+    r.a.cancel()
+    assert r.a.last_text() == "Postgres and YAML"
+
+    // Arabic wraps in reading order, and the caret starts at its right edge.
+    let arabic = std.text.repeat("مرحبا بكم في المقهى ", 12).trim().clone()
+    let body = Type { face: FACE_SANS, size: 18.0 }
+    let lines = r.a.kit.fonts.wrap_at(body, arabic, 400.0)
+    assert lines.len() > 2
+    for l in lines { assert r.a.kit.fonts.width(body, arabic[l.0..l.1]) <= 440.0 }
+    let first = arabic[lines[0].0..lines[0].1].clone()
+    let wide = r.a.kit.fonts.width(body, first)
+    assert r.a.kit.fonts.caret(body, first, 0) == wide
+    assert r.a.kit.fonts.nearest(body, first, wide - 0.5) == 0
+    assert r.a.kit.fonts.nearest(body, first, 0.5) == first.len()
+
+    // An empty draft changes nothing, and clear leaves no text behind.
+    r.click(.Edit(0))
+    r.a.win.draft.clear()
+    r.a.on_key(enter, false)
+    assert r.a.history[0].text == "Postgres and YAML"
+    r.click(.Edit(0))
+    assert r.a.command("clear") == "ok\n"
+    assert r.a.win.edit.is_none()
+    assert r.a.win.draft.text.is_empty()
+    assert r.a.win.offers.is_empty()
+    r.close()
+}
+
+test "a failed dictation is kept until a retry succeeds" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try retry_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a lost model or microphone keeps finished speech, and clear drops it" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try loss_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "paste-last types the latest dictation once the keys are up" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try paste_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a double tap listens until the next press" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try tap_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a correction in History updates the dictation and offers its words" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try correction_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a tip shows once the pointer rests on a setting" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try tip_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}

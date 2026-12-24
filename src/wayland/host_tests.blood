@@ -1,7 +1,7 @@
 /// Drives the Wayland client against a compositor made of a socket pair.
 namespace murmur
 
-priv bundle WayTest = { std.sys.Host, std.tasks.Tasks, ClipOs, WayOs, std.Unsafe }
+pub bundle WayTest = { std.sys.Host, std.tasks.Tasks, ClipOs, WayOs, std.Unsafe }
 
 priv const KEYMAP: str = """
 xkb_keymap {
@@ -65,7 +65,7 @@ priv const MOD2: u32 = 16
 priv const MOD5: u32 = 128
 
 @derive(Eq)
-priv struct Request {
+pub struct Request {
     id: u32
     opcode: u32
     data: Vec<u8>
@@ -208,13 +208,13 @@ priv fn send_keymap(peer: std.os.Fd, keyboard: u32, text: str) needs { ClipOs, W
     let _ = ClipOs.close_fd(fd)
 }
 
-priv linear struct Stage {
+pub linear struct Stage {
     w: Wayland
     peer: std.os.Fd
     seen: Vec<Request>
 }
 
-priv fn Stage.open() -> Option<Stage> needs { WayTest } fails { std.sys.IoError } {
+pub fn Stage.open() -> Option<Stage> needs { WayTest } fails { std.sys.IoError } {
     let (ours, peer) = std.sys.Unix.pair()?
     let seen: Vec<Request> = []
     let opened = scope {
@@ -452,15 +452,16 @@ test "Hyprland shortcuts register under murmur and report press and release" {
             if q.id != s.id_of("hyprland_global_shortcuts_manager_v1") { continue }
             let at: u64 = 4
             let name = wl_str(q.data, mut at) ?? ""
-            assert name == if ids.is_empty() { "dictate" } else { "cancel" }
+            assert name == ["dictate", "cancel", "paste-last"][ids.len()]
             assert (wl_str(q.data, mut at) ?? "") == "murmur"
             ids.push(wl_u32(q.data, 0))
         }
-        assert ids.len() == 2
+        assert ids.len() == 3
         send(s.peer, ids[0], 0, [0, 0, 0])
         send(s.peer, ids[0], 1, [0, 0, 0])
         send(s.peer, ids[1], 0, [0, 0, 0])
-        assert s.w.pump(0.0) == [[EV_SHORTCUT, 0, 1, 0, 0], [EV_SHORTCUT, 0, 0, 0, 0], [EV_SHORTCUT, 1, 1, 0, 0]]
+        send(s.peer, ids[2], 0, [0, 0, 0])
+        assert s.w.pump(0.0) == [[EV_SHORTCUT, 0, 1, 0, 0], [EV_SHORTCUT, 0, 0, 0, 0], [EV_SHORTCUT, 1, 1, 0, 0], [EV_SHORTCUT, 2, 1, 0, 0]]
         s.close()
     }
 }

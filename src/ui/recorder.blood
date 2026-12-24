@@ -27,6 +27,8 @@ pub struct Capsule {
     pub still: bool = false
     /// A message to show in place of the capsule.
     pub notice: str = ""
+    /// Clicking the message retries the failed dictation.
+    pub retry: bool = false
 }
 
 /// The capsule in logical pixels, relative to its surface.
