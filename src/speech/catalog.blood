@@ -75,6 +75,32 @@ pub fn model_by_id(id: str) -> Model {
     all[0].clone()
 }
 
+/// Language choices: Whisper's code and the name in Settings. An empty code detects the language. Whisper knows more
+/// languages than these, and the settings file accepts any of its codes.
+pub fn language_choices() -> Vec<(str, str)> {
+    [
+        ("", "Automatic"), ("ar", "Arabic"), ("zh", "Chinese"), ("cs", "Czech"), ("nl", "Dutch"), ("en", "English"), ("fr", "French"),
+        ("de", "German"), ("hi", "Hindi"), ("it", "Italian"), ("ja", "Japanese"), ("ko", "Korean"), ("pl", "Polish"),
+        ("pt", "Portuguese"), ("ru", "Russian"), ("es", "Spanish"), ("sv", "Swedish"), ("tr", "Turkish"), ("uk", "Ukrainian"),
+        ("vi", "Vietnamese"),
+    ]
+}
+
+/// The name for a code, or the code itself when Settings does not list it.
+pub fn language_name(code: str) -> str {
+    for c in language_choices() { if c.0 == code { return c.1.clone() } }
+    code.clone()
+}
+
+/// The languages Parakeet v3 was trained on. It tells them apart by itself.
+priv const PARAKEET_LANGUAGES: str = "bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro ru sk sl es sv uk"
+
+pub fn Model.speaks(m: Model, code: str) -> bool {
+    if m.engine != ENGINE_PARAKEET || code.is_empty() { return true }
+    for known in PARAKEET_LANGUAGES.split(" ") { if known == code { return true } }
+    false
+}
+
 pub fn has_model(p: Paths, m: Model) -> bool needs { std.sys.Fs } {
     if (try std.sys.Fs.stat(std.path.join(p.models(), m.file))).ok() is .Some(s) { s.len == m.bytes } else { false }
 }

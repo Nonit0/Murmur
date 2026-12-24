@@ -2,7 +2,6 @@
 
 ## 0.4 Everyday reliability
 
-- [ ] Add language selection in Settings.
 - [ ] Learn dictionary words from corrections.
 
 ## 0.5 Developer dictation

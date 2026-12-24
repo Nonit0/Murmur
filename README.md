@@ -65,10 +65,11 @@ Click the tray drop to open the window. In Dictionary, pair what Murmur hears wi
 
 | Dictionary | Settings |
 |---|---|
-| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, shortcut, cleanup, history, clipboard, and recording bar](docs/settings.png) |
+| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, and recording bar](docs/settings.png) |
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
 - **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it.
+- **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU when the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off. Escape still cancels.
 
@@ -99,7 +100,7 @@ Murmur checks every download against a pinned SHA-256 hash. It frees the model a
 | `~/.local/share/murmur/models/` | Speech models |
 | `~/.cache/murmur/cuda/` | Compiled GPU code |
 
-Set `"language"` in the settings file to a code such as `"de"`, or to `""` to detect it. The default is `"en"`. Restart Murmur after you edit the file.
+Whisper knows more languages than Settings lists. To use one, set `"language"` in the settings file to its code, such as `"th"`, and restart Murmur.
 
 Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 

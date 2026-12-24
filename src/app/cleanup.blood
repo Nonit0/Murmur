@@ -5,9 +5,10 @@ namespace murmur
 @derive(std.Json, Eq)
 pub struct Word { pub hear: str, pub write: str }
 
-priv fn is_filler(token: str) -> bool {
+/// "um" is a word in German and Portuguese, so only English speech loses it.
+priv fn is_filler(token: str, lang: str) -> bool {
     let w = std.text.ascii_lower_str(trim_marks(token))
-    w == "um" || w == "umm" || w == "uh" || w == "uhh" || w == "uhm" || w == "erm"
+    (w == "um" && lang == "en") || w == "umm" || w == "uh" || w == "uhh" || w == "uhm" || w == "erm"
 }
 
 priv fn trim_marks(s: str) -> str {
@@ -55,11 +56,11 @@ pub fn capitalize(s: str) -> str {
 }
 
 /// Drops filler words with the commas around them and tidies what remains.
-pub fn tidy(s: str) -> str {
+pub fn tidy(s: str, lang: str) -> str {
     let kept: Vec<str> = []
     let raise = true
     for token in std.text.split_whitespace(s) {
-        if is_filler(token) {
+        if is_filler(token, lang) {
             let ends = token.ends_with(".") || token.ends_with("?") || token.ends_with("!")
             if ends && !kept.is_empty() {
                 let last = kept.pop() ?? ""
@@ -124,9 +125,9 @@ pub fn replace_words(s: str, words: [Word]) -> str {
 }
 
 /// The full path from engine output to finished text.
-pub fn finish_text(raw: str, clean: bool, words: [Word]) -> str {
+pub fn finish_text(raw: str, clean: bool, lang: str, words: [Word]) -> str {
     let line = one_line(strip_annotations(raw))
-    let replaced = replace_words(if clean { tidy(line) } else { line }, words)
+    let replaced = replace_words(if clean { tidy(line, lang) } else { line }, words)
     let safe = ""
     for ch in replaced.chars() {
         let cp: u32 = ch

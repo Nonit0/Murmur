@@ -846,7 +846,7 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
 }
 
 pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
-    let text = finish_text(raw_text, a.settings.clean_up, a.settings.words)
+    let text = finish_text(raw_text, a.settings.clean_up, a.settings.language, a.settings.words)
     if text.is_empty() {
         a.settle()
         a.notice("No speech heard")
@@ -1062,6 +1062,8 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     let wall = std.sys.Clock.wall()
     let names: Vec<str> = []
     for m in models() { names.push(m.name.clone()) }
+    let languages: Vec<str> = []
+    for l in language_choices() { languages.push(l.1.clone()) }
     let keys: Vec<str> = []
     let paste_keys: Vec<str> = []
     let portal_configure = if a.portal is .Some(p) { p.can_configure() } else { false }
@@ -1102,6 +1104,8 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
         gpus: move devices,
         mic: move selected_mic,
         mics: move mic_labels,
+        language: language_name(a.settings.language),
+        languages: move languages,
         now: wall.ns / 1000000000,
         offset: std.sys.Clock.zone_offset(wall) ?? 0,
         models: move names,
@@ -1181,7 +1185,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         .Remove(i) => {
             if a.settings.words.try_remove(i).is_some() { save_settings(a.paths, a.settings) }
         },
-        .Model | .Gpu => { if menu != what { a.win.menu = what } },
+        .Model | .Gpu | .Language => { if menu != what { a.win.menu = what } },
         .Mic => {
             if menu != what {
                 a.mics = list_audio_sources()
@@ -1260,6 +1264,7 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         log("model set to ${all[i].name}")
         a.stop_fetch()
         a.reload_engine()
+        a.check_language()
     } else if menu is .Gpu {
         if i >= a.gpus.len() || a.gpus[i].id == a.settings.gpu { return }
         a.settings.gpu = a.gpus[i].id.clone()
@@ -1268,11 +1273,23 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         if i >= a.mics.len() || a.mics[i].id == a.settings.mic { return }
         a.settings.mic = a.mics[i].id.clone()
         log("microphone set to ${a.mics[i].name}")
+    } else if menu is .Language {
+        let all = language_choices()
+        if i >= all.len() || all[i].0 == a.settings.language { return }
+        a.settings.language = all[i].0.clone()
+        log("language set to ${all[i].1}")
+        a.check_language()
     } else {
         a.choose_keys(menu is .PasteShortcut, i)
     }
     save_settings(a.paths, a.settings)
     a.tell_tray()
+}
+
+/// Says so when the chosen model cannot hear the chosen language.
+priv fn App.check_language(mut a: App) needs { Platform } {
+    let model = model_by_id(a.settings.model)
+    if !model.speaks(a.settings.language) { a.notice("${model.name} has no ${language_name(a.settings.language)}") }
 }
 
 priv fn App.choose_keys(mut a: App, pastes: bool, i: u64) needs { Platform } {

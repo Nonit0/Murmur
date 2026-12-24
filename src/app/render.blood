@@ -38,6 +38,8 @@ pub fn write_png(path: str, c: Canvas) needs { std.sys.Fs } fails { image.Error,
 
 pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error, std.sys.IoError } {
     let k = Kit { fonts: Fonts.new()?, art: Art.load()? }
+    let languages: Vec<str> = []
+    for l in language_choices() { languages.push(l.1.clone()) }
     let s = Scene {
         status: "Ready",
         model: "Whisper large-v3",
@@ -45,6 +47,8 @@ pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error,
         gpus: ["Automatic", "RTX 5070 Ti", "RTX 2080 Ti", "CPU"],
         mic: "Automatic",
         mics: ["Automatic", "Scarlett 2i2 Input 1", "Arctis Pro Wireless Chat"],
+        language: "English",
+        languages: move languages,
         shortcut: "Right Ctrl",
         now: 1797984000 + 61440,
         offset: 0,

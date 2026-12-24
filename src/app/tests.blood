@@ -2,13 +2,13 @@
 namespace murmur
 
 test "tidy drops fillers and keeps sentences whole" {
-    assert tidy("um just finished the first build and uh wrote this") == "Just finished the first build and wrote this"
-    assert tidy("So, um, I think it works.") == "So, I think it works."
-    assert tidy("Um, the pods are fine, uh. next one") == "The pods are fine. Next one"
-    assert tidy("The umbrella is uhm red") == "The umbrella is red"
-    assert tidy("um") == ""
-    assert tidy("iPhone calls drop") == "iPhone calls drop"
-    assert tidy("être ou ne pas être") == "Être ou ne pas être"
+    assert tidy("um just finished the first build and uh wrote this", "en") == "Just finished the first build and wrote this"
+    assert tidy("So, um, I think it works.", "en") == "So, I think it works."
+    assert tidy("Um, the pods are fine, uh. next one", "en") == "The pods are fine. Next one"
+    assert tidy("The umbrella is uhm red", "en") == "The umbrella is red"
+    assert tidy("um", "en") == ""
+    assert tidy("iPhone calls drop", "en") == "iPhone calls drop"
+    assert tidy("être ou ne pas être", "en") == "Être ou ne pas être"
 }
 
 test "annotations from the engine never reach the cursor" {
@@ -35,8 +35,26 @@ test "dictionary replaces whole words in any case" {
 
 test "finished text is one line" {
     let words: Vec<Word> = [Word { hear: "blood line", write: "Bloodline" }]
-    assert finish_text(" um open the\nblood line demo \n", true, words) == "Open the Bloodline demo"
-    assert finish_text(" um open the\nblood line demo \n", false, words) == "um open the Bloodline demo"
+    assert finish_text(" um open the\nblood line demo \n", true, "en", words) == "Open the Bloodline demo"
+    assert finish_text(" um open the\nblood line demo \n", false, "en", words) == "um open the Bloodline demo"
+}
+
+test "um stays a word outside English" {
+    assert tidy("Wir treffen uns um acht, uh, vor dem Haus.", "de") == "Wir treffen uns um acht, vor dem Haus."
+    assert tidy("um carro", "") == "Um carro"
+    assert finish_text("um carro", true, "pt", []) == "Um carro"
+}
+
+test "every language in Settings is one that Whisper knows" {
+    let vocab = Vocab.new(MULTILINGUAL_VOCAB)
+    for c in language_choices() { assert c.0.is_empty() || vocab.language(c.0).is_some() }
+    assert language_name("") == "Automatic"
+    assert language_name("de") == "German"
+    assert language_name("th") == "th"
+    assert model_by_id("parakeet").speaks("de")
+    assert model_by_id("parakeet").speaks("")
+    assert !model_by_id("parakeet").speaks("ja")
+    assert model_by_id("whisper-small").speaks("ja")
 }
 
 test "settings survive a round trip and an older file" {
@@ -49,6 +67,7 @@ test "settings survive a round trip and an older file" {
     assert old.model == "whisper-large-v3"
     assert old.gpu == "auto"
     assert old.mic == "auto"
+    assert old.language == "en"
     assert old.show_recording_bar
     assert old.preserve_clipboard
 }
@@ -460,8 +479,8 @@ test "first download fits available video memory" {
 
 test "dictation cannot type control keys from dictionary replacements" {
     let words = [Word { hear: "line", write: "hello\r\nthere\tand\u{1b}more" }]
-    assert finish_text("line", false, words) == "hello there and more"
-    assert finish_text("café 日本語", false, []) == "café 日本語"
+    assert finish_text("line", false, "en", words) == "hello there and more"
+    assert finish_text("café 日本語", false, "en", []) == "café 日本語"
 }
 
 test "unbinding the dictation key leaves cancellation available" {
