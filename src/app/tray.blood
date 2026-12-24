@@ -1,11 +1,11 @@
 /// The tray drop: a StatusNotifierItem with a two-line menu, speaking the D-Bus wire protocol directly in Blood.
 namespace murmur
 
-priv const DBUS_CALL: u8 = 1
-priv const DBUS_RETURN: u8 = 2
-priv const DBUS_ERROR: u8 = 3
-priv const DBUS_SIGNAL: u8 = 4
-priv const DBUS_NO_REPLY: u8 = 1
+pub const DBUS_CALL: u8 = 1
+pub const DBUS_RETURN: u8 = 2
+pub const DBUS_ERROR: u8 = 3
+pub const DBUS_SIGNAL: u8 = 4
+pub const DBUS_NO_REPLY: u8 = 1
 
 priv const DBUS_MAX_FIELDS: u64 = 67108864
 priv const DBUS_MAX_MESSAGE: u64 = 134217728
@@ -17,9 +17,9 @@ priv const TRAY_MAX_BACKLOG: u64 = 8388608
 priv const TRAY_CONNECT_NS: u64 = 2000000000
 priv const TRAY_PORTAL_NS: u64 = 300000000
 
-priv const DBUS_NAME: str = "org.freedesktop.DBus"
-priv const DBUS_PATH: str = "/org/freedesktop/DBus"
-priv const PROPS_IFACE: str = "org.freedesktop.DBus.Properties"
+pub const DBUS_NAME: str = "org.freedesktop.DBus"
+pub const DBUS_PATH: str = "/org/freedesktop/DBus"
+pub const PROPS_IFACE: str = "org.freedesktop.DBus.Properties"
 priv const INTROSPECT_IFACE: str = "org.freedesktop.DBus.Introspectable"
 priv const PEER_IFACE: str = "org.freedesktop.DBus.Peer"
 priv const ITEM_PATH: str = "/StatusNotifierItem"
@@ -92,11 +92,26 @@ pub fn BusWriter.put_str_variant(mut w: BusWriter, sig: str, s: str) {
     w.put_str(s)
 }
 
+pub fn BusWriter.put_str_dict(mut w: BusWriter, entries: [(str, str)]) {
+    let dict = w.open_array(8)
+    for e in entries {
+        w.align(8)
+        w.put_str(e.0)
+        w.put_str_variant("s", e.1)
+    }
+    w.close_array(dict)
+}
+
 pub fn bus_align(mut r: std.bytes.Reader, to: u64) -> Option<()> { r.skip((to - r.pos() % to) % to) }
 
 pub fn bus_u32(mut r: std.bytes.Reader) -> Option<u32> {
     bus_align(mut r, 4)?
     r.u32_le()
+}
+
+pub fn bus_u64(mut r: std.bytes.Reader) -> Option<u64> {
+    bus_align(mut r, 8)?
+    r.u64_le()
 }
 
 pub fn bus_i32(mut r: std.bytes.Reader) -> Option<i32> {
@@ -471,12 +486,183 @@ priv fn put_menu_node(mut w: BusWriter, id: u64, children: bool) {
     w.close_array(nested)
 }
 
-/// Live session-bus connection that serves the tray icon and its menu.
-pub linear struct Tray {
+/// Shared non-blocking D-Bus session-bus connection used by the tray and portal shortcuts.
+pub linear struct BusClient {
     sock: std.os.Fd
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes
     serial: u32
+    unique: str
+    label: str
+    closed: bool
+}
+
+priv fn connect_bus_socket(label: str) -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    let places = bus_addresses(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "")
+    if places.is_empty() {
+        places.push(.Path { path: std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", "bus") })
+    }
+    for place in places {
+        let got = match place {
+            .Path { path } => (try std.sys.Unix.connect(path)).ok(),
+            .Abstract { name } => connect_abstract(name),
+        }
+        if move got is .Some(sock) { return .Some(move sock) }
+    }
+    log("no session bus for $label")
+    .None
+}
+
+/// Connects to the session bus and completes SASL EXTERNAL sign-in and `Hello`.
+pub fn BusClient.connect(deadline: u64, label: str) -> Option<BusClient> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let sock = connect_bus_socket(label)?
+    BusClient.open(move sock, deadline, label)
+}
+
+/// Signs in on an already-connected session-bus socket.
+pub fn BusClient.open(move sock: std.os.Fd, deadline: u64, label: str) -> Option<BusClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let c = BusClient {
+        sock: move sock,
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        serial: 0,
+        unique: "",
+        label: label.clone(),
+        closed: false,
+    }
+    if (try std.sys.Net.set_nonblocking(c.sock, true)).is_err() || !c.sign_in(deadline) || !c.hello(deadline) {
+        log("session bus refused the $label connection")
+        c.close()
+        return .None
+    }
+    .Some(move c)
+}
+
+priv fn BusClient.sign_in(mut c: BusClient, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(uid) = std.os.current_euid() else { return false }
+    c.tx.push_str(sasl_request(uid))
+    c.flush()
+    loop {
+        c.fill()
+        match sasl_reply(c.rx) {
+            .Accepted { used } => {
+                c.rx.consume(used)
+                c.tx.push_str("BEGIN\r\n")
+                return true
+            },
+            .Rejected => return false,
+            .Waiting => { if c.closed || !c.wait(deadline) { return false } },
+        }
+    }
+}
+
+priv fn BusClient.hello(mut c: BusClient, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let serial = c.call_bus("Hello", "", [])
+    c.flush()
+    loop {
+        c.fill()
+        while c.next_msg() is .Some(m) {
+            if m.kind == DBUS_RETURN && m.reply_to == serial {
+                let r = std.bytes.Reader.new(m.body)
+                c.unique = bus_str(mut r) ?? ""
+                return true
+            }
+            if m.kind == DBUS_ERROR && m.reply_to == serial { return false }
+        }
+        c.flush()
+        if c.closed || !c.wait(deadline) { return false }
+    }
+}
+
+pub fn BusClient.fd(c: BusClient) -> i32 { c.sock.borrow().raw_fd() }
+pub fn BusClient.is_open(c: BusClient) -> bool { !c.closed }
+pub fn BusClient.has_pending_writes(c: BusClient) -> bool { !c.closed && !c.tx.is_empty() }
+pub fn BusClient.unique_name(c: BusClient) -> str { c.unique.clone() }
+
+pub fn BusClient.close(move c: BusClient) needs { std.sys.Net } {
+    let BusClient { sock, .. } = move c
+    std.sys.Net.close(move sock) ?? ()
+}
+
+pub fn BusClient.lose(mut c: BusClient, why: str) needs { std.sys.Stdio } {
+    if !c.closed { log("${c.label} lost the session bus: $why") }
+    c.closed = true
+}
+
+pub fn BusClient.post(mut c: BusClient, move m: BusMsg) -> u32 needs { std.sys.Stdio } {
+    c.serial += 1
+    m.serial = c.serial
+    if !c.closed { c.tx.push_bytes(m.encode()) }
+    if c.tx.len() > TRAY_MAX_BACKLOG { c.lose("it stopped reading") }
+    c.serial
+}
+
+pub fn BusClient.call_bus(mut c: BusClient, member: str, sig: str, move body: Vec<u8>) -> u32 needs { std.sys.Stdio } {
+    c.post(BusMsg { kind: DBUS_CALL, path: DBUS_PATH, iface: DBUS_NAME, member: member.clone(), dest: DBUS_NAME, sig: sig.clone(), body: move body })
+}
+
+pub fn BusClient.add_match(mut c: BusClient, rule: str) -> u32 needs { std.sys.Stdio } {
+    let w = BusWriter.new()
+    w.put_str(rule)
+    c.call_bus("AddMatch", "s", w.finish())
+}
+
+pub fn BusClient.fill(mut c: BusClient) needs { std.sys.Net, std.sys.Stdio } {
+    for _ in 0..TRAY_READS_PER_PUMP {
+        if c.closed { return }
+        let got = try std.sys.Net.recv_upto(c.sock, mut c.rx, TRAY_READ_CHUNK)
+        match got {
+            .Ok(n) if n > 0 => (),
+            .Ok(_) => c.lose("connection closed"),
+            .Err(err) if err.kind is .WouldBlock => return,
+            .Err(err) => c.lose(err.kind.message()),
+        }
+    }
+}
+
+pub fn BusClient.flush(mut c: BusClient) needs { std.sys.Net, std.sys.Stdio } {
+    while c.has_pending_writes() {
+        let sent = try std.sys.Net.send_from(c.sock, c.tx, 0)
+        match sent {
+            .Ok(n) => c.tx.consume(n),
+            .Err(err) if err.kind is .WouldBlock => return,
+            .Err(err) => c.lose(err.kind.message()),
+        }
+    }
+}
+
+/// Sleeps until the socket is ready. Returns false once `deadline` passes.
+pub fn BusClient.wait(c: BusClient, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return false }
+    let opened = (try std.sys.Poll.open()).ok()
+    let .Some(p) = move opened else { return false }
+    let read = std.sys.Interest.of(.Readable)
+    let want = if c.has_pending_writes() { read.with(.Writable) } else { read }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = (try std.sys.Poll.register(mut p, c.fd(), std.sys.Token { raw: 1 }, want)).is_ok()
+        && (try std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))).is_ok()
+    std.sys.Poll.close(mut p) ?? ()
+    ready
+}
+
+pub fn BusClient.next_msg(mut c: BusClient) -> Option<BusMsg> needs { std.sys.Stdio } {
+    match move BusMsg.decode(c.rx.view_of()) {
+        .Partial => .None,
+        .Malformed => {
+            c.lose("malformed message")
+            .None
+        },
+        .Whole { msg, used } => {
+            c.rx.consume(used)
+            .Some(move msg)
+        },
+    }
+}
+
+/// Live session-bus connection that serves the tray icon and its menu.
+pub linear struct Tray {
+    bus: BusClient
     awaited: u32
     answer: Option<BusMsg>
     events: Vec<i32>
@@ -484,7 +670,6 @@ pub linear struct Tray {
     icon: Vec<u8>
     icon_size: i32
     tip: str
-    closed: bool
 }
 
 /// Puts the icon in the tray. Waits up to two seconds for the session bus, and returns `None` without one.
@@ -501,28 +686,19 @@ pub fn Tray.start(argb: [u32], size: i32) -> Option<Tray> needs { std.sys.Env, s
 
 /// Reaches the session bus and signs in without showing an icon.
 pub fn Tray.connect(move icon: Vec<u8>, size: i32) -> Option<Tray> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
-    let places = bus_addresses(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "")
-    if places.is_empty() {
-        places.push(.Path { path: std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", "bus") })
-    }
-    for place in places {
-        let got = match place {
-            .Path { path } => (try std.sys.Unix.connect(path)).ok(),
-            .Abstract { name } => connect_abstract(name),
-        }
-        if move got is .Some(sock) { return Tray.open(move sock, move icon, size) }
-    }
-    log("no session bus, so no tray icon")
-    .None
+    let sock = connect_bus_socket("tray")?
+    Tray.open(move sock, move icon, size)
 }
 
 /// Signs in on a connected session-bus socket.
 pub fn Tray.open(move sock: std.os.Fd, move icon: Vec<u8>, size: i32) -> Option<Tray> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let t = Tray {
-        sock: move sock,
-        rx: std.bytes.Bytes.new(),
-        tx: std.bytes.Bytes.new(),
-        serial: 0,
+    let bus = BusClient.open(move sock, std.sys.Clock.now() + TRAY_CONNECT_NS, "tray")?
+    .Some(Tray.wrap(move bus, move icon, size))
+}
+
+priv fn Tray.wrap(move bus: BusClient, move icon: Vec<u8>, size: i32) -> Tray needs { std.sys.Process } {
+    Tray {
+        bus: move bus,
         awaited: 0,
         answer: .None,
         events: [],
@@ -530,63 +706,16 @@ pub fn Tray.open(move sock: std.os.Fd, move icon: Vec<u8>, size: i32) -> Option<
         icon: move icon,
         icon_size: size,
         tip: "Ready",
-        closed: false,
-    }
-    let deadline = std.sys.Clock.now() + TRAY_CONNECT_NS
-    if (try std.sys.Net.set_nonblocking(t.sock, true)).is_err() || !t.sign_in(deadline) || !t.hello(deadline) {
-        log("session bus refused the tray connection")
-        t.close()
-        return .None
-    }
-    .Some(move t)
-}
-
-priv fn Tray.sign_in(mut t: Tray, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let .Some(uid) = std.os.current_euid() else { return false }
-    t.tx.push_str(sasl_request(uid))
-    t.flush()
-    loop {
-        t.fill()
-        match sasl_reply(t.rx) {
-            .Accepted { used } => {
-                t.rx.consume(used)
-                t.tx.push_str("BEGIN\r\n")
-                return true
-            },
-            .Rejected => return false,
-            .Waiting => { if t.closed || !t.wait(deadline) { return false } },
-        }
     }
 }
 
-priv fn Tray.hello(mut t: Tray, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    t.call_bus("Hello", "", [])
-    t.reply_by(deadline) is .Some(m) && m.kind == DBUS_RETURN
-}
-
-pub fn Tray.fd(t: Tray) -> i32 { t.sock.borrow().raw_fd() }
-pub fn Tray.is_open(t: Tray) -> bool { !t.closed }
-pub fn Tray.has_pending_writes(t: Tray) -> bool { !t.closed && !t.tx.is_empty() }
+pub fn Tray.fd(t: Tray) -> i32 { t.bus.fd() }
+pub fn Tray.is_open(t: Tray) -> bool { t.bus.is_open() }
+pub fn Tray.has_pending_writes(t: Tray) -> bool { t.bus.has_pending_writes() }
 
 pub fn Tray.close(move t: Tray) needs { std.sys.Net } {
-    let Tray { sock, .. } = move t
-    std.sys.Net.close(move sock) ?? ()
-}
-
-priv fn Tray.lose(mut t: Tray, why: str) needs { std.sys.Stdio } {
-    if !t.closed { log("tray lost the session bus: $why") }
-    t.closed = true
-}
-
-priv fn Tray.post(mut t: Tray, move m: BusMsg) needs { std.sys.Stdio } {
-    t.serial += 1
-    m.serial = t.serial
-    if !t.closed { t.tx.push_bytes(m.encode()) }
-    if t.tx.len() > TRAY_MAX_BACKLOG { t.lose("it stopped reading") }
-}
-
-priv fn Tray.call_bus(mut t: Tray, member: str, sig: str, move body: Vec<u8>) needs { std.sys.Stdio } {
-    t.post(BusMsg { kind: DBUS_CALL, path: DBUS_PATH, iface: DBUS_NAME, member: member.clone(), dest: DBUS_NAME, sig: sig.clone(), body: move body })
+    let Tray { bus, .. } = move t
+    bus.close()
 }
 
 /// Claims the item's bus name and registers it with the tray host, now and whenever a host appears.
@@ -594,26 +723,24 @@ pub fn Tray.announce(mut t: Tray) needs { std.sys.Net, std.sys.Stdio } {
     let name = BusWriter.new()
     name.put_str(t.name)
     name.put_u32(0)
-    t.call_bus("RequestName", "su", name.finish())
-    let rule = BusWriter.new()
-    rule.put_str("type='signal',sender='$DBUS_NAME',interface='$DBUS_NAME',member='NameOwnerChanged',arg0='$WATCHER'")
-    t.call_bus("AddMatch", "s", rule.finish())
+    let _ = t.bus.call_bus("RequestName", "su", name.finish())
+    let _ = t.bus.add_match("type='signal',sender='$DBUS_NAME',interface='$DBUS_NAME',member='NameOwnerChanged',arg0='$WATCHER'")
     t.register()
-    t.flush()
+    t.bus.flush()
 }
 
 priv fn Tray.register(mut t: Tray) needs { std.sys.Stdio } {
     let w = BusWriter.new()
     w.put_str(t.name)
-    t.post(BusMsg { kind: DBUS_CALL, path: "/StatusNotifierWatcher", iface: WATCHER, member: "RegisterStatusNotifierItem", dest: WATCHER, sig: "s", body: w.finish() })
+    let _ = t.bus.post(BusMsg { kind: DBUS_CALL, path: "/StatusNotifierWatcher", iface: WATCHER, member: "RegisterStatusNotifierItem", dest: WATCHER, sig: "s", body: w.finish() })
     log("tray registration sent as ${t.name}")
 }
 
 /// Changes the hover text and tells the tray host about it.
 pub fn Tray.set_tip(mut t: Tray, text: str) needs { std.sys.Net, std.sys.Stdio } {
     t.tip = text.clone()
-    t.post(BusMsg { kind: DBUS_SIGNAL, path: ITEM_PATH, iface: ITEM_IFACE, member: "NewToolTip" })
-    t.flush()
+    let _ = t.bus.post(BusMsg { kind: DBUS_SIGNAL, path: ITEM_PATH, iface: ITEM_IFACE, member: "NewToolTip" })
+    t.bus.flush()
 }
 
 /// Reads the desktop's reduced-motion preference, waiting up to 300 ms for the portal.
@@ -621,7 +748,7 @@ pub fn Tray.reduced_motion(mut t: Tray) -> bool needs { std.sys.Net, std.sys.Pol
     let w = BusWriter.new()
     w.put_str("org.freedesktop.appearance")
     w.put_str("reduced-motion")
-    t.post(BusMsg {
+    let serial = t.bus.post(BusMsg {
         kind: DBUS_CALL,
         path: "/org/freedesktop/portal/desktop",
         iface: "org.freedesktop.portal.Settings",
@@ -630,7 +757,7 @@ pub fn Tray.reduced_motion(mut t: Tray) -> bool needs { std.sys.Net, std.sys.Pol
         sig: "ss",
         body: w.finish(),
     })
-    let .Some(m) = t.reply_by(std.sys.Clock.now() + TRAY_PORTAL_NS) else {
+    let .Some(m) = t.reply_by(serial, std.sys.Clock.now() + TRAY_PORTAL_NS) else {
         log("no reduced-motion answer from the desktop portal")
         return false
     }
@@ -640,81 +767,28 @@ pub fn Tray.reduced_motion(mut t: Tray) -> bool needs { std.sys.Net, std.sys.Pol
 
 /// Handles whatever the bus sent and sends what is queued, without blocking. Returns the tray events since the last call.
 pub fn Tray.pump(mut t: Tray) -> Vec<i32> needs { std.sys.Net, std.sys.Stdio } {
-    t.fill()
+    t.bus.fill()
     t.dispatch()
-    t.flush()
+    t.bus.flush()
     std.mem.replace(mut t.events, [])
 }
 
-priv fn Tray.fill(mut t: Tray) needs { std.sys.Net, std.sys.Stdio } {
-    for _ in 0..TRAY_READS_PER_PUMP {
-        if t.closed { return }
-        let got = try std.sys.Net.recv_upto(t.sock, mut t.rx, TRAY_READ_CHUNK)
-        match got {
-            .Ok(n) if n > 0 => (),
-            .Ok(_) => t.lose("connection closed"),
-            .Err(err) if err.kind is .WouldBlock => return,
-            .Err(err) => t.lose(err.kind.message()),
-        }
-    }
-}
-
-priv fn Tray.flush(mut t: Tray) needs { std.sys.Net, std.sys.Stdio } {
-    while t.has_pending_writes() {
-        let sent = try std.sys.Net.send_from(t.sock, t.tx, 0)
-        match sent {
-            .Ok(n) => t.tx.consume(n),
-            .Err(err) if err.kind is .WouldBlock => return,
-            .Err(err) => t.lose(err.kind.message()),
-        }
-    }
-}
-
-/// Sleeps until the socket is ready. Returns false once `deadline` passes.
-priv fn Tray.wait(t: Tray, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    if now >= deadline { return false }
-    let opened = (try std.sys.Poll.open()).ok()
-    let .Some(p) = move opened else { return false }
-    let read = std.sys.Interest.of(.Readable)
-    let want = if t.has_pending_writes() { read.with(.Writable) } else { read }
-    let events: Vec<std.sys.PollEvent> = []
-    let ready = (try std.sys.Poll.register(mut p, t.fd(), std.sys.Token { raw: 1 }, want)).is_ok()
-        && (try std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))).is_ok()
-    std.sys.Poll.close(mut p) ?? ()
-    ready
-}
-
-/// Waits for the reply to the message posted last.
-priv fn Tray.reply_by(mut t: Tray, deadline: u64) -> Option<BusMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    t.awaited = t.serial
+/// Waits for the reply to the message with `serial`.
+priv fn Tray.reply_by(mut t: Tray, serial: u32, deadline: u64) -> Option<BusMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    t.awaited = serial
     t.answer = .None
     loop {
-        t.fill()
+        t.bus.fill()
         t.dispatch()
-        t.flush()
-        if t.answer.is_some() || t.closed || !t.wait(deadline) { break }
+        t.bus.flush()
+        if t.answer.is_some() || !t.bus.is_open() || !t.bus.wait(deadline) { break }
     }
     t.awaited = 0
     std.mem.replace(mut t.answer, .None)
 }
 
 priv fn Tray.dispatch(mut t: Tray) needs { std.sys.Stdio } {
-    let at: u64 = 0
-    loop {
-        match move BusMsg.decode(t.rx.view_of()[at..]) {
-            .Partial => break,
-            .Malformed => {
-                t.lose("malformed message")
-                break
-            },
-            .Whole { msg, used } => {
-                at += used
-                t.receive(move msg)
-            },
-        }
-    }
-    t.rx.consume(at)
+    while t.bus.next_msg() is .Some(msg) { t.receive(move msg) }
 }
 
 priv fn Tray.receive(mut t: Tray, move m: BusMsg) needs { std.sys.Stdio } {
@@ -724,7 +798,7 @@ priv fn Tray.receive(mut t: Tray, move m: BusMsg) needs { std.sys.Stdio } {
             if (m.flags & DBUS_NO_REPLY) != 0 { return }
             let kind = if reply.error.is_empty() { DBUS_RETURN } else { DBUS_ERROR }
             let BusReply { error, sig, body } = move reply
-            t.post(BusMsg { kind, flags: DBUS_NO_REPLY, reply_to: m.serial, dest: m.sender.clone(), error: move error, sig: move sig, body: move body })
+            let _ = t.bus.post(BusMsg { kind, flags: DBUS_NO_REPLY, reply_to: m.serial, dest: m.sender.clone(), error: move error, sig: move sig, body: move body })
         },
         DBUS_RETURN | DBUS_ERROR => {
             if m.kind == DBUS_ERROR { log("session bus answered the tray with ${m.error}") }

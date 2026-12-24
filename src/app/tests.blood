@@ -40,13 +40,14 @@ test "finished text is one line" {
 }
 
 test "settings survive a round trip and an older file" {
-    let s = Settings { model: "parakeet", gpu: "0000:04:00.0", show_recording_bar: false, words: [Word { hear: "a \"b\"", write: "c" }] }
+    let s = Settings { model: "parakeet", gpu: "0000:04:00.0", mic: "alsa_input.usb-mic", show_recording_bar: false, words: [Word { hear: "a \"b\"", write: "c" }] }
     let back = std.json.decode<Settings>(std.json.encode(s))?
     assert back == s
     let old = std.json.decode<Settings>("{\"shortcut\":\"F9\"}")?
     assert old.shortcut == "F9"
     assert old.model == "whisper-large-v3"
     assert old.gpu == "auto"
+    assert old.mic == "auto"
     assert old.show_recording_bar
 }
 

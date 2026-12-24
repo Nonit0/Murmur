@@ -1,0 +1,426 @@
+/// Global hold-to-speak shortcuts over `org.freedesktop.portal.GlobalShortcuts` (Sway, Niri, KDE, GNOME).
+namespace murmur
+
+priv const PORTAL_DEST: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+priv const PORTAL_GS_IFACE: str = "org.freedesktop.portal.GlobalShortcuts"
+priv const PORTAL_REQ_IFACE: str = "org.freedesktop.portal.Request"
+priv const PORTAL_SES_IFACE: str = "org.freedesktop.portal.Session"
+priv const PORTAL_SHORTCUT_ID: str = "dictate"
+priv const PORTAL_CONNECT_NS: u64 = 1500000000
+priv const PORTAL_CALL_NS: u64 = 1000000000
+priv const PORTAL_PROBE_NS: u64 = 500000000
+
+@derive(Copy, Eq)
+pub enum PortalEvent {
+    Pressed
+    Released
+    TriggerChanged
+}
+
+/// Converts a D-Bus unique name such as `:1.142` into the portal path token `1_142`.
+pub fn portal_sender_token(unique_name: str) -> str {
+    let trimmed = if unique_name.starts_with(":") { unique_name[1..].clone() } else { unique_name.clone() }
+    trimmed.replace(".", "_")
+}
+
+pub fn portal_request_path(unique_name: str, token: str) -> str {
+    "/org/freedesktop/portal/desktop/request/${portal_sender_token(unique_name)}/$token"
+}
+
+/// Translates Murmur's configured shortcut key into an XDG shortcuts `preferred_trigger` string.
+pub fn portal_trigger(key: str) -> str { key.clone() }
+
+pub fn encode_bind_shortcuts(session: str, preferred_trigger: str, handle_token: str) -> Vec<u8> {
+    let w = BusWriter.new()
+    w.put_str(session)
+    let list = w.open_array(8)
+    w.align(8)
+    w.put_str(PORTAL_SHORTCUT_ID)
+    let props: Vec<(str, str)> = [("description", "Hold to dictate")]
+    if !preferred_trigger.is_empty() { props.push(("preferred_trigger", preferred_trigger.clone())) }
+    w.put_str_dict(props)
+    w.close_array(list)
+    w.put_str("")
+    w.put_str_dict([("handle_token", handle_token.clone())])
+    w.finish()
+}
+
+priv fn bus_array_stop(mut r: std.bytes.Reader) -> Option<u64> {
+    let len = bus_u32(mut r)?.to_u64()
+    bus_align(mut r, 8)?
+    if len > r.remaining() { return .None }
+    .Some(r.pos() + len)
+}
+
+/// Reads the string value of `want_key` from an `a{sv}` dictionary, skipping all other entries.
+priv fn read_vardict_str(mut r: std.bytes.Reader, want_key: str) -> Option<str> {
+    let stop = bus_array_stop(mut r)?
+    let found: Option<str> = .None
+    while r.pos() < stop {
+        bus_align(mut r, 8)?
+        let key = bus_str(mut r)?
+        let sig = bus_sig(mut r)?
+        if key == want_key && (sig == "s" || sig == "o") {
+            found = .Some(bus_str(mut r)?)
+        } else {
+            let types = std.bytes.of_str(sig)
+            if bus_skip(mut r, types, 0, 0)? != types.len() { return .None }
+        }
+    }
+    if r.pos() != stop { return .None }
+    found
+}
+
+/// Reads an `a(sa{sv})` shortcut list and returns `Some(desc)` when `dictate` is present, or `None` when absent.
+priv fn read_shortcuts_list(mut r: std.bytes.Reader) -> Option<Option<str>> {
+    let stop = bus_array_stop(mut r)?
+    let found: Option<str> = .None
+    while r.pos() < stop {
+        bus_align(mut r, 8)?
+        let id = bus_str(mut r)?
+        let trigger = read_vardict_str(mut r, "trigger_description")
+        if id == PORTAL_SHORTCUT_ID { found = .Some(trigger ?? "") }
+    }
+    if r.pos() != stop { return .None }
+    .Some(found)
+}
+
+/// Decodes a `CreateSession` `Request::Response` (`u a{sv}`) into its `session_handle`.
+pub fn decode_create_session_response(body: [u8]) -> Option<str> {
+    let r = std.bytes.Reader.new(body)
+    if bus_u32(mut r)? != 0 { return .None }
+    read_vardict_str(mut r, "session_handle")
+}
+
+/// Decodes a `ListShortcuts` or `BindShortcuts` `Request::Response` (`u a{sv}`).
+/// Returns `Some(Some(desc))` when `dictate` is bound, `Some(None)` when unbound, and `None` on failure.
+pub fn decode_shortcuts_response(body: [u8]) -> Option<Option<str>> {
+    let r = std.bytes.Reader.new(body)
+    if bus_u32(mut r)? != 0 { return .None }
+    let stop = bus_array_stop(mut r)?
+    let result: Option<str> = .None
+    while r.pos() < stop {
+        bus_align(mut r, 8)?
+        let key = bus_str(mut r)?
+        let sig = bus_sig(mut r)?
+        if key == "shortcuts" && sig == "a(sa{sv})" {
+            result = read_shortcuts_list(mut r)?
+        } else {
+            let types = std.bytes.of_str(sig)
+            if bus_skip(mut r, types, 0, 0)? != types.len() { return .None }
+        }
+    }
+    if r.pos() != stop { return .None }
+    .Some(result)
+}
+
+/// Decodes `GlobalShortcuts::ShortcutsChanged` (`o a(sa{sv})`) for `session`.
+pub fn decode_shortcuts_changed(body: [u8], session: str) -> Option<Option<str>> {
+    let r = std.bytes.Reader.new(body)
+    if bus_str(mut r)? != session { return .None }
+    read_shortcuts_list(mut r)
+}
+
+/// Decodes `GlobalShortcuts::Activated` or `Deactivated` (`o s t a{sv}`) for `session`.
+pub fn decode_portal_activation(member: str, body: [u8], session: str) -> Option<PortalEvent> {
+    if member != "Activated" && member != "Deactivated" { return .None }
+    let r = std.bytes.Reader.new(body)
+    let sess = bus_str(mut r)?
+    let id = bus_str(mut r)?
+    let _ = bus_u64(mut r)?
+    if sess != session || id != PORTAL_SHORTCUT_ID { return .None }
+    .Some(if member == "Activated" { .Pressed } else { .Released })
+}
+
+/// Live `org.freedesktop.portal.GlobalShortcuts` session over D-Bus.
+pub linear struct PortalShortcuts {
+    bus: BusClient
+    version: u32
+    session: str
+    trigger: str
+    bound: bool
+    token_seq: u64
+    pending_bind_serial: u32
+    pending_bind_req: str
+    events: Vec<PortalEvent>
+}
+
+/// Starts a GlobalShortcuts portal session on the user's session bus. Returns `None` when the portal is absent.
+pub fn PortalShortcuts.start(preferred_key: str) -> Option<PortalShortcuts> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let bus = BusClient.connect(std.sys.Clock.now() + PORTAL_CONNECT_NS, "shortcuts portal")?
+    PortalShortcuts.open_on(move bus, preferred_key)
+}
+
+/// Runs the portal handshake on an already signed-in `BusClient`.
+pub fn PortalShortcuts.open_on(move bus: BusClient, preferred_key: str) -> Option<PortalShortcuts> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let p = PortalShortcuts {
+        bus: move bus,
+        version: 0,
+        session: "",
+        trigger: "",
+        bound: false,
+        token_seq: 0,
+        pending_bind_serial: 0,
+        pending_bind_req: "",
+        events: [],
+    }
+    p.subscribe()
+    let .Some(ver) = p.probe_version() else {
+        p.close()
+        return .None
+    }
+    p.version = ver
+    let .Some(sess) = p.create_session() else {
+        log("desktop portal refused a global shortcuts session")
+        p.close()
+        return .None
+    }
+    p.session = move sess
+    match p.list_shortcuts() {
+        .Some(.Some(desc)) => {
+            p.bound = true
+            p.trigger = move desc
+            log("using desktop portal shortcut (${p.display_shortcut()})")
+        },
+        _ => {
+            p.start_bind(preferred_key)
+            log("requested global shortcut through the desktop portal")
+        },
+    }
+    .Some(move p)
+}
+
+pub fn PortalShortcuts.fd(p: PortalShortcuts) -> i32 { p.bus.fd() }
+pub fn PortalShortcuts.is_open(p: PortalShortcuts) -> bool { p.bus.is_open() }
+pub fn PortalShortcuts.has_pending_writes(p: PortalShortcuts) -> bool { p.bus.has_pending_writes() }
+pub fn PortalShortcuts.can_configure(p: PortalShortcuts) -> bool { p.version >= 2 && p.bus.is_open() && !p.session.is_empty() }
+
+/// Human-readable trigger shown in the window and tray.
+pub fn PortalShortcuts.display_shortcut(p: PortalShortcuts) -> str {
+    if !p.trigger.is_empty() { return p.trigger.clone() }
+    if p.bound { "Portal shortcut" } else { "Configure shortcut" }
+}
+
+/// Opens the desktop's shortcut configuration dialog (portal version 2+).
+pub fn PortalShortcuts.configure(mut p: PortalShortcuts) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    if !p.can_configure() { return false }
+    let w = BusWriter.new()
+    w.put_str(p.session)
+    w.put_str("")
+    w.put_str_dict([])
+    let _ = p.bus.post(BusMsg {
+        kind: DBUS_CALL,
+        path: PORTAL_PATH,
+        iface: PORTAL_GS_IFACE,
+        member: "ConfigureShortcuts",
+        dest: PORTAL_DEST,
+        sig: "osa{sv}",
+        body: w.finish(),
+    })
+    p.bus.flush()
+    true
+}
+
+/// Closes the portal session and releases the D-Bus connection.
+pub fn PortalShortcuts.close(move p: PortalShortcuts) needs { std.sys.Net, std.sys.Stdio } {
+    if p.bus.is_open() && !p.session.is_empty() {
+        let _ = p.bus.post(BusMsg {
+            kind: DBUS_CALL,
+            flags: DBUS_NO_REPLY,
+            path: p.session.clone(),
+            iface: PORTAL_SES_IFACE,
+            member: "Close",
+            dest: PORTAL_DEST,
+        })
+        p.bus.flush()
+    }
+    let PortalShortcuts { bus, .. } = move p
+    bus.close()
+}
+
+/// Non-blocking pump called from the main poll loop.
+pub fn PortalShortcuts.pump(mut p: PortalShortcuts) -> Vec<PortalEvent> needs { std.sys.Net, std.sys.Stdio } {
+    p.bus.fill()
+    while p.bus.next_msg() is .Some(m) { p.handle_msg(move m) }
+    p.bus.flush()
+    std.mem.replace(mut p.events, [])
+}
+
+priv fn PortalShortcuts.next_token(mut p: PortalShortcuts, prefix: str) -> str needs { std.sys.Process } {
+    p.token_seq += 1
+    "murmur_${prefix}_${std.sys.Process.pid()}_${p.token_seq}"
+}
+
+priv fn PortalShortcuts.subscribe(mut p: PortalShortcuts) needs { std.sys.Net, std.sys.Stdio } {
+    let _ = p.bus.add_match("type='signal',sender='$PORTAL_DEST',interface='$PORTAL_GS_IFACE',path='$PORTAL_PATH'")
+    let _ = p.bus.add_match("type='signal',sender='$PORTAL_DEST',interface='$PORTAL_REQ_IFACE'")
+    let _ = p.bus.add_match("type='signal',sender='$PORTAL_DEST',interface='$PORTAL_SES_IFACE',member='Closed'")
+    p.bus.flush()
+}
+
+priv fn PortalShortcuts.probe_version(mut p: PortalShortcuts) -> Option<u32> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let w = BusWriter.new()
+    w.put_str(PORTAL_GS_IFACE)
+    w.put_str("version")
+    let serial = p.bus.post(BusMsg {
+        kind: DBUS_CALL,
+        path: PORTAL_PATH,
+        iface: PROPS_IFACE,
+        member: "Get",
+        dest: PORTAL_DEST,
+        sig: "ss",
+        body: w.finish(),
+    })
+    p.bus.flush()
+    let m = p.wait_reply(serial, std.sys.Clock.now() + PORTAL_PROBE_NS)?
+    if m.kind != DBUS_RETURN || m.sig != "v" { return .None }
+    let r = std.bytes.Reader.new(m.body)
+    if bus_sig(mut r) != .Some("u") { return .None }
+    let ver = bus_u32(mut r)?
+    if ver >= 1 { .Some(ver) } else { .None }
+}
+
+priv fn PortalShortcuts.wait_reply(mut p: PortalShortcuts, serial: u32, deadline: u64) -> Option<BusMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    loop {
+        p.bus.fill()
+        while p.bus.next_msg() is .Some(m) {
+            if (m.kind == DBUS_RETURN || m.kind == DBUS_ERROR) && m.reply_to == serial { return .Some(move m) }
+            p.handle_msg(move m)
+        }
+        p.bus.flush()
+        if !p.bus.is_open() || !p.bus.wait(deadline) { return .None }
+    }
+}
+
+priv fn PortalShortcuts.wait_request_response(mut p: PortalShortcuts, serial: u32, expected_path: str, deadline: u64) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let req_path = expected_path.clone()
+    loop {
+        p.bus.fill()
+        while p.bus.next_msg() is .Some(m) {
+            if m.kind == DBUS_RETURN && m.reply_to == serial {
+                let r = std.bytes.Reader.new(m.body)
+                if bus_str(mut r) is .Some(actual) && !actual.is_empty() { req_path = move actual }
+                continue
+            }
+            if m.kind == DBUS_ERROR && m.reply_to == serial { return .None }
+            if m.kind == DBUS_SIGNAL && m.iface == PORTAL_REQ_IFACE && m.member == "Response" && m.path == req_path {
+                return .Some(move m.body)
+            }
+            p.handle_msg(move m)
+        }
+        p.bus.flush()
+        if !p.bus.is_open() || !p.bus.wait(deadline) { return .None }
+    }
+}
+
+priv fn PortalShortcuts.create_session(mut p: PortalShortcuts) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let handle_tok = p.next_token("create")
+    let sess_tok = p.next_token("session")
+    let expected = portal_request_path(p.bus.unique_name(), handle_tok)
+    let w = BusWriter.new()
+    w.put_str_dict([("handle_token", handle_tok), ("session_handle_token", sess_tok)])
+    let serial = p.bus.post(BusMsg {
+        kind: DBUS_CALL,
+        path: PORTAL_PATH,
+        iface: PORTAL_GS_IFACE,
+        member: "CreateSession",
+        dest: PORTAL_DEST,
+        sig: "a{sv}",
+        body: w.finish(),
+    })
+    p.bus.flush()
+    let body = p.wait_request_response(serial, expected, std.sys.Clock.now() + PORTAL_CALL_NS)?
+    decode_create_session_response(body)
+}
+
+priv fn PortalShortcuts.list_shortcuts(mut p: PortalShortcuts) -> Option<Option<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let handle_tok = p.next_token("list")
+    let expected = portal_request_path(p.bus.unique_name(), handle_tok)
+    let w = BusWriter.new()
+    w.put_str(p.session)
+    w.put_str_dict([("handle_token", handle_tok)])
+    let serial = p.bus.post(BusMsg {
+        kind: DBUS_CALL,
+        path: PORTAL_PATH,
+        iface: PORTAL_GS_IFACE,
+        member: "ListShortcuts",
+        dest: PORTAL_DEST,
+        sig: "oa{sv}",
+        body: w.finish(),
+    })
+    p.bus.flush()
+    let body = p.wait_request_response(serial, expected, std.sys.Clock.now() + PORTAL_CALL_NS)?
+    decode_shortcuts_response(body)
+}
+
+priv fn PortalShortcuts.start_bind(mut p: PortalShortcuts, preferred_key: str) needs { std.sys.Net, std.sys.Process, std.sys.Stdio } {
+    let handle_tok = p.next_token("bind")
+    p.pending_bind_req = portal_request_path(p.bus.unique_name(), handle_tok)
+    let body = encode_bind_shortcuts(p.session, portal_trigger(preferred_key), handle_tok)
+    p.pending_bind_serial = p.bus.post(BusMsg {
+        kind: DBUS_CALL,
+        path: PORTAL_PATH,
+        iface: PORTAL_GS_IFACE,
+        member: "BindShortcuts",
+        dest: PORTAL_DEST,
+        sig: "oa(sa{sv})sa{sv}",
+        body: move body,
+    })
+    p.bus.flush()
+}
+
+priv fn PortalShortcuts.handle_msg(mut p: PortalShortcuts, move m: BusMsg) needs { std.sys.Stdio } {
+    if m.kind == DBUS_RETURN && p.pending_bind_serial != 0 && m.reply_to == p.pending_bind_serial {
+        let r = std.bytes.Reader.new(m.body)
+        if bus_str(mut r) is .Some(actual) && !actual.is_empty() { p.pending_bind_req = move actual }
+        p.pending_bind_serial = 0
+        return
+    }
+    if m.kind == DBUS_ERROR && p.pending_bind_serial != 0 && m.reply_to == p.pending_bind_serial {
+        log("desktop portal refused BindShortcuts: ${m.error}")
+        p.pending_bind_serial = 0
+        p.pending_bind_req = ""
+        return
+    }
+    if m.kind == DBUS_SIGNAL { p.handle_signal(move m) }
+}
+
+priv fn PortalShortcuts.handle_signal(mut p: PortalShortcuts, move m: BusMsg) needs { std.sys.Stdio } {
+    if m.iface == PORTAL_REQ_IFACE && m.member == "Response" && !p.pending_bind_req.is_empty() && m.path == p.pending_bind_req {
+        p.pending_bind_req = ""
+        if decode_shortcuts_response(m.body) is .Some(.Some(desc)) {
+            p.bound = true
+            p.trigger = move desc
+            p.events.push(.TriggerChanged)
+            log("desktop portal bound shortcut (${p.display_shortcut()})")
+        }
+        return
+    }
+    if m.iface == PORTAL_GS_IFACE && m.member == "ShortcutsChanged" {
+        p.apply_shortcuts_changed(m.body)
+        return
+    }
+    if m.iface == PORTAL_GS_IFACE && (m.member == "Activated" || m.member == "Deactivated") {
+        if decode_portal_activation(m.member, m.body, p.session) is .Some(ev) { p.events.push(ev) }
+        return
+    }
+    if m.iface == PORTAL_SES_IFACE && m.member == "Closed" && m.path == p.session {
+        p.bus.lose("desktop closed the global shortcuts session")
+    }
+}
+
+priv fn PortalShortcuts.apply_shortcuts_changed(mut p: PortalShortcuts, body: [u8]) {
+    let .Some(found) = decode_shortcuts_changed(body, p.session) else { return }
+    match move found {
+        .Some(desc) => {
+            p.bound = true
+            p.trigger = move desc
+        },
+        .None => {
+            p.bound = false
+            p.trigger = ""
+        },
+    }
+    p.events.push(.TriggerChanged)
+}

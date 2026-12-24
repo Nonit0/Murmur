@@ -1,6 +1,6 @@
 # Murmur
 
-Murmur is background dictation for Hyprland, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
+Murmur is background dictation for Linux Wayland desktops, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
 
 ![Murmur on Hyprland with Dictionary, History, and Settings side by side and the active recorder below](docs/overview.png)
 
@@ -10,8 +10,8 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 
 ## Requirements
 
-- Linux with Hyprland and PipeWire 1.2 or later
-- An NVIDIA driver (`libcuda.so.1`, compute capability 7.5 or newer) for GPU acceleration, or CPU fallback
+- Linux with Wayland and PipeWire 1.2 or later (native global shortcuts on Hyprland, or `org.freedesktop.portal.GlobalShortcuts` on KDE, GNOME, Sway, and Niri)
+- An NVIDIA GPU driver (compute capability 7.5 or newer) for GPU acceleration, or CPU fallback. No CUDA toolkit is needed.
 - [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer, to build from source
 
 Install the build toolchain on Arch Linux.
@@ -52,7 +52,9 @@ The text stays on your clipboard while Murmur is running, so you can paste it ag
 
 Murmur pastes with Shift+Insert. Omarchy sets up Ghostty, foot, and Alacritty for that. Elsewhere, set your terminal to paste the clipboard with Shift+Insert, or it may paste your last mouse selection instead. If copying fails, Murmur types the text key by key.
 
-A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Pick another key in Settings if you hold Right Ctrl for other things.
+A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Pick another key in Settings if you hold Right Ctrl for other things. On desktops that use the `org.freedesktop.portal.GlobalShortcuts` portal, clicking **Hold to speak** opens the desktop shortcut dialog when the portal supports it.
+
+Choose your input device under **Microphone** in Settings. **Automatic** follows the default PipeWire microphone. Setting `MURMUR_SOURCE` in the environment overrides the saved choice.
 
 Click the tray drop to open the window. In Dictionary, pair what Murmur hears with what you want it to write.
 
@@ -60,7 +62,7 @@ Turn off **Show recording bar** in Settings to hide the recorder when you use th
 
 | Dictionary | Settings |
 |---|---|
-| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, shortcut, cleanup, history, and recording bar](docs/settings.png) |
+| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, shortcut, cleanup, history, and recording bar](docs/settings.png) |
 
 The same binary controls a running Murmur.
 
@@ -71,7 +73,7 @@ The same binary controls a running Murmur.
 	murmur clear
 	murmur quit
 
-Run `murmur help` for the full list. Other compositors have no hold shortcut, so bind a key to `murmur toggle` there.
+Run `murmur help` for the full list. On compositors without Hyprland or the `org.freedesktop.portal.GlobalShortcuts` portal, bind a key to `murmur toggle`.
 
 ## Models
 
@@ -108,11 +110,11 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 - Wayland does not tell Murmur where the text cursor is, so the capsule cannot move out of its way.
 - The window's text fields do not support input methods.
-- The capsule and the hold shortcut are tested on Hyprland 0.57 only.
+- The capsule and Hyprland shortcuts are tested on Hyprland 0.57. Desktop portal shortcuts are verified against `org.freedesktop.portal.GlobalShortcuts` protocol tests.
 
 ## How it is built
 
-Murmur is pure Blood from top to bottom and links only `libc.so.6`. Blood handles state, drawing, layout, text cleanup, settings, HTTPS downloads, SHA-256 checks, the control socket, D-Bus tray, Wayland surfaces and clipboard, virtual keyboard typing, XKB keymaps, WOFF2 and TrueType font rasterization, PipeWire audio capture, Hyprland shortcuts, and Whisper plus Parakeet speech inference with CUDA PTX kernels loaded directly via `libcuda.so.1`.
+Murmur is pure Blood from top to bottom and links only `libc.so.6`. Blood handles state, drawing, layout, text cleanup, settings, HTTPS downloads, SHA-256 checks, the control socket, D-Bus tray and `org.freedesktop.portal.GlobalShortcuts`, Wayland surfaces and clipboard, virtual keyboard typing, XKB keymaps, WOFF2 and TrueType font rasterization, PipeWire audio capture and microphone discovery, Hyprland shortcuts, and Whisper plus Parakeet speech inference. On NVIDIA GPUs, Murmur emits PTX kernels directly from Blood and loads them at runtime through the regular NVIDIA driver (`libcuda.so.1`) with no CUDA toolkit or C libraries.
 
 Render any view to a file to check a design change.
 

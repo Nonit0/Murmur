@@ -25,6 +25,7 @@ pub enum Target {
     Remove(u64),
     Model,
     Gpu,
+    Mic,
     Shortcut,
     CleanUp,
     KeepHistory,
@@ -83,6 +84,8 @@ pub struct Scene {
     pub model: str
     pub gpu: str
     pub gpus: Vec<str>
+    pub mic: str
+    pub mics: Vec<str>
     pub shortcut: str
     pub now: i64
     pub offset: i64
@@ -480,19 +483,20 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
 priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
     let x = view.x + m.gutter
     let w = view.w - m.gutter * 2.0
-    let labels: [str; 6] = ["Model", "GPU", "Hold to speak", "Clean up speech", "Keep history", "Show recording bar"]
+    let labels: [str; 7] = ["Model", "GPU", "Microphone", "Hold to speak", "Clean up speech", "Keep history", "Show recording bar"]
     let count = labels.len()
-    let row = std.f64.clamp(view.h / count.to_f64(), m.e * 2.62, m.e * if m.narrow { 4.84 } else { 3.96 })
+    let row = std.f64.clamp(view.h / count.to_f64(), m.e * 2.25, m.e * if m.narrow { 4.4 } else { 3.6 })
     let y = view.y - v.scroll
     for i in 0..count {
         let cy = y + (row - m.px) * 0.5
         let _ = k.fonts.put(mut c, mono(m.e), labels[i], x, cy, 0xfff3ecffu32)
         match i {
-            0 => v.draw_select(mut k, mut c, m, view, x + w, cy, s.model, s.models, .Model),
-            1 => v.draw_select(mut k, mut c, m, view, x + w, cy, s.gpu, s.gpus, .Gpu),
-            2 => v.draw_select(mut k, mut c, m, view, x + w, cy, s.shortcut, s.shortcuts, .Shortcut),
-            3 => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, .CleanUp),
-            4 => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, .KeepHistory),
+            0 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.model, s.models, .Model),
+            1 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.gpu, s.gpus, .Gpu),
+            2 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.mic, s.mics, .Mic),
+            3 => v.draw_select(mut k, mut c, m, view, row, x + w, cy, s.shortcut, s.shortcuts, .Shortcut),
+            4 => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, .CleanUp),
+            5 => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, .KeepHistory),
             _ => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, .ShowRecordingBar),
         }
         if i + 1 < count { c.fill(Rect { x, y: y + row - m.px, w, h: m.px }.snap(), 0.0, 0x311c23ffu32) }
@@ -501,17 +505,23 @@ priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metric
     row * count.to_f64()
 }
 
-priv fn Window.draw_select(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, right: f64, cy: f64, value: str, options: [str], what: Target) needs { FontHost } {
+priv fn Window.draw_select(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, row: f64, right: f64, cy: f64, value: str, options: [str], what: Target) needs { FontHost } {
     let t = mono(m.e * 0.94)
+    let has_menu = !options.is_empty()
     let widest = k.fonts.width(t, value)
     for o in options { widest = std.f64.max(widest, k.fonts.width(t, o)) }
-    let w = std.f64.min(widest + m.e * 2.75, view.w - 2.0 * m.gutter - m.e * 9.0)
-    let r = mid(right - w, cy, w, m.e * 2.05).snap()
-    c.fill(r, t.size * 0.42, 0x190d12ffu32)
+    let pad = if has_menu { m.e * 2.75 } else { m.e * 2.0 }
+    let w = std.f64.min(widest + pad, view.w - 2.0 * m.gutter - m.e * 9.0)
+    let h = std.f64.min(m.e * 2.05, std.f64.max(m.e * 1.65, row - m.e * 0.45))
+    let r = mid(right - w, cy, w, h).snap()
+    let bg = if !has_menu && v.hover == what { 0x2b121affu32 } else { 0x190d12ffu32 }
+    c.fill(r, t.size * 0.42, bg)
     c.border(r, t.size * 0.42, m.px, 0x54313affu32)
-    let label = k.fonts.fit(t, value, w - m.e * 2.7)
+    let label = k.fonts.fit(t, value, w - if has_menu { m.e * 2.7 } else { m.e * 2.0 })
     let _ = k.fonts.put(mut c, t, label, r.x + m.e, cy, 0xf2d2d6ffu32)
-    k.art.icon(mut c, .Down, r.right() - m.e * 0.52, cy, m.e * 0.72, m.e * 0.72, 0xf2d2d6ffu32)
+    if has_menu {
+        k.art.icon(mut c, .Down, r.right() - m.e * 0.52, cy, m.e * 0.72, m.e * 0.72, 0xf2d2d6ffu32)
+    }
     v.hit_in(r, view, what)
 }
 
@@ -533,12 +543,14 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     let options = match v.menu {
         .Model => s.models.clone(),
         .Gpu => s.gpus.clone(),
+        .Mic => s.mics.clone(),
         _ => s.shortcuts.clone(),
     }
     if options.is_empty() { return }
     let value = match v.menu {
         .Model => s.model.clone(),
         .Gpu => s.gpu.clone(),
+        .Mic => s.mic.clone(),
         _ => s.shortcut.clone(),
     }
     let t = mono(m.e * 0.94)

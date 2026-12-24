@@ -8,6 +8,7 @@ priv const T_SIGNAL: u64 = 4
 priv const T_CONTROL: u64 = 5
 priv const T_HYPR: u64 = 6
 priv const T_CLIPBOARD: u64 = 7
+priv const T_PORTAL: u64 = 8
 priv const T_CLIP_WRITE_BASE: u64 = 1000
 
 priv fn usage() -> str {
@@ -198,6 +199,88 @@ priv fn sync_tray_poll(
     std.sys.Poll.modify(mut p, bus_fd, std.sys.Token { raw: T_BUS }, want)?
 }
 
+priv fn sync_portal_poll(
+    mut p: std.sys.Poller,
+    mut portal_fd: i32,
+    mut a: App,
+) needs { Platform } fails { std.sys.IoError } {
+    if a.portal_fd() >= 0 && !a.pump_portal() {
+        if portal_fd >= 0 { std.sys.Poll.deregister(mut p, portal_fd) ?? () }
+        a.drop_portal()
+        portal_fd = -1
+        return
+    }
+    let now_fd = a.portal_fd()
+    let reopened = a.take_portal_reopened()
+    if reopened || now_fd != portal_fd {
+        if portal_fd >= 0 && portal_fd != now_fd { std.sys.Poll.deregister(mut p, portal_fd) ?? () }
+        portal_fd = now_fd
+        if portal_fd >= 0 {
+            let want = std.sys.Interest.of(.Readable)
+            if a.portal_has_writes() { want = want.with(.Writable) }
+            std.sys.Poll.register(mut p, portal_fd, std.sys.Token { raw: T_PORTAL }, want)?
+        }
+        return
+    }
+    if portal_fd >= 0 {
+        let want = std.sys.Interest.of(.Readable)
+        if a.portal_has_writes() { want = want.with(.Writable) }
+        std.sys.Poll.modify(mut p, portal_fd, std.sys.Token { raw: T_PORTAL }, want)?
+    }
+}
+
+priv fn sync_way_poll(
+    mut p: std.sys.Poller,
+    mut way_fd: i32,
+    a: App,
+) needs { Platform } fails { std.sys.IoError } {
+    if way_fd < 0 { return }
+    if !a.way_is_open() {
+        std.sys.Poll.deregister(mut p, way_fd) ?? ()
+        way_fd = -1
+        return
+    }
+    let read = std.sys.Interest.of(.Readable)
+    let want = if a.way_has_writes() { read.with(.Writable) } else { read }
+    std.sys.Poll.modify(mut p, way_fd, std.sys.Token { raw: T_WAYLAND }, want)?
+}
+
+priv fn handle_poll_event(
+    mut p: std.sys.Poller,
+    token: u64,
+    mut a: App,
+    watcher: std.sys.SignalWatcher,
+    control: std.os.Fd,
+    hypr: Option<std.os.Fd>,
+    mut text: std.bytes.Bytes,
+    mut clip_fd: i32,
+) needs { Platform } fails { std.sys.IoError } {
+    match token {
+        T_SPEECH => a.pump_speech(),
+        T_SIGNAL => {
+            while std.sys.Signals.try_recv(watcher)? is .Some(_) { a.quit = true }
+        },
+        T_CONTROL => answer(mut a, control),
+        T_HYPR => {
+            let open = if hypr is .Some(fd) { drained(fd, mut text) } else { true }
+            if !open {
+                log("Hyprland closed its event stream")
+                if hypr is .Some(fd) { std.sys.Poll.deregister(mut p, fd.borrow().raw_fd())? }
+            } else if says_reload(text.to_str() ?? "") {
+                a.bind()
+            }
+        },
+        T_CLIPBOARD => {
+            if !a.pump_clipboard() && clip_fd >= 0 {
+                std.sys.Poll.deregister(mut p, clip_fd)?
+                a.drop_clipboard()
+                clip_fd = -1
+            }
+        },
+        _ => (),
+    }
+}
+
 priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd, hypr: Option<std.os.Fd>) needs { Platform } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
     let read = std.sys.Interest.of(.Readable)
@@ -207,6 +290,7 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     if way_fd >= 0 { std.sys.Poll.register(mut p, way_fd, std.sys.Token { raw: T_WAYLAND }, read)? }
     let bus_fd = a.tray_fd()
     if bus_fd >= 0 { std.sys.Poll.register(mut p, bus_fd, std.sys.Token { raw: T_BUS }, read)? }
+    let portal_fd = -1
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register(mut p, fd.raw_fd(), std.sys.Token { raw: T_SIGNAL }, read)? }
     std.sys.Poll.register(mut p, control.borrow().raw_fd(), std.sys.Token { raw: T_CONTROL }, read)?
     if hypr is .Some(fd) { std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: T_HYPR }, read)? }
@@ -222,45 +306,17 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
         a.pump_speech()
         sync_tray_poll(mut p, mut bus_fd, mut a)?
         if a.quit { break }
+        sync_portal_poll(mut p, mut portal_fd, mut a)?
+        if a.quit { break }
         sync_clip_poll(mut p, mut clip_fd, mut clip_write_fds, mut a)?
-        if way_fd >= 0 && !a.way_is_open() {
-            std.sys.Poll.deregister(mut p, way_fd) ?? ()
-            way_fd = -1
-        }
-        if way_fd >= 0 {
-            let want = if a.way_has_writes() { read.with(.Writable) } else { read }
-            std.sys.Poll.modify(mut p, way_fd, std.sys.Token { raw: T_WAYLAND }, want)?
-        }
+        sync_way_poll(mut p, mut way_fd, a)?
         let wait = a.patience(now_ms())
         let ns: Option<u64> = if wait is .Some(ms) { .Some((ms * 1000000.0).to_u64()) } else { .None }
         ready.clear()
         let _ = std.sys.Poll.wait(mut p, mut ready, ns)?
         a.pump_way(now_ms())
         for r in ready.clone() {
-            match r.token.raw {
-                T_SPEECH => a.pump_speech(),
-                T_SIGNAL => {
-                    while std.sys.Signals.try_recv(watcher)? is .Some(_) { a.quit = true }
-                },
-                T_CONTROL => answer(mut a, control),
-                T_HYPR => {
-                    let open = if hypr is .Some(fd) { drained(fd, mut text) } else { true }
-                    if !open {
-                        log("Hyprland closed its event stream")
-                        if hypr is .Some(fd) { std.sys.Poll.deregister(mut p, fd.borrow().raw_fd())? }
-                    } else if says_reload(text.to_str() ?? "") {
-                        a.bind()
-                    }
-                },
-                T_CLIPBOARD => {
-                    if !a.pump_clipboard() && clip_fd >= 0 {
-                        std.sys.Poll.deregister(mut p, clip_fd)?
-                        a.drop_clipboard()
-                        clip_fd = -1
-                    }
-                },
-                _ => (),
-            }
+            handle_poll_event(mut p, r.token.raw, mut a, watcher, control, hypr, mut text, mut clip_fd)?
         }
         let now = now_ms()
         a.tick(now, now - before)
@@ -268,6 +324,7 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     }
     for fd in clip_write_fds { std.sys.Poll.deregister(mut p, fd) ?? () }
     if clip_fd >= 0 { std.sys.Poll.deregister(mut p, clip_fd) ?? () }
+    if portal_fd >= 0 { std.sys.Poll.deregister(mut p, portal_fd) ?? () }
     if bus_fd >= 0 { std.sys.Poll.deregister(mut p, bus_fd) ?? () }
     if way_fd >= 0 { std.sys.Poll.deregister(mut p, way_fd) ?? () }
     if speech_fd >= 0 { std.sys.Poll.deregister(mut p, speech_fd) ?? () }
@@ -306,7 +363,11 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { 
         let a = App.start(move paths, move way, move speech)?
         let icon = a.tray_icon(64)
         if !a.start_tray(icon.px, 64) { log("no tray icon, use `murmur show` to open the window") }
-        if a.register_shortcuts() { a.bind() } else { log("no Hyprland here, bind a key to `murmur toggle`") }
+        if a.register_shortcuts() {
+            a.bind()
+        } else if !a.start_portal_shortcuts() {
+            log("no Hyprland or GlobalShortcuts portal here, bind a key to `murmur toggle`")
+        }
         let served = try serve(move a, watcher)
         served?
         log("bye")

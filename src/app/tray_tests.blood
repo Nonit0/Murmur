@@ -434,7 +434,7 @@ test "reduced motion reads the portal, keeps clicks that arrive meanwhile, and g
             assert sent[0].body == bus_strings(["org.freedesktop.appearance", "reduced-motion"])
             assert t.pump() == [TRAY_OPEN]
 
-            let next = t.serial + 1
+            let next = t.bus.serial + 1
             assert bus_send(peer, motion_answer(next, 2u8, 0))
             assert !t.reduced_motion()
             assert bus_send(peer, BusMsg { kind: 3, serial: 51, reply_to: next + 1, error: "org.freedesktop.portal.Error.NotFound", sender: ":1.3" })

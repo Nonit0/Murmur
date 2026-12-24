@@ -55,6 +55,7 @@ pub linear struct App {
     engine_warm: bool
     load_request: i32
     gpus: Vec<Gpu>
+    mics: Vec<AudioSource>
     reload_pending: bool
     active_device: str
     way: Wayland
@@ -62,6 +63,8 @@ pub linear struct App {
     speech: Speech
     clipboard: Option<Clipboard>
     tray: Option<Tray>
+    portal: Option<PortalShortcuts>
+    portal_reopened: bool
     fetcher: Option<FetchQueue>
     fetch: Option<Fetch>
     fetch_seen: u64
@@ -147,6 +150,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         engine_warm: false,
         load_request: 0,
         gpus: [],
+        mics: list_audio_sources(),
         reload_pending: false,
         active_device: "",
         way: move way,
@@ -154,6 +158,8 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         speech: move speech,
         clipboard: Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? ""),
         tray: .None,
+        portal: .None,
+        portal_reopened: false,
         fetcher: .None,
         fetch: .None,
         fetch_seen: 0,
@@ -291,6 +297,71 @@ pub fn App.pump_tray(mut a: App) -> bool needs { Platform } {
     open
 }
 
+pub fn App.start_portal_shortcuts(mut a: App) -> bool needs { Platform } {
+    let started = PortalShortcuts.start(a.settings.shortcut)
+    if move started is .Some(p) {
+        a.replace_portal(.Some(move p))
+        return true
+    }
+    false
+}
+
+pub fn App.portal_fd(a: App) -> i32 {
+    if a.portal is .Some(p) { p.fd() } else { -1 }
+}
+
+pub fn App.portal_has_writes(a: App) -> bool {
+    if a.portal is .Some(p) { p.has_pending_writes() } else { false }
+}
+
+pub fn App.take_portal_reopened(mut a: App) -> bool {
+    let changed = a.portal_reopened
+    a.portal_reopened = false
+    changed
+}
+
+priv fn App.put_portal(mut a: App, move next: Option<PortalShortcuts>) needs { Platform } {
+    let old = std.mem.replace(mut a.portal, move next)
+    if move old is .Some(p) { p.close() }
+}
+
+priv fn App.replace_portal(mut a: App, move next: Option<PortalShortcuts>) needs { Platform } {
+    a.put_portal(move next)
+    a.portal_reopened = true
+}
+
+pub fn App.drop_portal(mut a: App) needs { Platform } {
+    a.put_portal(.None)
+    a.portal_reopened = false
+}
+
+priv fn App.configure_portal_shortcuts(mut a: App) -> bool needs { Platform } {
+    let taken = std.mem.replace(mut a.portal, .None)
+    let .Some(p) = move taken else { return false }
+    let did = p.configure()
+    a.put_portal(.Some(move p))
+    did
+}
+
+pub fn App.pump_portal(mut a: App) -> bool needs { Platform } {
+    let taken = std.mem.replace(mut a.portal, .None)
+    let .Some(p) = move taken else { return false }
+    let events = p.pump()
+    let open = p.is_open()
+    a.put_portal(.Some(move p))
+    for ev in events {
+        match ev {
+            .Pressed => a.on_event([EV_SHORTCUT, 0, 1, 0, 0]),
+            .Released => a.on_event([EV_SHORTCUT, 0, 0, 0, 0]),
+            .TriggerChanged => {
+                a.win_dirty = true
+                a.tell_tray()
+            },
+        }
+    }
+    open
+}
+
 pub fn App.set_fetcher(mut a: App, move queue: FetchQueue) {
     let old = std.mem.replace(mut a.fetcher, .Some(move queue))
     if move old is .Some(q) { q.close() }
@@ -317,12 +388,13 @@ pub fn App.finish(move a: App) needs { Platform } {
     a.speech.cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
     a.way.type_stop()
-    let App { way, mic, speech, clipboard, tray, fetch, fetcher, .. } = move a
+    let App { way, mic, speech, clipboard, tray, portal, fetch, fetcher, .. } = move a
     speech.close()
     mic.close()
     way.close()
     if move clipboard is .Some(c) { c.close() }
     if move tray is .Some(t) { t.close() }
+    if move portal is .Some(p) { p.close() }
     if move fetch is .Some(f) { f.stop() }
     if move fetcher is .Some(q) { q.close() }
 }
@@ -359,10 +431,14 @@ priv fn App.status(a: App) -> str needs { Platform } {
     }
 }
 
+priv fn App.shortcut_label(a: App) -> str {
+    if a.portal is .Some(p) { p.display_shortcut() } else { shortcut_name(a.settings.shortcut) }
+}
+
 /// The tray's hover text.
 pub fn App.tell_tray(mut a: App) needs { Platform } {
     let device = if a.active_device.is_empty() { "" } else { " · ${a.active_device}" }
-    let tip = "Murmur · ${a.status()}$device · hold ${shortcut_name(a.settings.shortcut)}"
+    let tip = "Murmur · ${a.status()}$device · hold ${a.shortcut_label()}"
     let taken = std.mem.replace(mut a.tray, .None)
     if move taken is .Some(t) {
         t.set_tip(tip)
@@ -453,7 +529,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) needs { Platform } {
     }
     // Focus has to be back in the app that receives the text.
     if a.win_open && a.win_focused { a.hide_window() }
-    if !a.mic.start() {
+    if !a.mic.start(a.settings.mic) {
         a.notice("No microphone")
         return
     }
@@ -740,6 +816,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
 }
 
 pub fn App.show_window(mut a: App) needs { Platform } {
+    a.mics = list_audio_sources()
     if a.win_open {
         a.win_closing = .None
         if a.hypr is .Some(dir) { let _ = hypr_eval(dir, "hl.dispatch(hl.dsp.focus({ window = \"class:^murmur$$\" }))") }
@@ -787,7 +864,10 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     let names: Vec<str> = []
     for m in models() { names.push(m.name.clone()) }
     let keys: Vec<str> = []
-    for c in shortcut_choices() { keys.push(c.1.clone()) }
+    let portal_configure = if a.portal is .Some(p) { p.can_configure() } else { false }
+    if !portal_configure {
+        for c in shortcut_choices() { keys.push(c.1.clone()) }
+    }
     let devices: Vec<str> = []
     let selected = if a.gpus.is_empty() { "Detecting" } else { gpu_name(a.gpus, a.settings.gpu) }
     for gpu in a.gpus {
@@ -798,12 +878,29 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
         }
         devices.push(move label)
     }
+    let mic_labels: Vec<str> = []
+    for src in a.mics { mic_labels.push(src.name.clone()) }
+    let env_mic = std.sys.Env.var_non_empty("MURMUR_SOURCE") ?? ""
+    let selected_mic = if !env_mic.is_empty() {
+        let found = ""
+        for src in a.mics {
+            if src.id == env_mic {
+                found = src.name.clone()
+                break
+            }
+        }
+        if found.is_empty() { "$env_mic (MURMUR_SOURCE)" } else { "$found (MURMUR_SOURCE)" }
+    } else {
+        mic_name(a.mics, a.settings.mic)
+    }
     Scene {
         status: a.status(),
         model: model_by_id(a.settings.model).name.clone(),
-        shortcut: shortcut_name(a.settings.shortcut),
+        shortcut: a.shortcut_label(),
         gpu: move selected,
         gpus: move devices,
+        mic: move selected_mic,
+        mics: move mic_labels,
         now: wall.ns / 1000000000,
         offset: std.sys.Clock.zone_offset(wall) ?? 0,
         models: move names,
@@ -881,7 +978,17 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         .Remove(i) => {
             if a.settings.words.try_remove(i).is_some() { save_settings(a.paths, a.settings) }
         },
-        .Model | .Shortcut | .Gpu => { if menu != what { a.win.menu = what } },
+        .Model | .Gpu => { if menu != what { a.win.menu = what } },
+        .Mic => {
+            if menu != what {
+                a.mics = list_audio_sources()
+                a.win.menu = what
+            }
+        },
+        .Shortcut => {
+            if a.configure_portal_shortcuts() { return }
+            if menu != what { a.win.menu = what }
+        },
         .Choice(i) => a.choose(menu, i),
         .CleanUp => {
             a.settings.clean_up = !a.settings.clean_up
@@ -901,8 +1008,9 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
     }
 }
 
-priv fn App.open_tab(mut a: App, i: u64) {
+priv fn App.open_tab(mut a: App, i: u64) needs { Platform } {
     a.win.tab = i
+    if i == TAB_SETTINGS { a.mics = list_audio_sources() }
     a.win.search = false
     a.win.filter.clear()
     a.win.scroll = 0.0
@@ -949,11 +1057,19 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         if i >= a.gpus.len() || a.gpus[i].id == a.settings.gpu { return }
         a.settings.gpu = a.gpus[i].id.clone()
         a.reload_engine()
+    } else if menu is .Mic {
+        if i >= a.mics.len() || a.mics[i].id == a.settings.mic { return }
+        a.settings.mic = a.mics[i].id.clone()
+        log("microphone set to ${a.mics[i].name}")
     } else {
         let keys = shortcut_choices()
         if i >= keys.len() { return }
         a.settings.shortcut = keys[i].0.clone()
-        a.bind()
+        if a.portal.is_some() {
+            if !a.start_portal_shortcuts() { a.drop_portal() }
+        } else {
+            a.bind()
+        }
     }
     save_settings(a.paths, a.settings)
     a.tell_tray()
@@ -1253,7 +1369,7 @@ pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
         "clear" => a.forget(),
         "status" => {
             let device = if a.active_device.is_empty() { "" } else { ", ${a.active_device}" }
-            return "${a.status()}, ${model_by_id(a.settings.model).name}$device, hold ${shortcut_name(a.settings.shortcut)}\n"
+            return "${a.status()}, ${model_by_id(a.settings.model).name}$device, hold ${a.shortcut_label()}\n"
         },
         _ => return "unknown command\n",
     }

@@ -7,6 +7,7 @@ pub const HISTORY_MAX: u64 = 500
 pub struct Settings {
     pub model: str = "whisper-large-v3"
     pub gpu: str = "auto"
+    pub mic: str = "auto"
     pub shortcut: str = "Control_R"
     pub clean_up: bool = true
     pub keep_history: bool = true

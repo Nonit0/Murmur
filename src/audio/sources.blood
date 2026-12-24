@@ -1,0 +1,185 @@
+/// Discovers PipeWire audio input sources directly over PipeWire's native socket.
+namespace murmur
+
+priv const PW_REGISTRY: u32 = 2
+priv const PW_REGISTRY_VERSION: i32 = 3
+priv const CORE_SYNC: u32 = 2
+priv const CORE_GET_REGISTRY: u32 = 5
+priv const ON_CORE_DONE: u32 = 1
+priv const ON_REGISTRY_GLOBAL: u32 = 0
+priv const LIST_TIMEOUT_NS: u64 = 300000000
+
+@derive(Eq)
+pub struct AudioSource {
+    pub id: str
+    pub name: str
+}
+
+priv fn has_duplicate_name(items: [AudioSource], idx: u64) -> bool {
+    for j in 0..items.len() {
+        if j != idx && items[j].name == items[idx].name { return true }
+    }
+    false
+}
+
+/// Formats discovered sources into dropdown choices with "Automatic" first and duplicate names disambiguated.
+pub fn mic_choices(found: [AudioSource]) -> Vec<AudioSource> {
+    let sorted = found.to_vec()
+    sorted.sort_by(|a, b| {
+        if a.name < b.name { .Less }
+        else if a.name > b.name { .Greater }
+        else if a.id < b.id { .Less }
+        else if a.id > b.id { .Greater }
+        else { .Equal }
+    })
+    let options = [AudioSource { id: "auto", name: "Automatic" }]
+    for i in 0..sorted.len() {
+        let name = if has_duplicate_name(sorted, i) { "${i + 1} · ${sorted[i].name}" } else { sorted[i].name.clone() }
+        options.push(AudioSource { id: sorted[i].id.clone(), name })
+    }
+    options
+}
+
+pub fn mic_name(options: [AudioSource], id: str) -> str {
+    if id.is_empty() || id == "auto" { return "Automatic" }
+    for option in options { if option.id == id { return option.name.clone() } }
+    "Unavailable (Automatic)"
+}
+
+/// Picks the PipeWire `target.object` for a capture. `MURMUR_SOURCE` overrides the saved preference.
+pub fn effective_mic_source(preferred: str, env_override: str) -> str {
+    if !env_override.is_empty() { return env_override.clone() }
+    if preferred.is_empty() || preferred == "auto" { return "" }
+    preferred.clone()
+}
+
+priv fn dict_value(items: [Pod], key: str) -> str {
+    if items.is_empty() { return "" }
+    let i: u64 = 1
+    while i + 1 < items.len() {
+        if items[i] is .Text(k) {
+            if k == key {
+                if items[i + 1] is .Text(v) { return v.clone() }
+            }
+        }
+        i += 2
+    }
+    ""
+}
+
+/// Extracts an audio input source from a PipeWire `Registry::Global` event.
+pub fn parse_registry_source(args: [Pod]) -> Option<AudioSource> {
+    if args.len() < 5 { return .None }
+    let .Text(iface) = args[2] else { return .None }
+    if iface != "PipeWire:Interface:Node" { return .None }
+    let .Struct(props) = args[4] else { return .None }
+    let media_class = dict_value(props, "media.class")
+    if media_class != "Audio/Source" && media_class != "Audio/Source/Virtual" { return .None }
+    let node_name = dict_value(props, "node.name")
+    if node_name.is_empty() { return .None }
+    let desc = dict_value(props, "node.description")
+    let label = if !desc.is_empty() { desc } else {
+        let nick = dict_value(props, "node.nick")
+        if !nick.is_empty() { nick } else { node_name.clone() }
+    }
+    .Some(AudioSource { id: move node_name, name: move label })
+}
+
+priv fn send_pw_msg(sock: std.os.Fd, id: u32, opcode: u32, seq: u32, move args: Vec<Pod>) -> bool needs { std.sys.Net } {
+    let m = PwMessage { id, opcode, seq, n_fds: 0, args: move args, generation: .None }
+    (try std.sys.Net.send(sock, m.encode())).is_ok()
+}
+
+priv fn wait_pw_readable(sock: std.os.Fd, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return false }
+    let opened = (try std.sys.Poll.open()).ok()
+    let .Some(p) = move opened else { return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = (try std.sys.Poll.register(mut p, sock.borrow().raw_fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
+        && (try std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))).is_ok()
+        && !events.is_empty()
+    std.sys.Poll.close(mut p) ?? ()
+    ready
+}
+
+priv fn handle_registry_message(
+    sock: std.os.Fd,
+    m: PwMessage,
+    mut seq: u32,
+    mut seen: Set<str>,
+    mut found: Vec<AudioSource>,
+) -> bool needs { std.sys.Net } {
+    if m.id == PW_CORE && m.opcode == ON_CORE_DONE {
+        if m.args.len() >= 2 {
+            if m.args[1] is .Int(s) { return s == 1 }
+        }
+        return false
+    }
+    if m.id == PW_CORE && m.opcode == ON_CORE_PING && m.args.len() >= 2 {
+        let _ = send_pw_msg(sock, PW_CORE, CORE_PONG, seq, [m.args[0].clone(), m.args[1].clone()])
+        seq += 1
+        return false
+    }
+    if m.id == PW_CORE && m.opcode == ON_CORE_ERROR { return true }
+    if m.id == PW_REGISTRY && m.opcode == ON_REGISTRY_GLOBAL {
+        if parse_registry_source(m.args) is .Some(src) {
+            if !seen.contains(src.id) {
+                seen.insert(src.id.clone())
+                found.push(move src)
+            }
+        }
+    }
+    false
+}
+
+priv fn drain_registry_rx(
+    sock: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    mut seq: u32,
+    mut seen: Set<str>,
+    mut found: Vec<AudioSource>,
+) -> bool needs { std.sys.Net } {
+    loop {
+        let next = (try take_pw_message(mut rx)).ok()
+        let .Some(.Some(m)) = move next else { return false }
+        if handle_registry_message(sock, m, mut seq, mut seen, mut found) { return true }
+    }
+}
+
+/// Queries a connected PipeWire socket for its input sources until the sync barrier completes.
+pub fn query_audio_sources(sock: std.os.Fd, deadline: u64) -> Vec<AudioSource> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let found: Vec<AudioSource> = []
+    let seen: Set<str> = Set.new()
+    if (try std.sys.Net.set_nonblocking(sock, true)).is_err() { return found }
+    if !send_pw_msg(sock, PW_CORE, CORE_HELLO, 0, [.Int(PW_VERSION)]) { return found }
+    if !send_pw_msg(sock, PW_CLIENT, CLIENT_UPDATE_PROPERTIES, 1, [pod_dict([("application.name", "Murmur")])]) { return found }
+    if !send_pw_msg(sock, PW_CORE, CORE_GET_REGISTRY, 2, [.Int(PW_REGISTRY_VERSION), .Int(PW_REGISTRY.to_i32())]) { return found }
+    if !send_pw_msg(sock, PW_CORE, CORE_SYNC, 3, [.Int(0), .Int(1)]) { return found }
+
+    let rx = std.bytes.Bytes.new()
+    let seq: u32 = 4
+    let done = false
+    while !done && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.recv_upto(sock, mut rx, 65536)
+        match got {
+            .Ok(n) if n > 0 => done = drain_registry_rx(sock, mut rx, mut seq, mut seen, mut found),
+            .Ok(_) => break,
+            .Err(err) if err.kind is .WouldBlock => {
+                if !wait_pw_readable(sock, deadline) { break }
+            },
+            .Err(_) => break,
+        }
+    }
+    found
+}
+
+/// Lists available PipeWire microphones with "Automatic" first. Returns only "Automatic" if PipeWire is unreachable.
+pub fn list_audio_sources() -> Vec<AudioSource> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let .Some(path) = pipewire_socket() else { return mic_choices([]) }
+    let conn = (try std.sys.Unix.connect(path)).ok()
+    let .Some(sock) = move conn else { return mic_choices([]) }
+    let found = query_audio_sources(sock, std.sys.Clock.now() + LIST_TIMEOUT_NS)
+    std.sys.Net.close(move sock) ?? ()
+    mic_choices(found)
+}

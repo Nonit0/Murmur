@@ -102,7 +102,7 @@ priv fn open_fds() -> u64 needs { std.sys.Fs, std.sys.Clock } {
 priv fn check_tone(mut mic: AudioCapture) needs { LiveAudio } {
     let before = open_fds()
     assert !is_capturing()
-    assert mic.start()
+    assert mic.start("")
     settle_mic(mut mic)
     assert is_capturing()
     assert open_fds() > before
@@ -126,11 +126,11 @@ priv fn check_tone(mut mic: AudioCapture) needs { LiveAudio } {
 priv fn check_restarts(mut mic: AudioCapture) needs { LiveAudio } {
     let before = open_fds()
     for i in 0..30 {
-        assert mic.start()
+        assert mic.start("")
         std.sys.Clock.sleep(std.time.millis((i * 13 % 200).to_i64()))
         mic.stop()
     }
-    assert mic.start()
+    assert mic.start("")
     settle_mic(mut mic)
     assert near(collect(mut mic, 500).len().to_f64(), 8000.0, 800.0)
     mic.stop()
@@ -142,7 +142,7 @@ priv fn check_restarts(mut mic: AudioCapture) needs { LiveAudio } {
 
 /// The volume and mute the desktop sets on the stream reach the samples.
 priv fn check_volume(mut mic: AudioCapture) needs { LiveAudio } {
-    assert mic.start()
+    assert mic.start("")
     settle_mic(mut mic)
     let _ = tool(["pw-cli", "s", "murmur", "Props", "{ channelVolumes: [ 0.5 ] }"])
     let _ = collect(mut mic, 200)
@@ -159,13 +159,13 @@ priv fn check_volume(mut mic: AudioCapture) needs { LiveAudio } {
 
 /// A stream PipeWire destroys reports one error, and the next capture works.
 priv fn check_loss(mut mic: AudioCapture) needs { LiveAudio } {
-    assert mic.start()
+    assert mic.start("")
     settle_mic(mut mic)
     let _ = tool(["pw-cli", "destroy", "murmur"])
     let _ = collect(mut mic, 300)
     assert mic.take_error()
     assert !mic.take_error()
-    assert mic.start()
+    assert mic.start("")
     settle_mic(mut mic)
     assert_tone(collect(mut mic, 500), TONE_RMS)
     mic.stop()
@@ -173,7 +173,7 @@ priv fn check_loss(mut mic: AudioCapture) needs { LiveAudio } {
 
 /// Without a chosen source the default microphone opens, which plays silence here.
 priv fn check_default(mut mic: AudioCapture) needs { LiveAudio } {
-    assert mic.start()
+    assert mic.start("")
     settle_mic(mut mic)
     assert tool(["pw-link", "-l"]).contains("murmur-quiet-mic:capture_MONO\n  |-> murmur:input_MONO")
     let heard = collect(mut mic, 1000)
@@ -207,6 +207,27 @@ test "live: the microphone works against a real PipeWire" {
     provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
         assert_tone(tone(16000.0, 440.0, 16000), TONE_RMS / 2.0)
         let .Some(path) = test_pipewire() else { return }
+        provide { std.sys.Env.Fixed(live_env(path, "")) } {
+            let sources = list_audio_sources()
+            assert sources.len() >= 2
+            assert sources[0] == AudioSource { id: "auto", name: "Automatic" }
+            let saw_tone = false
+            for s in sources { if s.id == TONE_MIC { saw_tone = true } }
+            assert saw_tone
+            // Direct preferred-source selection works without MURMUR_SOURCE.
+            let mic = AudioCapture.new()
+            let jobs = mic.jobs()
+            scope {
+                let task = fork { run_audio_worker(jobs) }
+                assert mic.start(TONE_MIC)
+                settle_mic(mut mic)
+                assert_tone(collect(mut mic, 500), TONE_RMS)
+                mic.stop()
+                mic.close()
+                std.tasks.Task.join_ok(move task)
+            }
+            std.sync.Receiver.release(move jobs)
+        }
         provide { std.sys.Env.Fixed(live_env(path, TONE_MIC)) } { with_worker(true) }
         // The quiet microphone has no port to link while DSP is off.
         if std.sys.Env.var("PW_TEST_DSP") == .Some("false") { return }

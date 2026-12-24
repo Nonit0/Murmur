@@ -1,0 +1,97 @@
+/// Tests for PipeWire audio source discovery and dropdown choice formatting.
+namespace murmur
+
+priv fn fake_global_msg(id: i32, iface: str, props: [(str, str)]) -> PwMessage {
+    PwMessage {
+        id: 2,
+        opcode: 0,
+        seq: 0,
+        n_fds: 0,
+        args: [.Int(id), .Int(0x1f8), .Text(iface.clone()), .Int(3), pod_dict(props)],
+        generation: .None,
+    }
+}
+
+test "parse_registry_source filters to audio input sources and prefers description" {
+    let mic = fake_global_msg(62, "PipeWire:Interface:Node", [
+        ("media.class", "Audio/Source"),
+        ("node.name", "alsa_input.scarlett.mic1"),
+        ("node.description", "Scarlett 2i2 Input 1"),
+        ("node.nick", "Scarlett"),
+    ])
+    assert parse_registry_source(mic.args) == .Some(AudioSource { id: "alsa_input.scarlett.mic1", name: "Scarlett 2i2 Input 1" })
+
+    let virt = fake_global_msg(70, "PipeWire:Interface:Node", [
+        ("media.class", "Audio/Source/Virtual"),
+        ("node.name", "virtual.mic"),
+        ("node.nick", "Noise Cancelling Mic"),
+    ])
+    assert parse_registry_source(virt.args) == .Some(AudioSource { id: "virtual.mic", name: "Noise Cancelling Mic" })
+
+    let internal = fake_global_msg(65, "PipeWire:Interface:Node", [
+        ("media.class", "Audio/Source/Internal"),
+        ("node.name", "alsa_input.hw_USB_0"),
+        ("node.description", "Internal Split"),
+    ])
+    assert parse_registry_source(internal.args).is_none()
+
+    let sink = fake_global_msg(66, "PipeWire:Interface:Node", [
+        ("media.class", "Audio/Sink"),
+        ("node.name", "alsa_output.speakers"),
+        ("node.description", "Speakers"),
+    ])
+    assert parse_registry_source(sink.args).is_none()
+
+    let client = fake_global_msg(32, "PipeWire:Interface:Client", [
+        ("media.class", "Audio/Source"),
+        ("node.name", "not.a.node"),
+    ])
+    assert parse_registry_source(client.args).is_none()
+}
+
+test "mic_choices sorts, disambiguates duplicates, and resolves saved preferences" {
+    let a = AudioSource { id: "usb.mic.b", name: "USB Mic" }
+    let b = AudioSource { id: "usb.mic.a", name: "USB Mic" }
+    let c = AudioSource { id: "headset.mic", name: "Arctis Pro" }
+    let options = mic_choices([a, b, c])
+    assert options.len() == 4
+    assert options[0] == AudioSource { id: "auto", name: "Automatic" }
+    assert options[1] == AudioSource { id: "headset.mic", name: "Arctis Pro" }
+    assert options[2].id == "usb.mic.a"
+    assert options[3].id == "usb.mic.b"
+    assert options[2].name != options[3].name
+    assert mic_name(options, "auto") == "Automatic"
+    assert mic_name(options, "") == "Automatic"
+    assert mic_name(options, "headset.mic") == "Arctis Pro"
+    assert mic_name(options, "unplugged.mic") == "Unavailable (Automatic)"
+    assert effective_mic_source("auto", "") == ""
+    assert effective_mic_source("headset.mic", "") == "headset.mic"
+    assert effective_mic_source("headset.mic", "env.override") == "env.override"
+}
+
+test "query_audio_sources speaks the PipeWire registry handshake over a socket pair" {
+    provide { std.sys.Host } {
+        let (client, server) = std.sys.Unix.pair()?
+        let msgs = std.bytes.Bytes.new()
+        let g1 = fake_global_msg(45, "PipeWire:Interface:Node", [
+            ("media.class", "Audio/Source"),
+            ("node.name", "mic.one"),
+            ("node.description", "Desk Mic"),
+        ])
+        let g2 = fake_global_msg(66, "PipeWire:Interface:Node", [
+            ("media.class", "Audio/Sink"),
+            ("node.name", "sink.one"),
+            ("node.description", "Speakers"),
+        ])
+        let done = PwMessage { id: 0, opcode: 1, seq: 0, n_fds: 0, args: [.Int(0), .Int(1)], generation: .None }
+        msgs.push_bytes(g1.encode())
+        msgs.push_bytes(g2.encode())
+        msgs.push_bytes(done.encode())
+        let sent = try std.sys.Net.send(server, msgs)
+        let found = query_audio_sources(client, std.sys.Clock.now() + 500000000)
+        std.sys.Net.close(move client) ?? ()
+        std.sys.Net.close(move server) ?? ()
+        assert sent.is_ok()
+        assert found == [AudioSource { id: "mic.one", name: "Desk Mic" }]
+    }
+}

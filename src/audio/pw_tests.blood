@@ -511,7 +511,7 @@ test "without PipeWire the microphone says so and stays closed" {
         provide { std.sys.Env.Fixed(move vars) } {
             let mic = AudioCapture.new()
             let out = Vec.filled<f32>(16, 1.0f32)
-            assert !mic.start()
+            assert !mic.start("")
             assert mic.take(mut out) == 0
             assert !mic.take_error()
             mic.stop()

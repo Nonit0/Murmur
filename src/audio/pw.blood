@@ -170,7 +170,7 @@ pub fn AudioCapture.jobs(a: AudioCapture) -> std.sync.Receiver<AudioJob> {
 }
 
 /// Opens the microphone and forgets earlier samples. Answers false when PipeWire cannot be reached.
-pub fn AudioCapture.start(mut a: AudioCapture) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+pub fn AudioCapture.start(mut a: AudioCapture, preferred: str) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net } {
     a.stop()
     let .Some(path) = pipewire_socket() else {
         log("cannot open the microphone: XDG_RUNTIME_DIR is not set")
@@ -189,7 +189,7 @@ pub fn AudioCapture.start(mut a: AudioCapture) -> bool needs { std.sys.Env, std.
     match move pair {
         .Ok(ends) => {
             let (hold, stop) = move ends
-            a.hand_over(move sock, move hold, move stop)
+            a.hand_over(move sock, move hold, move stop, preferred)
         },
         .Err(err) => {
             std.sys.Net.close(move sock) ?? ()
@@ -200,7 +200,7 @@ pub fn AudioCapture.start(mut a: AudioCapture) -> bool needs { std.sys.Env, std.
 }
 
 /// Hands a connected socket to the worker.
-priv fn AudioCapture.hand_over(mut a: AudioCapture, move sock: std.os.Fd, move hold: std.os.Fd, move stop: std.os.Fd) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
+priv fn AudioCapture.hand_over(mut a: AudioCapture, move sock: std.os.Fd, move hold: std.os.Fd, move stop: std.os.Fd, preferred: str) -> bool needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
     a.captures += 1
     let live = a.captures
     std.sync.Shared.with_mutex(a.heard) { mut h =>
@@ -208,7 +208,7 @@ priv fn AudioCapture.hand_over(mut a: AudioCapture, move sock: std.os.Fd, move h
         h.failed = false
         h.live = live
     }
-    let source = std.sys.Env.var_non_empty("MURMUR_SOURCE") ?? ""
+    let source = effective_mic_source(preferred, std.sys.Env.var_non_empty("MURMUR_SOURCE") ?? "")
     let verbose = std.sys.Env.var("MURMUR_DEBUG").is_some()
     match a.jobs.try_send(AudioJob { sock: move sock, stop: move stop, heard: a.heard.share(), live, source, verbose }) {
         .Ok(_) => {
@@ -270,7 +270,7 @@ priv fn drop_audio_job(move job: AudioJob) needs { std.sys.Net } {
 }
 
 /// `PIPEWIRE_REMOTE` names another socket, by path or by its name in the runtime directory.
-priv fn pipewire_socket() -> Option<str> needs { std.sys.Env } {
+pub fn pipewire_socket() -> Option<str> needs { std.sys.Env } {
     let remote = std.sys.Env.var_non_empty("PIPEWIRE_REMOTE") ?? "pipewire-0"
     if remote.starts_with("/") { return .Some(move remote) }
     let dir = std.sys.Env.var_non_empty("PIPEWIRE_RUNTIME_DIR") ?? std.sys.Env.var_non_empty("XDG_RUNTIME_DIR")?
