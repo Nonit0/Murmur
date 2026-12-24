@@ -18,6 +18,19 @@ priv const FOCUS_RETURN_MS: f64 = 300.0
 /// How long pasting waits for the shortcut keys to come up.
 priv const KEYS_UP_MS: f64 = 3000.0
 priv const SPEECH_PEAK: f64 = 0.003
+/// The 30 ms over which loudness is measured.
+priv const LEVEL_STEP: u64 = 480
+/// The 90 ms of quiet that end the last word.
+priv const WORD_GAP: u64 = 1440
+/// The 60 ms in which a voice shows its pitch.
+priv const PITCH_SPAN: u64 = 960
+/// One pitch period, from 400 Hz down to 70 Hz.
+priv const PITCH_MIN: u64 = 40
+priv const PITCH_MAX: u64 = 228
+/// How well a voice matches itself one period later. The click of a released key stays under 0.5.
+priv const PITCH_MATCH: f64 = 0.6
+/// Whisper rejects clips under one second.
+priv const SHORTEST: u64 = RATE * 11 / 10
 priv const OPEN_MS: f64 = 350.0
 priv const CLOSE_MS: f64 = 200.0
 priv const BLOOM_MS: f64 = 600.0
@@ -40,6 +53,14 @@ pub enum Phase {
 
 @derive(Copy)
 priv enum Trigger { Hold, Command, Button }
+
+/// The transcription that starts before the late audio is in. It covers the first `samples` samples.
+priv enum Early {
+    Waiting,
+    Running { samples: u64 },
+    Done { samples: u64, text: str },
+    Failed,
+}
 
 pub linear struct App {
     pub paths: Paths
@@ -88,6 +109,9 @@ pub linear struct App {
     /// The window that had focus last, as Hyprland names it.
     active: str
     focus_changed: bool
+    early: Early
+    /// Audio below this level counts as quiet in the room of the current dictation.
+    room: f64
     /// Focus moves before this time come from closing our own window.
     focus_settled: f64
     pasting: bool
@@ -196,6 +220,8 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         said: "",
         active: "",
         focus_changed: false,
+        early: .Waiting,
+        room: TAIL_SPEECH_RMS,
         focus_settled: 0.0,
         pasting: false,
         keys_deadline: 0.0,
@@ -704,6 +730,8 @@ pub fn App.accept(mut a: App) needs { Platform } {
     a.phase = .Ending
     a.ended = now
     a.tail_speech = 0.0
+    a.room = quiet_limit(a.pcm)
+    a.start_early()
     a.capsule.thinking = true
 }
 
@@ -736,6 +764,7 @@ priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
 priv fn App.settle(mut a: App) needs { Platform } {
     a.phase = .Idle
     a.pcm = []
+    a.early = .Waiting
     a.keys_deadline = 0.0
     a.escape(false)
     if a.reload_pending { a.reload_engine() }
@@ -763,7 +792,10 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
             a.pcm.push(s)
         }
         let rms = std.f64.sqrt(sum / n.to_f64())
-        if a.phase is .Ending && rms >= TAIL_SPEECH_RMS { a.tail_speech = now }
+        if a.phase is .Ending {
+            if rms >= TAIL_SPEECH_RMS { a.tail_speech = now }
+            a.start_early()
+        }
         let db = 10.0 * std.f64.log10(sum / n.to_f64() + 0.0000000001)
         // -52 dB is a quiet room and -20 dB is close speech.
         let goal = clamp01((db + 52.0) / 32.0)
@@ -775,16 +807,85 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
 
 /// The loudest 30 ms, which tells speech from an empty room.
 pub fn loudest(pcm: [f32]) -> f64 {
-    let step: u64 = 480
     let best = 0.0
     let i: u64 = 0
-    while i + step <= pcm.len() {
+    while i + LEVEL_STEP <= pcm.len() {
         let sum = 0.0
-        for j in i..i + step { sum += pcm[j].to_f64() * pcm[j].to_f64() }
-        best = std.f64.max(best, sum / step.to_f64())
-        i += step
+        for j in i..i + LEVEL_STEP { sum += pcm[j].to_f64() * pcm[j].to_f64() }
+        best = std.f64.max(best, sum / LEVEL_STEP.to_f64())
+        i += LEVEL_STEP
     }
     std.f64.sqrt(best)
+}
+
+/// The level that tells sound from the room, which is twice the quietest moment of `pcm`.
+pub fn quiet_limit(pcm: [f32]) -> f64 {
+    let limit = TAIL_SPEECH_RMS
+    let open = false
+    let i: u64 = 0
+    while i + LEVEL_STEP <= pcm.len() {
+        let level = loudest(pcm[i..i + LEVEL_STEP])
+        // A microphone that is still opening gives plain zeros.
+        open = open || level > 0.0
+        if open { limit = std.f64.min(limit, level * 2.0) }
+        i += LEVEL_STEP
+    }
+    std.f64.max(SPEECH_PEAK, limit)
+}
+
+/// Whether the audio repeats itself at the pitch of a voice. Clicks rarely do.
+priv fn has_pitch(span: [f32]) -> bool {
+    let n = PITCH_SPAN - PITCH_MAX
+    let own = 0.0
+    for i in 0..n { own += span[i].to_f64() * span[i].to_f64() }
+    for lag in PITCH_MIN..PITCH_MAX {
+        let both = 0.0
+        let other = 0.0
+        for i in 0..n {
+            let later = span[i + lag].to_f64()
+            both += span[i].to_f64() * later
+            other += later * later
+        }
+        if both > PITCH_MATCH * std.f64.sqrt(own * other) { return true }
+    }
+    false
+}
+
+/// Whether audio that came in late holds a voice louder than `room`.
+pub fn has_voice(late: [f32], room: f64) -> bool {
+    let i: u64 = 0
+    while i + PITCH_SPAN <= late.len() {
+        let span = late[i..i + PITCH_SPAN]
+        if loudest(span) >= room && has_pitch(span) { return true }
+        i += LEVEL_STEP / 2
+    }
+    false
+}
+
+/// Transcribes what is there once the last word is over, while late audio may still arrive.
+pub fn App.start_early(mut a: App) needs { Platform } {
+    let samples = a.pcm.len()
+    if !(a.early is .Waiting) || samples < WORD_GAP { return }
+    if loudest(a.pcm[samples - WORD_GAP..]) >= a.room || loudest(a.pcm) < SPEECH_PEAK { return }
+    debug("transcribing ${(now_ms() - a.ended).to_i64()} ms after the key came up")
+    a.early = if a.send_run() { .Running { samples } } else { .Failed }
+}
+
+/// Ends the dictation with the early transcription. Returns false when it failed or misses a late word.
+priv fn App.take_early(mut a: App) -> bool needs { Platform } {
+    let early = std.mem.replace(mut a.early, .Waiting)
+    let (samples, text) = match move early {
+        .Waiting | .Failed => { return false },
+        .Running { samples } => (samples, Option<str>.None),
+        .Done { samples, text } => (samples, Option<str>.Some(text)),
+    }
+    if has_voice(a.pcm[samples..], a.room) {
+        debug("a word came in after the key came up, so transcribing again")
+        return false
+    }
+    a.phase = .Transcribing
+    if text is .Some(text) { a.insert_transcript(text) }
+    true
 }
 
 pub fn App.transcribe(mut a: App) needs { Platform } {
@@ -796,22 +897,24 @@ pub fn App.transcribe(mut a: App) needs { Platform } {
         a.notice(if a.pcm.is_empty() { "No microphone" } else { "No speech heard" })
         return
     }
-    a.run_speech()
+    if !a.take_early() { a.run_speech() }
 }
 
 priv fn App.run_speech(mut a: App) needs { Platform } {
-    // Whisper rejects clips under one second.
-    let shortest = RATE * 11 / 10
-    if a.pcm.len() < shortest {
-        a.pcm.reserve(shortest - a.pcm.len())
-        while a.pcm.len() < shortest { a.pcm.push(0.0) }
-    }
     a.phase = .Transcribing
+    if !a.send_run() { a.fail_dictation("Transcription failed") }
+    a.win_dirty = true
+}
+
+/// Sends the audio to the engine as a new job, which stops the one before it.
+priv fn App.send_run(mut a: App) -> bool needs { Platform } {
     a.job = next_job(a.job)
     let prompt = prompt_for(a.settings.words)
-    let ok = a.speech.run(a.pcm, prompt, a.settings.language, a.job)
-    if !ok { a.fail_dictation("Transcription failed") }
-    a.win_dirty = true
+    if a.pcm.len() >= SHORTEST { return a.speech.run(a.pcm, prompt, a.settings.language, a.job) }
+    let padded = a.pcm.clone()
+    padded.reserve(SHORTEST - padded.len())
+    while padded.len() < SHORTEST { padded.push(0.0) }
+    a.speech.run(padded, prompt, a.settings.language, a.job)
 }
 
 /// Handles a report from the speech worker. Reports for older jobs are dropped.
@@ -844,18 +947,20 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
             let why = "The model did not load"
             match a.phase {
                 // The run that follows loads the model again, with everything said until then.
-                .Listening | .Ending => (),
+                .Listening | .Ending => { a.early = .Failed }
                 .Transcribing => a.fail_dictation(why),
                 .Idle | .Typing => a.report_error(why),
             }
         },
         .RunFailed { job, .. } => {
-            if !(a.phase is .Transcribing) || job != a.job { return }
-            a.fail_dictation("Transcription failed")
+            if job != a.job { return }
+            if a.phase is .Transcribing { a.fail_dictation("Transcription failed") } else { a.early = .Failed }
         },
         .Text { job, text: raw_text, .. } => {
-            if !(a.phase is .Transcribing) || job != a.job { return }
-            a.insert_transcript(raw_text)
+            if job != a.job { return }
+            if a.phase is .Transcribing { a.insert_transcript(raw_text) } else if a.early is .Running { samples } {
+                a.early = .Done { samples, text: move raw_text }
+            }
         },
     }
 }

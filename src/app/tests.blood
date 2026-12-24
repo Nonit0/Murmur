@@ -510,6 +510,33 @@ test "release tail waits for delayed speech and caps on noise" {
     assert !tail_done(1000.0, 1260.0, 1350.0)
     assert tail_done(1000.0, 1260.0, 1380.0)
     assert tail_done(1000.0, 1440.0, 1450.0)
+
+    // Quiet is twice the lowest level of the room, but never as loud as speech.
+    for (room, limit) in [(0.001f32, 0.003f64), (0.004f32, 0.008f64), (0.2f32, 0.012f64)] {
+        let pcm: Vec<f32> = []
+        for i in 0..8160 { pcm.push(if i < 1920 { 0.0f32 } else if i < 4800 { room } else { 0.2f32 }) }
+        assert std.f64.abs(quiet_limit(pcm) - limit) < 0.0001
+    }
+}
+
+test "late speech is told from key clicks by its pitch" {
+    for period in [44u64, 80, 160, 220] {
+        let voice: Vec<f32> = []
+        for i in 0..3520 { voice.push(if i < 1920 || i >= 3200 { 0.0005f32 } else if i % period < period / 3 { 0.05f32 } else { -0.03f32 }) }
+        assert has_voice(voice, 0.003)
+        assert !has_voice(voice, 0.06)
+    }
+    // A click is a burst of noise that dies away.
+    let click: Vec<f32> = []
+    let seed: u64 = 1
+    for i in 0..3520 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        let noise = seed.to_f64() / 1073741824.0 - 1.0
+        click.push((noise * 0.3 * std.f64.exp(-(i.to_f64()) / 500.0)).to_f32())
+    }
+    assert loudest(click) > 0.1
+    assert !has_voice(click, 0.003)
+    assert !has_voice([], 0.003)
 }
 
 test "first download fits available video memory" {

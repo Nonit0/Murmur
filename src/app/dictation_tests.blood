@@ -63,10 +63,15 @@ priv fn Rig.sent(r: Rig) -> Vec<u64> needs { DictationTest } {
     runs
 }
 
+priv fn square_wave(samples: u64, peak: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..samples { out.push(if i % 40 < 20 { peak } else { -peak }) }
+    out
+}
+
 /// Two seconds of a tone at `peak`, already handed to the engine.
 priv fn Rig.dictate(mut r: Rig, peak: f32) needs { DictationTest } {
-    r.a.pcm = []
-    for i in 0..32000 { r.a.pcm.push(if i % 40 < 20 { peak } else { -peak }) }
+    r.a.pcm = square_wave(32000, peak)
     r.a.phase = .Ending
     r.a.transcribe()
 }
@@ -169,6 +174,94 @@ priv fn loss_story(root: str) needs { DictationTest } fails { std.sys.IoError } 
     r.a.focus_moved("5634a1")
     assert r.a.phase is .Idle
     assert r.a.capsule.notice == "Focus changed. Use copy-last"
+    r.close()
+}
+
+/// Lets go of the key two seconds into a dictation, with or without a pause after the last word.
+priv fn Rig.let_go(mut r: Rig, paused: bool) needs { DictationTest } {
+    r.a.pcm = square_wave(4800, 0.0005)
+    r.a.pcm.append_move(square_wave(25760, 0.1))
+    if paused { r.a.pcm.append_move(square_wave(1440, 0.0005)) }
+    r.a.phase = .Listening
+    r.a.began = now_ms() - 2000.0
+    r.a.accept()
+}
+
+priv fn early_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // The text can come before the late audio is in, or after it. One run is enough for both.
+    for before in [true, false] {
+        r.let_go(true)
+        assert r.a.phase is .Ending
+        if before { r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" }) }
+        assert r.a.phase is .Ending
+        r.a.pcm.append_move(square_wave(3520, 0.0005))
+        r.a.transcribe()
+        if !before {
+            assert r.a.phase is .Transcribing
+            r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+        }
+        assert r.sent() == [32000]
+        assert r.a.said == "Hello"
+        assert r.a.phase is .Typing
+        r.a.cancel()
+    }
+
+    // A word that is still going when the key comes up is over after 90 ms of quiet.
+    r.let_go(false)
+    assert r.sent() == []
+    r.a.pcm.append_move(square_wave(1440, 0.1))
+    r.a.start_early()
+    assert r.sent() == []
+    r.a.pcm.append_move(square_wave(1440, 0.0005))
+    r.a.start_early()
+    r.a.start_early()
+    assert r.sent() == [33440]
+    r.a.cancel()
+
+    // Without that quiet, the run waits for all of the late audio.
+    r.let_go(false)
+    r.a.pcm.append_move(square_wave(3520, 0.1))
+    r.a.start_early()
+    r.a.transcribe()
+    assert r.sent() == [34080]
+    r.a.cancel()
+
+    // A word that arrives late is worth another run, and the first text is not used.
+    r.let_go(true)
+    let first = r.a.job
+    r.a.on_speech_event(.Text { job: first, ms: 1, text: "cut" })
+    r.a.pcm.append_move(square_wave(3520, 0.05))
+    r.a.transcribe()
+    assert r.sent() == [32000, 35520]
+    r.a.on_speech_event(.Text { job: first, ms: 1, text: "cut" })
+    assert r.a.phase is .Transcribing
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "whole" })
+    assert r.a.said == "Whole"
+    r.a.cancel()
+
+    // A run that fails early does not fail the dictation.
+    for load in [true, false] {
+        r.let_go(true)
+        if load { r.a.on_speech_event(.LoadFailed { request: r.a.load_request }) } else { r.fail_run() }
+        assert r.a.phase is .Ending
+        r.a.start_early()
+        r.a.transcribe()
+        assert r.sent() == [32000, 32000]
+        r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "second" })
+        assert r.a.said == "Second"
+        r.a.cancel()
+    }
+
+    // Escape before the late audio is in leaves nothing behind.
+    r.let_go(true)
+    r.a.cancel()
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "cancelled" })
+    assert r.a.phase is .Idle
+    assert r.a.said == "Second"
     r.close()
 }
 
@@ -489,6 +582,19 @@ test "a failed dictation is kept until a retry succeeds" {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try retry_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "transcription starts at key release and late speech restarts it" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try early_story(dir.path())
                 dir.close()?
                 ran?
             }
