@@ -483,6 +483,26 @@ test "a paste presses Shift and Insert, then lets the keyboard go" {
     }
 }
 
+test "typing waits for the keymap, then sends keys in bursts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        assert s.w.type_start(Vec.filled<u32>(40, 0x61u32))
+        let sizes: Vec<u64> = []
+        let going = true
+        while going {
+            going = s.w.type_step()
+            s.watch()
+            let keyboard = made_by(s.seen, s.id_of("zwp_virtual_keyboard_manager_v1"), 0, 1)
+            let keys: u64 = 0
+            for q in s.seen { if q.id == keyboard && q.opcode == 1 { keys += 1 } }
+            sizes.push(keys)
+        }
+        assert sizes[..15] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 32, 64, 80]
+        assert sizes.len() == 27
+        s.close()
+    }
+}
+
 test "a socket that fills up keeps every byte and descriptor in order" {
     provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
         let .Some(s) = Stage.open()? else { return }

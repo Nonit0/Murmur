@@ -2,7 +2,6 @@
 
 ## 0.5 Faster, and all Blood
 
-- [ ] Type faster without losing letters.
 - [ ] Move to Blood 0.0.22.
 - [ ] Replace the Python tools with Blood.
 

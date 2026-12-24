@@ -69,6 +69,8 @@ priv const SEAT_POINTER: u32 = 1
 priv const SEAT_KEYBOARD: u32 = 2
 priv const BUTTON_LEFT: u32 = 0x110
 priv const SHIFT_MASK: u32 = 1
+/// Keys per step. Apps kept up with 32 in tests, and a smaller burst leaves time to cancel a long text.
+priv const TYPE_BURST: u64 = 16
 
 priv const PROT_READ: i32 = 1
 priv const PROT_WRITE: i32 = 2
@@ -1073,32 +1075,28 @@ priv fn Wayland.start_typist(mut w: Wayland, move t: Typist) -> bool needs { std
     !w.closed
 }
 
-/// Presses the next key. Returns false once the last one has had time to arrive.
+/// Presses the next few keys. Returns false once the last one has had time to arrive.
 pub fn Wayland.type_step(mut w: Wayland) -> bool needs { std.sys.Clock, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
     let taken = std.mem.replace(mut w.typist, .None)
     let .Some(t) = move taken else { return false }
-    let step = t.step()
-    w.typist = .Some(move t)
     // The protocol counts milliseconds in 32 bits and lets them wrap.
     let ms = (std.sys.Clock.now() / 1000000 & 0xffffffff).to_u32()
-    let going = match step {
-        .Wait => true,
-        .Keymap { map } => w.send_keymap(map),
-        .Key { code, shift, turn } => {
-            if turn { w.hold_shift(shift) }
-            w.tap(ms, code)
-            true
-        },
-        .Paste => {
-            w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, KEY_LEFT_SHIFT, 1])
-            w.hold_shift(true)
-            w.tap(ms, KEY_INSERT)
-            w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, KEY_LEFT_SHIFT, 0])
-            w.hold_shift(false)
-            true
-        },
-        .Done => false,
+    let going = true
+    for _ in 0..TYPE_BURST {
+        match t.step() {
+            .Key { code, shift, turn } => {
+                if turn { w.hold_shift(shift) }
+                w.tap(ms, code)
+                continue
+            },
+            .Wait => (),
+            .Keymap { map } => { going = w.send_keymap(map) },
+            .Paste => w.press_paste(ms),
+            .Done => { going = false },
+        }
+        break
     }
+    w.typist = .Some(move t)
     if !going || w.closed {
         w.type_stop()
         return false
@@ -1118,6 +1116,14 @@ pub fn Wayland.type_stop(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, s
 
 priv fn Wayland.hold_shift(mut w: Wayland, down: bool) {
     w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_MODIFIERS, [if down { SHIFT_MASK } else { 0 }, 0, 0, 0])
+}
+
+priv fn Wayland.press_paste(mut w: Wayland, ms: u32) {
+    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, KEY_LEFT_SHIFT, 1])
+    w.hold_shift(true)
+    w.tap(ms, KEY_INSERT)
+    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, KEY_LEFT_SHIFT, 0])
+    w.hold_shift(false)
 }
 
 priv fn Wayland.tap(mut w: Wayland, ms: u32, code: u32) {
