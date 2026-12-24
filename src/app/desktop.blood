@@ -53,6 +53,11 @@ pub fn bind_lua(key: str) -> str {
     """
 }
 
+/// The hold key next to Omarchy's own dictation keys. Omarchy already binds Right Alt, so a second bind would start twice.
+pub fn hold_lua(key: str, omarchy: bool) -> str {
+    if omarchy && key == "Alt_R" { release_hold_lua() } else { bind_lua(key) }
+}
+
 /// Escape belongs to Murmur only while it records or transcribes.
 pub fn escape_lua(on: bool) -> str {
     let off = "if murmur_escape then pcall(function() murmur_escape:remove() end) murmur_escape = nil end"

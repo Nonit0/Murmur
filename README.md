@@ -40,7 +40,7 @@ On Omarchy, select Murmur from the terminal.
 
 	omarchy default dictation murmur
 
-This enables the user service for future logins. Hold **Right Alt** to speak or press **Alt+Space** to toggle. Omarchy owns the shortcuts. Murmur leaves your standalone shortcut setting alone. Use `murmur status` to check the first download.
+This enables the user service for future logins. Hold **Right Ctrl** to speak, or pick another key under **Hold to speak** in Settings. Omarchy adds its own dictation keys, so **Right Alt** also works as a hold key and **Alt+Space** toggles. Use `murmur status` to check the first download.
 
 To switch back, select your previous backend with `omarchy default dictation` followed by its name. To remove the package and keep your models, settings, and history, run `omarchy-remove-dictation-murmur`.
 
@@ -65,7 +65,7 @@ For a standalone Hyprland build, start Murmur with your session by adding this l
 
 ## Use
 
-1. Hold Right Ctrl in standalone mode or Right Alt with the Omarchy integration. Speak.
+1. Hold Right Ctrl and speak.
 2. Release the key. Murmur inserts the text into the focused app.
 3. Press Escape or the capsule's close button to cancel.
 

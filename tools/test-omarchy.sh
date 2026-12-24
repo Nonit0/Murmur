@@ -26,7 +26,7 @@ case "$tool" in
     esac ;;
   murmur)
     case "$1" in
-      status) [[ -f $HOME/running ]] || exit 1; echo 'Ready, Parakeet, CPU, hold Right Alt' ;;
+      status) [[ -f $HOME/running ]] || exit 1; echo 'Ready, Parakeet, CPU, hold Right Ctrl' ;;
       start|toggle) [[ -f $HOME/running && -z ${FAIL_START:-} ]] ;;
     esac ;;
 esac

@@ -37,7 +37,7 @@ omarchy-restart-hyprctl
 for ((i = 0; i < 100; i++)); do
   if status=$(murmur status 2>/dev/null) && [[ $status != "Detecting hardware"* ]]; then
     echo "Murmur: $status"
-    echo "Hold Right Alt or toggle with Alt+Space. Run murmur status to check model progress."
+    echo "Alt+Space toggles. Pick the hold key in Murmur's Settings. Run murmur status to check model progress."
     exit 0
   fi
   sleep 0.05

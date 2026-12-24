@@ -31,7 +31,7 @@ for ((i=0; i<200; i++)); do
   if status=$(murmur status 2>/dev/null) && [[ $status == Ready* ]]; then break; fi
   sleep 0.1
 done
-[[ $status == 'Ready, Parakeet,'*'hold Right Alt' ]]
+[[ $status == 'Ready, Parakeet,'*'hold Right Ctrl' ]]
 omarchy-dictation start
 sleep 0.6
 [[ $(murmur status) == 'Listening,'* ]]
