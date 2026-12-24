@@ -19,10 +19,6 @@ pub struct Settings {
 @derive(std.Json, Eq)
 pub struct Entry { pub at: i64, pub text: str }
 
-/// A shortcut choice: the Hyprland key name and what the window calls it.
-@derive(Copy)
-pub struct Shortcut { pub key: view str, pub name: view str }
-
 pub struct Paths { pub config: str, pub data: str, pub runtime: str }
 
 pub fn Paths.find() -> Paths needs { std.sys.Env } {

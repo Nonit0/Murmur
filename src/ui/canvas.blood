@@ -74,11 +74,6 @@ pub fn premul(c: u32) -> u32 {
     (a << 24u32) | (r << 16u32) | (g << 8u32) | b
 }
 
-/// The same color with its alpha multiplied by `f`.
-pub fn fade(c: u32, f: f64) -> u32 {
-    (c & 0xffffff00u32) | std.f64.round((c & 255u32).to_f64() * clamp01(f)).to_u64().to_u32()
-}
-
 @inline
 @overflow(wrap)
 priv fn scale_px(s: u32, cov: u32) -> u32 {

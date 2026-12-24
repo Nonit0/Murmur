@@ -31,7 +31,6 @@ struct CharMap { at: u64 = 0, format: u64 = 0 }
 pub struct Outline { xs: Vec<i64>, ys: Vec<i64>, kinds: Vec<u8>, ends: Vec<u64>, overlap: bool, parts: u64 }
 
 priv const ON_CURVE: u8 = 1
-priv const CONIC: u8 = 0
 priv const CUBIC: u8 = 2
 priv const MAX_COMPOSITE_DEPTH: u64 = 8
 priv const MAX_COMPOSITE_PARTS: u64 = 1024

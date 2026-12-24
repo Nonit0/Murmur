@@ -24,9 +24,7 @@ priv const PW_MAX_BODY: u64 = 0xffffff
 
 pub const CHOICE_NONE: u32 = 0
 pub const CHOICE_RANGE: u32 = 1
-pub const CHOICE_STEP: u32 = 2
 pub const CHOICE_ENUM: u32 = 3
-pub const CHOICE_FLAGS: u32 = 4
 
 /// Why the PipeWire connection cannot go on.
 pub struct PwFail { pub why: str }
