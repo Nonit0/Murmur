@@ -1,6 +1,6 @@
 Package {
     name: "murmur"
-    version: "0.1.1"
+    version: "0.2.0"
     entry: "murmur.main"
     ffi: .Some { value: Ffi {
         symbols: ["sendmsg", "recvmsg", "pipe2", "fcntl", "read", "write", "close", "malloc", "free", "mmap", "munmap", "memfd_create", "ftruncate", "memcpy", "dlopen", "dlsym", "dlclose", "@indirect"]

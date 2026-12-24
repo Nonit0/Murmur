@@ -20,10 +20,10 @@ Install the build toolchain on Arch Linux.
 
 ## Install
 
-Download the Linux build from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest). It is built on Arch Linux and needs the packages above, but not Blood or Clang.
+Download the Linux build from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest). It links only `libc.so.6` and needs no extra libraries or helper tools.
 
-	tar -xzf murmur-v0.1.1-linux-x86_64.tar.gz
-	./murmur-v0.1.1-linux-x86_64/murmur
+	tar -xzf murmur-v0.2.0-linux-x86_64.tar.gz
+	./murmur-v0.2.0-linux-x86_64/murmur
 
 ## Build
 
