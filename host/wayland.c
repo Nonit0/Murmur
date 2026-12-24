@@ -81,8 +81,6 @@ static int surface_index(struct wl_surface *s) {
 	return -1;
 }
 
-// ---- buffers ----
-
 static void buffer_release(void *data, struct wl_buffer *b) {
 	(void)b;
 	((Buffer *)data)->busy = false;
@@ -168,8 +166,6 @@ int32_t murmur_present(int32_t id, const uint32_t *px, size_t len, int32_t pw, i
 	wl_display_flush(g.dpy);
 	return 1;
 }
-
-// ---- surfaces ----
 
 static void preferred_scale(void *data, struct wp_fractional_scale_v1 *f, uint32_t scale) {
 	(void)f;
@@ -326,8 +322,6 @@ void murmur_rec_close(void) {
 	wl_display_flush(g.dpy);
 }
 
-// ---- pointer ----
-
 static void apply_cursor(void) {
 	if (!g.shape_dev) return;
 	static const uint32_t shapes[] = {
@@ -397,8 +391,6 @@ static const struct wl_pointer_listener pointer_listener = {
 	.enter = p_enter, .leave = p_leave, .motion = p_motion, .button = p_button, .axis = p_axis,
 	.frame = p_frame, .axis_source = p_axis_source, .axis_stop = p_axis_stop, .axis_discrete = p_axis_discrete,
 };
-
-// ---- keyboard ----
 
 static void repeat_stop(void) {
 	struct itimerspec none = {0};
@@ -511,8 +503,6 @@ static void seat_caps(void *d, struct wl_seat *seat, uint32_t caps) {
 static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
 static const struct wl_seat_listener seat_listener = {seat_caps, seat_name};
 
-// ---- global shortcuts ----
-
 static void sc_pressed(void *d, struct hyprland_global_shortcut_v1 *s, uint32_t a, uint32_t b, uint32_t c) {
 	(void)s; (void)a; (void)b; (void)c;
 	mm_push(MM_EV_SHORTCUT, (int32_t)(intptr_t)d, 1, 0, 0);
@@ -522,8 +512,6 @@ static void sc_released(void *d, struct hyprland_global_shortcut_v1 *s, uint32_t
 	mm_push(MM_EV_SHORTCUT, (int32_t)(intptr_t)d, 0, 0, 0);
 }
 static const struct hyprland_global_shortcut_v1_listener shortcut_listener = {sc_pressed, sc_released};
-
-// ---- connection ----
 
 static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
 	(void)d;

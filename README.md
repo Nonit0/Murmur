@@ -11,7 +11,7 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 ## Requirements
 
 - Linux with Hyprland and PipeWire
-- [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer
+- [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer, to build from source
 - whisper.cpp and ggml, plus the ggml CUDA backend to use an NVIDIA GPU
 - FreeType, HarfBuzz, Fontconfig, xkbcommon, and the Wayland client library
 - `wl-clipboard` and `curl`
@@ -19,6 +19,13 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 Install the packages on Arch Linux.
 
 	sudo pacman -S clang whisper-cpp ggml-cuda freetype2 harfbuzz fontconfig libxkbcommon wayland pipewire wl-clipboard curl
+
+## Install
+
+Download the Linux build from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest). It is built on Arch Linux and needs the packages above, but not Blood or Clang.
+
+	tar -xzf murmur-v0.1.0-linux-x86_64.tar.gz
+	./murmur-v0.1.0-linux-x86_64/murmur
 
 ## Build
 
@@ -97,6 +104,10 @@ Blood runs the app: state, drawing, layout, text cleanup, settings, downloads, t
 [The visual direction](visual-direction/README.md) defines the design. Render any view to a file to compare it.
 
 	./murmur render history history.png
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you send a change.
 
 ## License
 

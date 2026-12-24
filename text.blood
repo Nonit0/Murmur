@@ -60,7 +60,7 @@ priv fn Fonts.glyph(mut f: Fonts, face: i32, size: i32, gid: i32, sub: i32) -> G
     }
     let g = Glyph { w: m[0].to_i64(), h: m[1].to_i64(), left: m[2].to_i64(), top: m[3].to_i64(), at: f.ink.len() }
     f.ink.push_bytes(f.scratch[0..n.to_u64()])
-    f.glyphs.insert(key, g.clone())
+    f.glyphs.insert(key, g)
     g
 }
 

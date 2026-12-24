@@ -145,8 +145,6 @@ pub fn App.finish(move a: App) needs { Platform } {
     if move fetch is .Some(f) { f.stop() }
 }
 
-// ---- desktop integration ----
-
 /// Applies window rules and the shortcut. Hyprland forgets both when its configuration reloads.
 pub fn App.bind(a: App) needs { Platform } {
     let .Some(dir) = a.hypr else { return }
@@ -180,8 +178,6 @@ priv fn App.status(a: App) -> str needs { Platform } {
 pub fn App.tell_tray(a: App) needs { Platform } {
     Host.tray_tip(std.bytes.of_str("Murmur · ${a.status()} · hold ${shortcut_name(a.settings.shortcut)}"))
 }
-
-// ---- models ----
 
 /// Whether the installed library can load this model.
 priv fn can_run(m: Model) -> bool needs { Host } { m.engine != ENGINE_PARAKEET || Host.speech_parakeet_ok() == 1 }
@@ -240,8 +236,6 @@ pub fn App.load_engine(mut a: App) needs { Platform } {
     a.engine_loaded = true
     a.engine_used = now_ms()
 }
-
-// ---- dictation ----
 
 /// Opens the microphone and shows the capsule. `held` means a key release ends it.
 pub fn App.listen(mut a: App, held: bool) needs { Platform } {
@@ -350,7 +344,11 @@ priv fn App.transcribe(mut a: App) needs { Platform } {
         return
     }
     // Whisper rejects clips under one second.
-    while a.pcm.len() < RATE * 11 / 10 { a.pcm.push(0.0) }
+    let shortest = RATE * 11 / 10
+    if a.pcm.len() < shortest {
+        a.pcm.reserve(shortest - a.pcm.len())
+        while a.pcm.len() < shortest { a.pcm.push(0.0) }
+    }
     a.phase = .Transcribing
     a.job = next_job(a.job)
     let prompt = prompt_for(a.settings.words)
@@ -433,8 +431,6 @@ pub fn App.forget(mut a: App) needs { Platform } {
     log("history cleared")
 }
 
-// ---- the capsule ----
-
 priv fn App.show_capsule(mut a: App) needs { Platform } {
     let now = now_ms()
     a.notice_until = 0.0
@@ -493,8 +489,6 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
         a.rec_drawn = now
     }
 }
-
-// ---- the window ----
 
 pub fn App.show_window(mut a: App) needs { Platform } {
     if a.win_open {
@@ -873,8 +867,6 @@ priv fn App.move_focus(mut a: App, forward: bool) {
     a.win.focus = stops[next]
     a.win.outline = true
 }
-
-// ---- events and time ----
 
 pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
     let x = e[3].to_f64() / 64.0

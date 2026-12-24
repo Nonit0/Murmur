@@ -87,7 +87,6 @@ pub struct Scene {
 }
 
 /// Sizes for one frame, in device pixels.
-@derive(Copy)
 priv struct Metrics {
     e: f64,
     px: f64,

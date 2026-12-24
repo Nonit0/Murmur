@@ -93,8 +93,6 @@ static const sd_bus_vtable item_vtable[] = {
 	SD_BUS_VTABLE_END,
 };
 
-// ---- com.canonical.dbusmenu ----
-
 static const char *labels[] = {NULL, "Open Murmur", "Quit"};
 
 static void menu_props(sd_bus_message *r, int id) {

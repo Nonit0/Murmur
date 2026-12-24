@@ -62,10 +62,14 @@ pub linear struct Fetch {
     said: std.bytes.Bytes
 }
 
-pub fn quiet(cmd: std.sys.Command, stdin: bool, capture: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+/// Which end of a helper program Murmur holds.
+@derive(Copy, Eq)
+pub enum Pipe { None, Feed, Read }
+
+pub fn quiet(cmd: std.sys.Command, pipe: Pipe) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-        stdin: if stdin { .Pipe } else { .Null },
-        stdout: if capture { .Capture } else { .Null },
+        stdin: if pipe is .Feed { .Pipe } else { .Null },
+        stdout: if pipe is .Read { .Capture } else { .Null },
         stderr: .Null,
         own_group: false,
         reset_sigpipe: true,
@@ -86,7 +90,7 @@ priv fn hash(part: str) -> std.sys.IoChild needs { std.sys.Process } fails { std
     let cmd = command("sha256sum", [])
     std.sys.arg(mut cmd, part)
     cmd.timeout_ns = 600 * 1000000000
-    quiet(cmd, false, true)?
+    quiet(cmd, .Read)?
 }
 
 /// Starts a download, resuming an earlier partial file.
@@ -103,7 +107,7 @@ pub fn Fetch.start(p: Paths, m: Model) -> Fetch needs { std.sys.Fs, std.sys.Proc
     std.sys.arg(mut cmd, part)
     std.sys.arg(mut cmd, m.url)
     cmd.timeout_ns = 6 * 3600 * 1000000000
-    Fetch { model: m.clone(), child: quiet(cmd, false, false)?, checking: false, said: std.bytes.Bytes.new() }
+    Fetch { model: m.clone(), child: quiet(cmd, .None)?, checking: false, said: std.bytes.Bytes.new() }
 }
 
 /// How much has arrived, from 0 to 100.
