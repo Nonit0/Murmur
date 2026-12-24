@@ -1,0 +1,300 @@
+/// WOFF2 decoding, as the W3C recommendation lays it out. The result is a plain TrueType file.
+namespace murmur
+
+@derive(Copy)
+pub enum FontError { Malformed, NoSystemFont }
+
+priv const TAG_GLYF: u64 = 0x676c7966
+priv const TAG_LOCA: u64 = 0x6c6f6361
+priv const TAG_HEAD: u64 = 0x68656164
+priv const TAG_HHEA: u64 = 0x68686561
+priv const TAG_HMTX: u64 = 0x686d7478
+priv const TAG_CFF: u64 = 0x43464620
+
+/// Table names by the index WOFF2 gives them.
+priv const WOFF2_TAGS: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+
+priv const COMPOSITE_MORE: u64 = 0x20
+priv const COMPOSITE_INSTRUCTIONS: u64 = 0x100
+
+/// Reads past the end give zero, so a damaged font draws badly instead of stopping Murmur.
+@inline
+priv fn read_u8(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+
+@inline
+priv fn read_u16(d: [u8], at: u64) -> u64 { if at + 2 <= d.len() { std.bytes.load_u16_be(d, at).to_u64() } else { 0 } }
+
+@inline
+priv fn read_i16(d: [u8], at: u64) -> i64 { if at + 2 <= d.len() { std.bytes.load_i16_be(d, at).to_i64() } else { 0 } }
+
+@inline
+priv fn read_u32(d: [u8], at: u64) -> u64 { if at + 4 <= d.len() { std.bytes.load_u32_be(d, at).to_u64() } else { 0 } }
+
+@derive(Copy)
+struct Woff2Entry { tag: u64, at: u64, len: u64, full: u64, changed: bool }
+
+/// One part of a transformed table, read from front to back.
+@derive(Copy)
+struct Stream { at: u64, end: u64 }
+
+pub fn Stream.byte(mut s: Stream, d: [u8]) -> u64 fails { FontError } {
+    if s.at >= s.end || s.at >= d.len() { fail .Malformed }
+    s.at += 1
+    d[s.at - 1].to_u64()
+}
+
+pub fn Stream.short(mut s: Stream, d: [u8]) -> u64 fails { FontError } {
+    let high = s.byte(d)?
+    (high << 8) | s.byte(d)?
+}
+
+/// The 255UInt16 encoding.
+pub fn Stream.packed(mut s: Stream, d: [u8]) -> u64 fails { FontError } {
+    let code = s.byte(d)?
+    match code {
+        253 => s.short(d)?,
+        254 => s.byte(d)? + 506,
+        255 => s.byte(d)? + 253,
+        _ => code,
+    }
+}
+
+/// The UIntBase128 encoding.
+pub fn Stream.base128(mut s: Stream, d: [u8]) -> u64 fails { FontError } {
+    let value: u64 = 0
+    for _ in 0..5 {
+        let b = s.byte(d)?
+        value = (value << 7) | (b & 127)
+        if b < 128 { return value }
+    }
+    fail .Malformed
+}
+
+pub fn Stream.take(mut s: Stream, len: u64) -> Stream fails { FontError } {
+    if s.at + len > s.end { fail .Malformed }
+    s.at += len
+    Stream { at: s.at - len, end: s.at }
+}
+
+pub fn woff2_decode(d: [u8]) -> Vec<u8> fails { FontError } {
+    if read_u32(d, 0) != 0x774f4632 || read_u32(d, 4) == 0x74746366 { fail .Malformed }
+    let head = Stream { at: 48, end: d.len() }
+    let entries: Vec<Woff2Entry> = []
+    let total: u64 = 0
+    for _ in 0..read_u16(d, 12) {
+        let flags = head.byte(d)?
+        let known = flags & 63
+        let tag = if known == 63 { (head.short(d)? << 16) | head.short(d)? } else { read_u32(std.bytes.of_str(WOFF2_TAGS), known * 4) }
+        let full = head.base128(d)?
+        let version = flags >> 6
+        let changed = if tag == TAG_GLYF || tag == TAG_LOCA { version != 3 } else { version != 0 }
+        let len = if changed { head.base128(d)? } else { full }
+        entries.push(Woff2Entry { tag, at: total, len, full, changed })
+        total += len
+    }
+    let packed = head.take(read_u32(d, 20))?
+    let body = try { brotli.decompress(d[packed.at..packed.end], total)? } catch { _ => fail .Malformed }
+    if body.len() != total { fail .Malformed }
+    build_sfnt(read_u32(d, 4), entries, body)?
+}
+
+priv fn build_sfnt(flavor: u64, entries: Vec<Woff2Entry>, body: [u8]) -> Vec<u8> fails { FontError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(flavor.to_u32())
+    out.push_u16_be(entries.len().to_u16())
+    for _ in 0..(6 + entries.len() * 16) { out.push_byte(0) }
+    let glyphs = GlyphTables { glyf: std.bytes.Bytes.new(), loca: std.bytes.Bytes.new(), lefts: [] }
+    for e in entries {
+        if e.tag == TAG_GLYF && e.changed { glyphs = rebuild_glyphs(body[e.at..e.at + e.len])? }
+    }
+    let measures: u64 = 0
+    for e in entries {
+        if e.tag == TAG_HHEA { measures = read_u16(body, e.at + 34) }
+    }
+    for i in 0..entries.len() {
+        let at = out.len()
+        let raw = body[entries[i].at..entries[i].at + entries[i].len]
+        let tag = entries[i].tag
+        if entries[i].changed && tag == TAG_GLYF {
+            out.push_bytes(glyphs.glyf)
+        } else if entries[i].changed && tag == TAG_LOCA {
+            out.push_bytes(glyphs.loca)
+        } else if entries[i].changed && tag == TAG_HMTX {
+            out.push_bytes(rebuild_measures(raw, measures, glyphs.lefts)?)
+        } else if entries[i].changed {
+            fail .Malformed
+        } else {
+            out.push_bytes(raw)
+        }
+        // The rebuilt loca always holds 32-bit offsets.
+        if tag == TAG_HEAD && !glyphs.loca.is_empty() && raw.len() >= 54 { out.put_u16_be(at + 50, 1) }
+        let row = 12 + i * 16
+        out.put_u32_be(row, tag.to_u32())
+        out.put_u32_be(row + 8, at.to_u32())
+        out.put_u32_be(row + 12, (out.len() - at).to_u32())
+        while out.len() % 4 != 0 { out.push_byte(0) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+struct GlyphTables {
+    glyf: std.bytes.Bytes
+    loca: std.bytes.Bytes
+    /// The left edge of every glyph, for a transformed hmtx.
+    lefts: Vec<u16>
+}
+
+struct GlyphStreams {
+    contours: Stream
+    points: Stream
+    flags: Stream
+    glyphs: Stream
+    composites: Stream
+    boxes: Stream
+}
+
+priv fn rebuild_glyphs(d: [u8]) -> GlyphTables fails { FontError } {
+    let count = read_u16(d, 4)
+    let rest = Stream { at: 36, end: d.len() }
+    let contours = rest.take(read_u32(d, 8))?
+    let points = rest.take(read_u32(d, 12))?
+    let flags = rest.take(read_u32(d, 16))?
+    let glyphs = rest.take(read_u32(d, 20))?
+    let composites = rest.take(read_u32(d, 24))?
+    let boxes = rest.take(read_u32(d, 28))?
+    let _ = rest.take(read_u32(d, 32))?
+    let box_bits = boxes.take(((count + 31) >> 5) * 4)?
+    let has_overlaps = read_u16(d, 2) & 1 != 0
+    let overlaps = if has_overlaps { rest.take((count + 7) >> 3)? } else { Stream { at: 0, end: 0 } }
+    let s = GlyphStreams { contours, points, flags, glyphs, composites, boxes }
+    let out = GlyphTables { glyf: std.bytes.Bytes.new(), loca: std.bytes.Bytes.new(), lefts: Vec.with_capacity(count) }
+    for i in 0..count {
+        out.loca.push_u32_be(out.glyf.len().to_u32())
+        let start = out.glyf.len()
+        let mask = 0x80u64 >> (i & 7)
+        let boxed = read_u8(d, box_bits.at + (i >> 3)) & mask != 0
+        let overlap = has_overlaps && read_u8(d, overlaps.at + (i >> 3)) & mask != 0
+        rebuild_glyph(d, mut s, boxed, overlap, mut out.glyf)?
+        out.lefts.push(if out.glyf.len() > start { read_u16(out.glyf, start + 2).to_u16() } else { 0 })
+        while out.glyf.len() % 4 != 0 { out.glyf.push_byte(0) }
+    }
+    out.loca.push_u32_be(out.glyf.len().to_u32())
+    out
+}
+
+priv fn rebuild_glyph(d: [u8], mut s: GlyphStreams, boxed: bool, overlap: bool, mut out: std.bytes.Bytes) fails { FontError } {
+    let contours = s.contours.short(d)?
+    if contours == 0 {
+        if boxed { fail .Malformed }
+        return
+    }
+    let start = out.len()
+    out.push_u16_be(contours.to_u16())
+    for _ in 0..4 { out.push_u16_be(if boxed { s.boxes.short(d)?.to_u16() } else { 0 }) }
+    if contours == 0xffff {
+        if !boxed { fail .Malformed }
+        copy_composite(d, mut s, mut out)?
+        return
+    }
+    let count: u64 = 0
+    for _ in 0..contours {
+        count += s.points.packed(d)?
+        if count == 0 || count > 0xffff { fail .Malformed }
+        out.push_u16_be((count - 1).to_u16())
+    }
+    // Hinting is never run, so instructions are dropped.
+    out.push_u16_be(0)
+    let xs: Vec<i64> = Vec.with_capacity(count)
+    let ys: Vec<i64> = Vec.with_capacity(count)
+    for i in 0..count {
+        let flag = s.flags.byte(d)?
+        let step = read_triplet(d, mut s.glyphs, flag & 127)?
+        xs.push(step.0)
+        ys.push(step.1)
+        let on: u64 = if flag < 128 { 1 } else { 0 }
+        out.push_byte((if overlap && i == 0 { on | 0x40 } else { on }).to_u8())
+    }
+    let _ = s.glyphs.packed(d)?
+    for x in xs { out.push_u16_be(x.to_u16()) }
+    for y in ys { out.push_u16_be(y.to_u16()) }
+    if !boxed { write_box(xs, ys, start, mut out) }
+}
+
+priv fn write_box(xs: Vec<i64>, ys: Vec<i64>, start: u64, mut out: std.bytes.Bytes) {
+    let (left, right) = travel(xs)
+    let (bottom, top) = travel(ys)
+    out.put_u16_be(start + 2, left.to_u16())
+    out.put_u16_be(start + 4, bottom.to_u16())
+    out.put_u16_be(start + 6, right.to_u16())
+    out.put_u16_be(start + 8, top.to_u16())
+}
+
+/// The lowest and highest position a run of steps reaches.
+priv fn travel(steps: Vec<i64>) -> (i64, i64) {
+    if steps.is_empty() { return (0, 0) }
+    let at = steps[0]
+    let low = at
+    let high = at
+    for i in 1..steps.len() {
+        at += steps[i]
+        low = std.num.min(low, at)
+        high = std.num.max(high, at)
+    }
+    (low, high)
+}
+
+priv fn copy_composite(d: [u8], mut s: GlyphStreams, mut out: std.bytes.Bytes) fails { FontError } {
+    let instructions = false
+    loop {
+        let flags = read_u16(d, s.composites.at)
+        let part = s.composites.take(4 + composite_args(flags))?
+        out.push_bytes(d[part.at..part.end])
+        if flags & COMPOSITE_INSTRUCTIONS != 0 { instructions = true }
+        if flags & COMPOSITE_MORE == 0 { break }
+    }
+    if instructions {
+        let _ = s.glyphs.packed(d)?
+        out.push_u16_be(0)
+    }
+}
+
+/// How many bytes follow the flags and glyph of one composite part.
+priv fn composite_args(flags: u64) -> u64 {
+    let place: u64 = if flags & 1 != 0 { 4 } else { 2 }
+    let scale: u64 = if flags & 0x08 != 0 { 2 } else if flags & 0x40 != 0 { 4 } else if flags & 0x80 != 0 { 8 } else { 0 }
+    place + scale
+}
+
+@inline
+priv fn signed_by(bit: u64, v: u64) -> i64 { if bit & 1 != 0 { v.to_i64() } else { -(v.to_i64()) } }
+
+priv fn read_triplet(d: [u8], mut s: Stream, flag: u64) -> (i64, i64) fails { FontError } {
+    let a = s.byte(d)?
+    if flag < 10 { return (0, signed_by(flag, ((flag & 14) << 7) + a)) }
+    if flag < 20 { return (signed_by(flag, (((flag - 10) & 14) << 7) + a), 0) }
+    if flag < 84 {
+        let k = flag - 20
+        return (signed_by(flag, 1 + (k & 0x30) + (a >> 4)), signed_by(flag >> 1, 1 + ((k & 0x0c) << 2) + (a & 15)))
+    }
+    let b = s.byte(d)?
+    if flag < 120 {
+        let k = flag - 84
+        return (signed_by(flag, 1 + ((k / 12) << 8) + a), signed_by(flag >> 1, 1 + (((k % 12) >> 2) << 8) + b))
+    }
+    let c = s.byte(d)?
+    if flag < 124 { return (signed_by(flag, (a << 4) + (b >> 4)), signed_by(flag >> 1, ((b & 15) << 8) + c)) }
+    (signed_by(flag, (a << 8) + b), signed_by(flag >> 1, (c << 8) + s.byte(d)?))
+}
+
+priv fn rebuild_measures(d: [u8], measures: u64, lefts: Vec<u16>) -> std.bytes.Bytes fails { FontError } {
+    let s = Stream { at: 0, end: d.len() }
+    let flags = s.byte(d)?
+    let advances = s.take(measures * 2)?
+    let out = std.bytes.Bytes.new()
+    for i in 0..lefts.len() {
+        if i < measures { out.push_u16_be(read_u16(d, advances.at + i * 2).to_u16()) }
+        let derived = if i < measures { flags & 1 != 0 } else { flags & 2 != 0 }
+        out.push_u16_be(if derived { lefts[i] } else { s.short(d)?.to_u16() })
+    }
+    out
+}

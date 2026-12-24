@@ -1,0 +1,564 @@
+/// Tests for the tray's D-Bus wire format and its behavior against a scripted bus.
+namespace murmur
+
+priv const TEST_BUS: str = "org.freedesktop.DBus"
+priv const TEST_ITEM: str = "org.kde.StatusNotifierItem"
+priv const TEST_MENU: str = "com.canonical.dbusmenu"
+priv const TEST_WATCHER: str = "org.kde.StatusNotifierWatcher"
+
+priv fn bus_fits(sig: str, body: [u8]) -> bool {
+    let types = std.bytes.of_str(sig)
+    let r = std.bytes.Reader.new(body)
+    let at: u64 = 0
+    while at < types.len() {
+        let .Some(next) = bus_skip(mut r, types, at, 0) else { return false }
+        at = next
+    }
+    r.remaining() == 0
+}
+
+priv fn bus_strings(values: [str]) -> Vec<u8> {
+    let w = BusWriter.new()
+    for v in values { w.put_str(v) }
+    w.finish()
+}
+
+priv fn bus_call(iface: str, member: str, sig: str, move body: Vec<u8>) -> BusMsg {
+    let path = if iface == TEST_MENU { "/StatusNotifierItem/Menu" } else { "/StatusNotifierItem" }
+    BusMsg { kind: 1, serial: 77, path, iface: iface.clone(), member: member.clone(), sender: ":1.5", sig: sig.clone(), body: move body }
+}
+
+priv fn bus_send(peer: std.os.Fd, m: BusMsg) -> bool needs { std.sys.Net } {
+    (try std.sys.Net.send(peer, m.encode())).is_ok()
+}
+
+/// Everything the tray has written, once the sign-in text is gone.
+priv fn bus_inbox(peer: std.os.Fd) -> Vec<BusMsg> needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_upto(peer, mut raw, 65536)).ok() is .Some(n) && n > 0 {}
+    let signed = std.bytes.of_str("BEGIN\r\n")
+    let at = std.bytes.find(raw, 0, raw.len(), signed)
+    if at < raw.len() { raw.consume(at + signed.len()) }
+    let found: Vec<BusMsg> = []
+    while BusMsg.decode(raw) is .Whole { msg, used } {
+        found.push(msg.clone())
+        raw.consume(used)
+    }
+    assert raw.is_empty()
+    found
+}
+
+/// Signs a tray in over `sock`, with the bus replies already waiting in the socket.
+priv fn tray_on(move sock: std.os.Fd, peer: std.os.Fd) -> Option<Tray> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let hello = BusMsg { kind: 2, serial: 1, reply_to: 1, sender: TEST_BUS, sig: "s", body: bus_strings([":1.7"]) }
+    let _ = try std.sys.Net.send(peer, std.bytes.of_str("OK 0123456789abcdef\r\n"))
+    let _ = bus_send(peer, hello)
+    Tray.open(move sock, tray_pixmap([0xff102030u32, 0x80402010u32, 0u32, 0xffffffffu32]), 2)
+}
+
+/// Sends one call and returns the tray's answer.
+priv fn bus_ask(mut t: Tray, peer: std.os.Fd, m: BusMsg) -> BusMsg needs { std.sys.Net, std.sys.Stdio } {
+    assert bus_send(peer, m)
+    let events = t.pump()
+    assert events.is_empty()
+    let got = bus_inbox(peer)
+    assert got.len() == 1
+    let reply = got.pop() ?? BusMsg { kind: 0 }
+    assert reply.reply_to == m.serial
+    assert reply.dest == m.sender
+    assert bus_fits(reply.sig, reply.body)
+    reply
+}
+
+test "D-Bus values align from the start of the body and round trip" {
+    let w = BusWriter.new()
+    w.put_byte(7u8)
+    w.put_u32(5)
+    assert w.bytes.view_of() == [7u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8]
+    w.put_str("hé")
+    w.put_sig("a{sv}")
+    let dict = w.open_array(8)
+    w.align(8)
+    w.put_str("k")
+    w.put_str_variant("o", "/a/b")
+    w.close_array(dict)
+    let empty = w.open_array(8)
+    w.close_array(empty)
+    w.align(8)
+    w.put_i32(-3)
+    w.put_bool(true)
+    let raw = w.finish()
+    assert bus_fits("yusga{sv}a(iiay)(ib)", raw)
+    assert !bus_fits("yusga{sv}a(iiay)(i)", raw)
+    let r = std.bytes.Reader.new(raw)
+    assert r.u8() == .Some(7u8)
+    assert bus_u32(mut r) == .Some(5)
+    assert bus_str(mut r) == .Some("hé")
+    assert bus_sig(mut r) == .Some("a{sv}")
+    let len = bus_u32(mut r) ?? 0
+    assert bus_align(mut r, 8).is_some()
+    let start = r.pos()
+    assert start % 8 == 0
+    assert bus_str(mut r) == .Some("k")
+    assert bus_sig(mut r) == .Some("o")
+    assert bus_str(mut r) == .Some("/a/b")
+    assert r.pos() - start == len.to_u64()
+    assert bus_u32(mut r) == .Some(0)
+    assert bus_align(mut r, 8).is_some()
+    assert bus_i32(mut r) == .Some(-3)
+    assert bus_u32(mut r) == .Some(1)
+    assert r.remaining() == 0
+}
+
+test "broken signatures and values are refused" {
+    for sig in ["", "a", "(", "()", "(i", "{s", "z", "a()"] {
+        assert bus_type_end(std.bytes.of_str(sig), 0, 0).is_none()
+    }
+    assert bus_type_end(std.bytes.of_str("a(ia{sv}av)u"), 0, 0) == .Some(11)
+    let deep = ""
+    for _ in 0..200 { deep.push("a") }
+    deep.push("i")
+    assert bus_type_end(std.bytes.of_str(deep), 0, 0).is_none()
+    assert !bus_fits("s", [9u8, 0u8, 0u8, 0u8, 'h', 'i', 0u8])
+    assert !bus_fits("s", [2u8, 0u8, 0u8, 0u8, 'h', 'i', 1u8])
+    assert !bus_fits("s", [1u8, 0u8, 0u8, 0u8, 0xffu8, 0u8])
+    assert !bus_fits("ai", [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+}
+
+test "messages encode known bytes, wait for the rest, and refuse nonsense" {
+    let m = BusMsg { kind: 1, serial: 2, path: "/a", member: "Go", sig: "s", body: bus_strings(["x"]) }
+    let raw = m.encode()
+    assert raw[..16] == b"l\x01\x00\x01\x06\x00\x00\x00\x02\x00\x00\x00\x27\x00\x00\x00"[..]
+    assert raw[16..28] == b"\x01\x01o\x00\x02\x00\x00\x00/a\x00\x00"[..]
+    assert raw.len() == 62
+    for n in 0..raw.len() { assert BusMsg.decode(raw[..n]) is .Partial }
+    raw.push(9u8)
+    let .Whole { msg, used } = BusMsg.decode(raw) else {
+        assert false
+        return
+    }
+    assert used == 62
+    assert msg.path == "/a" && msg.member == "Go" && msg.iface.is_empty() && msg.serial == 2
+    assert msg.sig == "s" && bus_fits("s", msg.body)
+    let big = raw.clone()
+    big[0] = 'B'
+    assert BusMsg.decode(big) is .Malformed
+    let huge = raw.clone()
+    huge[7] = 0xffu8
+    assert BusMsg.decode(huge) is .Malformed
+    let mistyped = raw.clone()
+    mistyped[18] = 's'
+    assert BusMsg.decode(mistyped) is .Malformed
+    let unknown = raw.clone()
+    unknown[16] = 42u8
+    assert BusMsg.decode(unknown) is .Whole { msg, .. } && msg.path.is_empty() && msg.member == "Go"
+}
+
+test "sign-in speaks EXTERNAL and reads the verdict" {
+    assert sasl_request(1000) == "\u{0}AUTH EXTERNAL 31303030\r\n"
+    assert sasl_reply(std.bytes.of_str("OK 12")) == .Waiting
+    assert sasl_reply(std.bytes.of_str("OK 1234\r\nrest")) == .Accepted { used: 9 }
+    assert sasl_reply(std.bytes.of_str("REJECTED EXTERNAL\r\n")) == .Rejected
+    assert sasl_reply(std.bytes.of_str("\r\n")) == .Rejected
+    assert sasl_reply(Vec.filled<u8>(20000, 'O')) == .Rejected
+}
+
+test "bus addresses list path and abstract sockets in order" {
+    let got = bus_addresses("tcp:host=x;unix:abstract=/tmp/dbus%2dA,guid=12;unix:guid=9,path=/run/user/1000/bus")
+    assert got == [BusAddress.Abstract { name: "/tmp/dbus-A" }, BusAddress.Path { path: "/run/user/1000/bus" }]
+    assert bus_addresses("").is_empty()
+    assert bus_addresses("unix:runtime=yes").is_empty()
+}
+
+test "an abstract socket accepts the connection" {
+    provide { std.sys.Host, std.os.Libc } {
+        let name = "murmur-test-${std.sys.Process.pid()}"
+        let .Some(addr) = abstract_addr(name) else {
+            assert false
+            return
+        }
+        let early = connect_abstract(name)
+        let refused = early.is_none()
+        if move early is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+        assert refused
+        let raw = std.os.Libc.socket(1, 1, 0)?
+        let listener = std.os.from_raw(raw)
+        let bound = (try std.os.Libc.bind(raw, addr, (name.len() + 3).to_u32())).is_ok() && (try std.os.Libc.listen(raw, 1)).is_ok()
+        let joined = connect_abstract(name)
+        let ok = joined.is_some()
+        if move joined is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.close(move listener) ?? ()
+        assert bound
+        assert ok
+        assert abstract_addr("x".repeat(108)).is_none()
+    }
+}
+
+test "icon pixels become straight alpha in network byte order" {
+    assert tray_pixmap([0xff102030u32, 0x80402010u32, 0u32, 0x10ffffffu32]) == [255u8, 16u8, 32u8, 48u8, 128u8, 127u8, 63u8, 31u8, 0u8, 0u8, 0u8, 0u8, 16u8, 255u8, 255u8, 255u8]
+}
+
+test "the tray signs in, registers, and answers a tray host" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let opened = tray_on(move sock, peer)
+        let ok = opened.is_some()
+        if move opened is .Some(t) {
+            let raw = std.bytes.Bytes.new()
+            let _ = try std.sys.Net.recv_upto(peer, mut raw, 65536)
+            let uid = std.os.current_euid() ?? 0
+            let hail = std.bytes.of_str("${sasl_request(uid)}BEGIN\r\n")
+            assert raw.view_of()[..hail.len()] == hail[..]
+            assert BusMsg.decode(raw.view_of()[hail.len()..]) is .Whole { msg, .. } && msg.member == "Hello" && msg.serial == 1
+
+            t.announce()
+            let sent = bus_inbox(peer)
+            assert sent.len() == 3
+            let name = "org.kde.StatusNotifierItem-${std.sys.Process.pid()}-1"
+            assert sent[0].member == "RequestName" && sent[0].sig == "su" && bus_fits("su", sent[0].body)
+            assert sent[1].member == "AddMatch"
+            assert sent[2].member == "RegisterStatusNotifierItem" && sent[2].dest == TEST_WATCHER
+            assert sent[2].body == bus_strings([name])
+
+            let props = "org.freedesktop.DBus.Properties"
+            let all = bus_ask(mut t, peer, bus_call(props, "GetAll", "s", bus_strings([TEST_ITEM])))
+            assert all.kind == 2 && all.sig == "a{sv}"
+            let icon = bus_ask(mut t, peer, bus_call(props, "Get", "ss", bus_strings([TEST_ITEM, "IconPixmap"])))
+            let r = std.bytes.Reader.new(icon.body)
+            assert bus_sig(mut r) == .Some("a(iiay)")
+            assert bus_u32(mut r) == .Some(28)
+            assert bus_align(mut r, 8).is_some()
+            assert bus_i32(mut r) == .Some(2) && bus_i32(mut r) == .Some(2) && bus_u32(mut r) == .Some(16)
+            assert r.take(8) is .Some(px) && px == [255u8, 16u8, 32u8, 48u8, 128u8, 127u8, 63u8, 31u8]
+
+            t.set_tip("Murmur · Listening")
+            let signals = bus_inbox(peer)
+            assert signals.len() == 1
+            assert signals[0].kind == 4 && signals[0].member == "NewToolTip" && signals[0].path == "/StatusNotifierItem" && signals[0].iface == TEST_ITEM
+            let tip = bus_ask(mut t, peer, bus_call(props, "Get", "ss", bus_strings([TEST_ITEM, "ToolTip"])))
+            let q = std.bytes.Reader.new(tip.body)
+            assert bus_sig(mut q) == .Some("(sa(iiay)ss)")
+            assert bus_align(mut q, 8).is_some()
+            assert bus_str(mut q) == .Some("") && bus_u32(mut q) == .Some(0) && bus_align(mut q, 8).is_some()
+            assert bus_str(mut q) == .Some("Murmur") && bus_str(mut q) == .Some("Murmur · Listening")
+
+            let missing = bus_ask(mut t, peer, bus_call(props, "Get", "ss", bus_strings([TEST_ITEM, "Nope"])))
+            assert missing.kind == 3 && missing.error == "org.freedesktop.DBus.Error.UnknownProperty"
+            let stranger = bus_ask(mut t, peer, bus_call(props, "GetAll", "s", bus_strings(["a.b"])))
+            assert stranger.error == "org.freedesktop.DBus.Error.UnknownInterface"
+            let unknown = bus_ask(mut t, peer, bus_call(TEST_ITEM, "Dance", "", []))
+            assert unknown.error == "org.freedesktop.DBus.Error.UnknownMethod"
+            let wrong = bus_ask(mut t, peer, bus_call(TEST_ITEM, "Activate", "s", bus_strings(["x"])))
+            assert wrong.error == "org.freedesktop.DBus.Error.InvalidArgs"
+            let short = bus_ask(mut t, peer, bus_call(props, "GetAll", "s", [9u8]))
+            assert short.error == "org.freedesktop.DBus.Error.InvalidArgs"
+            let described = bus_ask(mut t, peer, bus_call("org.freedesktop.DBus.Introspectable", "Introspect", "", []))
+            let x = std.bytes.Reader.new(described.body)
+            assert (bus_str(mut x) ?? "").contains("NewToolTip")
+            t.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+priv fn menu_body(parent: i32, depth: i32) -> Vec<u8> {
+    let w = BusWriter.new()
+    w.put_i32(parent)
+    w.put_i32(depth)
+    let names = w.open_array(4)
+    w.close_array(names)
+    w.finish()
+}
+
+priv fn menu_event(id: i32, what: str) -> Vec<u8> {
+    let w = BusWriter.new()
+    w.put_i32(id)
+    w.put_str(what)
+    w.put_str_variant("s", "")
+    w.put_u32(0)
+    w.finish()
+}
+
+/// Reads a menu node's id and its only property, and leaves the reader at the children.
+priv fn menu_node(mut r: std.bytes.Reader) -> Option<(i32, str, str)> {
+    bus_align(mut r, 8)?
+    let id = bus_i32(mut r)?
+    bus_u32(mut r)?
+    bus_align(mut r, 8)?
+    let key = bus_str(mut r)?
+    if bus_sig(mut r)? != "s" { return .None }
+    .Some((id, key, bus_str(mut r)?))
+}
+
+test "the menu lists, describes, and reports its two items" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let opened = tray_on(move sock, peer)
+        let ok = opened.is_some()
+        if move opened is .Some(t) {
+            let _ = bus_inbox(peer)
+            let layout = bus_ask(mut t, peer, bus_call(TEST_MENU, "GetLayout", "iias", menu_body(0, -1)))
+            assert layout.sig == "u(ia{sv}av)"
+            let r = std.bytes.Reader.new(layout.body)
+            assert bus_u32(mut r) == .Some(1)
+            assert menu_node(mut r) == .Some((0, "children-display", "submenu"))
+            assert bus_u32(mut r).is_some()
+            assert bus_sig(mut r) == .Some("(ia{sv}av)")
+            assert menu_node(mut r) == .Some((1, "label", "Open Murmur"))
+            assert bus_u32(mut r) == .Some(0)
+            assert bus_sig(mut r) == .Some("(ia{sv}av)")
+            assert menu_node(mut r) == .Some((2, "label", "Quit"))
+            assert bus_u32(mut r) == .Some(0)
+            assert r.remaining() == 0
+
+            let flat = bus_ask(mut t, peer, bus_call(TEST_MENU, "GetLayout", "iias", menu_body(0, 0)))
+            let f = std.bytes.Reader.new(flat.body)
+            assert bus_u32(mut f) == .Some(1) && menu_node(mut f) == .Some((0, "children-display", "submenu")) && bus_u32(mut f) == .Some(0)
+            let leaf = bus_ask(mut t, peer, bus_call(TEST_MENU, "GetLayout", "iias", menu_body(2, -1)))
+            let l = std.bytes.Reader.new(leaf.body)
+            assert bus_u32(mut l) == .Some(1) && menu_node(mut l) == .Some((2, "label", "Quit")) && bus_u32(mut l) == .Some(0)
+
+            let none = BusWriter.new()
+            let ids = none.open_array(4)
+            none.close_array(ids)
+            let names = none.open_array(4)
+            none.close_array(names)
+            let group = bus_ask(mut t, peer, bus_call(TEST_MENU, "GetGroupProperties", "aias", none.finish()))
+            assert group.sig == "a(ia{sv})"
+            let label = bus_ask(mut t, peer, bus_call(TEST_MENU, "GetProperty", "is", menu_event(1, "label")[..14].to_vec()))
+            assert label.sig == "v" && label.body.view_of()[label.body.len() - 12..] == std.bytes.of_str("Open Murmur\u{0}")[..]
+            let one = BusWriter.new()
+            one.put_i32(0)
+            let about = bus_ask(mut t, peer, bus_call(TEST_MENU, "AboutToShow", "i", one.finish()))
+            assert about.sig == "b" && about.body == [0u8, 0u8, 0u8, 0u8]
+
+            let props = bus_call("org.freedesktop.DBus.Properties", "GetAll", "s", bus_strings([TEST_MENU]))
+            props.path = "/StatusNotifierItem/Menu"
+            assert bus_ask(mut t, peer, props).sig == "a{sv}"
+            let version = bus_call("org.freedesktop.DBus.Properties", "Get", "ss", bus_strings([TEST_MENU, "Version"]))
+            version.path = "/StatusNotifierItem/Menu"
+            assert bus_ask(mut t, peer, version).body == [1u8, 'u', 0u8, 0u8, 3u8, 0u8, 0u8, 0u8]
+            t.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+test "clicks become tray events in order, and only real clicks count" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let opened = tray_on(move sock, peer)
+        let ok = opened.is_some()
+        if move opened is .Some(t) {
+            let _ = bus_inbox(peer)
+            let point = menu_body(4, 5)[..8].to_vec()
+            assert bus_send(peer, bus_call(TEST_ITEM, "Activate", "ii", point.clone()))
+            assert bus_send(peer, bus_call(TEST_ITEM, "SecondaryActivate", "ii", point.clone()))
+            assert bus_send(peer, bus_call(TEST_ITEM, "ContextMenu", "ii", point.clone()))
+            assert bus_send(peer, bus_call(TEST_ITEM, "Scroll", "is", menu_event(120, "vertical")[..17].to_vec()))
+            assert bus_send(peer, bus_call(TEST_MENU, "Event", "isvu", menu_event(1, "hovered")))
+            assert bus_send(peer, bus_call(TEST_MENU, "Event", "isvu", menu_event(0, "clicked")))
+            assert bus_send(peer, bus_call(TEST_MENU, "Event", "isvu", menu_event(1, "clicked")))
+            let silent = bus_call(TEST_MENU, "Event", "isvu", menu_event(2, "clicked"))
+            silent.flags = 1u8
+            assert bus_send(peer, silent)
+            assert t.pump() == [TRAY_ACTIVATE, TRAY_ACTIVATE, TRAY_OPEN, TRAY_QUIT]
+            assert t.pump().is_empty()
+            let replies = bus_inbox(peer)
+            assert replies.len() == 7
+            for m in replies { assert m.kind == 2 && m.body.is_empty() }
+
+            let split = bus_call(TEST_ITEM, "Activate", "ii", point.clone()).encode()
+            assert (try std.sys.Net.send(peer, split[..30])).is_ok()
+            assert t.pump().is_empty()
+            assert (try std.sys.Net.send(peer, split[30..])).is_ok()
+            assert t.pump() == [TRAY_ACTIVATE]
+            t.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+test "the tray registers again only when the bus says a tray host appeared" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let opened = tray_on(move sock, peer)
+        let ok = opened.is_some()
+        if move opened is .Some(t) {
+            let _ = bus_inbox(peer)
+            let owner = BusMsg { kind: 4, serial: 9, path: "/org/freedesktop/DBus", iface: TEST_BUS, member: "NameOwnerChanged", sender: TEST_BUS, sig: "sss", body: bus_strings([TEST_WATCHER, "", ":1.9"]) }
+            let gone = owner.clone()
+            gone.body = bus_strings([TEST_WATCHER, ":1.9", ""])
+            let other = owner.clone()
+            other.body = bus_strings(["org.example.Other", "", ":1.9"])
+            let forged = owner.clone()
+            forged.sender = ":1.66"
+            for m in [gone, other, forged] {
+                assert bus_send(peer, m)
+                assert t.pump().is_empty()
+                assert bus_inbox(peer).is_empty()
+            }
+            assert bus_send(peer, owner)
+            assert t.pump().is_empty()
+            let sent = bus_inbox(peer)
+            assert sent.len() == 1 && sent[0].member == "RegisterStatusNotifierItem"
+            t.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+priv fn motion_answer(reply_to: u32, kind: u8, value: u32) -> BusMsg {
+    let w = BusWriter.new()
+    w.put_sig("u")
+    w.put_u32(value)
+    BusMsg { kind, serial: 50, reply_to, sender: ":1.3", sig: "v", body: w.finish() }
+}
+
+test "reduced motion reads the portal, keeps clicks that arrive meanwhile, and gives up after 300 ms" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let opened = tray_on(move sock, peer)
+        let ok = opened.is_some()
+        if move opened is .Some(t) {
+            let _ = bus_inbox(peer)
+            assert bus_send(peer, bus_call(TEST_MENU, "Event", "isvu", menu_event(1, "clicked")))
+            assert bus_send(peer, motion_answer(2, 2u8, 1))
+            assert t.reduced_motion()
+            let sent = bus_inbox(peer)
+            assert sent[0].member == "ReadOne" && sent[0].dest == "org.freedesktop.portal.Desktop"
+            assert sent[0].body == bus_strings(["org.freedesktop.appearance", "reduced-motion"])
+            assert t.pump() == [TRAY_OPEN]
+
+            let next = t.serial + 1
+            assert bus_send(peer, motion_answer(next, 2u8, 0))
+            assert !t.reduced_motion()
+            assert bus_send(peer, BusMsg { kind: 3, serial: 51, reply_to: next + 1, error: "org.freedesktop.portal.Error.NotFound", sender: ":1.3" })
+            assert !t.reduced_motion()
+
+            let before = std.sys.Clock.now()
+            assert !t.reduced_motion()
+            let waited = (std.sys.Clock.now() - before) / 1000000
+            assert waited >= 290 && waited < 1000
+            assert t.is_open()
+            t.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+test "a bus that stops reading never blocks the tray, and every signal arrives later" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let opened = tray_on(move sock, peer)
+        let ok = opened.is_some()
+        if move opened is .Some(t) {
+            let _ = bus_inbox(peer)
+            let count: u64 = 0
+            while !t.has_pending_writes() && count < 100000 {
+                t.set_tip("tip $count")
+                count += 1
+            }
+            assert t.has_pending_writes() && t.is_open()
+            let before = std.sys.Clock.now()
+            for _ in 0..100 { t.set_tip("late") }
+            assert t.pump().is_empty()
+            assert (std.sys.Clock.now() - before) / 1000000 < 500
+            let raw = std.bytes.Bytes.new()
+            for _ in 0..10000 {
+                let _ = try std.sys.Net.recv_upto(peer, mut raw, 65536)
+                assert t.pump().is_empty()
+                if !t.has_pending_writes() { break }
+            }
+            assert !t.has_pending_writes()
+            while (try std.sys.Net.recv_upto(peer, mut raw, 65536)).ok() is .Some(n) && n > 0 {}
+            let seen: u64 = 0
+            let at: u64 = 0
+            while BusMsg.decode(raw.view_of()[at..]) is .Whole { msg, used } {
+                assert msg.member == "NewToolTip"
+                seen += 1
+                at += used
+            }
+            assert at == raw.len() && seen == count + 100
+            t.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+test "a vanished or garbled bus closes the tray without a trap" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let opened = tray_on(move sock, peer)
+        let ok = opened.is_some()
+        let _ = bus_send(peer, bus_call(TEST_MENU, "Event", "isvu", menu_event(2, "clicked")))
+        std.sys.Net.close(move peer) ?? ()
+        if move opened is .Some(t) {
+            assert t.pump() == [TRAY_QUIT]
+            assert !t.is_open()
+            t.set_tip("nobody listens")
+            assert !t.has_pending_writes()
+            assert !t.reduced_motion()
+            assert t.pump().is_empty()
+            t.close()
+        }
+        assert ok
+
+        let (sock2, peer2) = std.sys.Unix.pair_nonblocking()?
+        let garbled = tray_on(move sock2, peer2)
+        let ok2 = garbled.is_some()
+        let _ = try std.sys.Net.send(peer2, std.bytes.of_str("this is not a D-Bus message"))
+        if move garbled is .Some(t) {
+            assert t.pump().is_empty()
+            assert !t.is_open()
+            t.close()
+        }
+        std.sys.Net.close(move peer2) ?? ()
+        assert ok2
+    }
+}
+
+test "a bus that rejects the sign-in gives no tray" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let _ = try std.sys.Net.send(peer, std.bytes.of_str("REJECTED EXTERNAL\r\n"))
+        let opened = Tray.open(move sock, [], 0)
+        let refused = opened.is_none()
+        if move opened is .Some(t) { t.close() }
+        std.sys.Net.close(move peer) ?? ()
+        assert refused
+    }
+}
+
+test "an icon with missing pixels gives no tray" {
+    provide { std.sys.Host, std.os.Libc } {
+        let opened = Tray.start([0u32], 2)
+        let refused = opened.is_none()
+        if move opened is .Some(t) { t.close() }
+        assert refused
+    }
+}
+
+test "the real session bus signs the tray in and answers for reduced motion" {
+    provide { std.sys.Host, std.os.Libc } {
+        let opened = Tray.connect([], 0)
+        let healthy = if move opened is .Some(t) {
+            let before = std.sys.Clock.now()
+            let still = t.reduced_motion()
+            log("live session bus: reduced motion is $still after ${(std.sys.Clock.now() - before) / 1000} us")
+            let quiet = t.pump().is_empty() && t.is_open()
+            t.close()
+            quiet
+        } else {
+            log("no live session bus to test against")
+            true
+        }
+        assert healthy
+    }
+}

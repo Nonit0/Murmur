@@ -1,0 +1,87 @@
+/// Converts microphone audio from PipeWire's rate to the 16 kHz the speech engines expect.
+namespace murmur
+
+pub const SPEECH_RATE: u32 = 16000
+
+/// Filter length on each side, in periods of the lower of the two rates.
+priv const SINC_SPAN: f64 = 16.0
+/// Where the filter starts to cut, as a share of the lower rate's limit.
+priv const SINC_CUTOFF: f64 = 0.92
+
+/// A windowed sinc filter for each position an output sample can take between two input samples.
+pub struct Resampler {
+    pub rate: u32
+    /// `up` output samples cover `down` input samples.
+    up: u64
+    down: u64
+    taps: u64
+    filters: Vec<f32>
+    /// Input the next output sample still needs.
+    held: Vec<f32>
+    phase: u64
+}
+
+pub fn Resampler.new(rate: u32) -> Resampler requires rate > 0 {
+    let from = rate.to_u64()
+    let to = SPEECH_RATE.to_u64()
+    let shared = common_divisor(from, to)
+    let up = to / shared
+    let down = from / shared
+    let held: Vec<f32> = []
+    if from == to { return Resampler { rate, up, down, taps: 0, filters: [], held: move held, phase: 0 } }
+    let step = std.f64.min(1.0, to.to_f64() / from.to_f64())
+    let half = std.f64.ceil(SINC_SPAN / step).to_u64()
+    let taps = half * 2
+    let filters: Vec<f32> = []
+    filters.reserve(up * taps)
+    for p in 0..up { push_filter(mut filters, taps, p.to_f64() / up.to_f64(), step * SINC_CUTOFF) }
+    for _ in 0..half - 1 { held.push(0.0f32) }
+    Resampler { rate, up, down, taps, filters: move filters, held: move held, phase: 0 }
+}
+
+priv fn common_divisor(a: u64, b: u64) -> u64 { if b == 0 { a } else { common_divisor(b, a % b) } }
+
+/// One filter that reads the signal `offset` of a sample past its center tap. Its weights add up to 1.
+priv fn push_filter(mut filters: Vec<f32>, taps: u64, offset: f64, cutoff: f64) {
+    let half = (taps / 2).to_f64()
+    let weights: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..taps {
+        let x = i.to_f64() - (half - 1.0) - offset
+        let w = sinc(x * cutoff) * blackman(x / half)
+        weights.push(w)
+        sum += w
+    }
+    for w in weights { filters.push((w / sum).to_f32()) }
+}
+
+priv fn sinc(x: f64) -> f64 {
+    let a = x * std.f64.PI
+    if std.f64.abs(a) < 0.000000001 { 1.0 } else { std.f64.sin(a) / a }
+}
+
+/// Blackman window over -1 to 1.
+priv fn blackman(x: f64) -> f64 {
+    if std.f64.abs(x) >= 1.0 { return 0.0 }
+    0.42 + 0.5 * std.f64.cos(std.f64.PI * x) + 0.08 * std.f64.cos(2.0 * std.f64.PI * x)
+}
+
+/// Appends the 16 kHz samples that `input` completes to `out`.
+pub fn Resampler.push(mut r: Resampler, input: [f32], mut out: Vec<f32>) {
+    if r.taps == 0 {
+        for s in input { out.push(s) }
+        return
+    }
+    for s in input { r.held.push(s) }
+    let at: u64 = 0
+    while at + r.taps <= r.held.len() {
+        let filter = r.phase * r.taps
+        let sum = 0.0f32
+        for i in 0..r.taps { sum += r.filters[filter + i] * r.held[at + i] }
+        out.push(sum)
+        r.phase += r.down
+        at += r.phase / r.up
+        r.phase %= r.up
+    }
+    r.held.drop_front(at)
+}

@@ -67,7 +67,7 @@ pub fn clock_text(ms: f64) -> str {
 }
 
 /// Draws one frame. `shown` runs from 0 to 1 as the capsule fades in, `risen` as it moves up.
-pub fn draw_recorder(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, shown: f64, risen: f64) needs { Host } {
+pub fn draw_recorder(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, shown: f64, risen: f64) needs { FontHost } {
     let w = std.f64.round(REC_W.to_f64() * scale).to_i64()
     let h = std.f64.round(REC_H.to_f64() * scale).to_i64()
     let drop = std.f64.round((1.0 - risen) * PILL_H * 0.3 * scale)
@@ -87,7 +87,7 @@ pub fn draw_recorder(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, shown: f
     c.fade_all(shown)
 }
 
-priv fn draw_notice(mut k: Kit, mut c: Canvas, text: str, scale: f64, drop: f64) needs { Host } {
+priv fn draw_notice(mut k: Kit, mut c: Canvas, text: str, scale: f64, drop: f64) needs { FontHost } {
     let e = REC_EM * scale
     let t = Type { face: FACE_MONO, size: e }
     let px = std.f64.max(1.0, std.f64.round(scale))
@@ -128,7 +128,7 @@ priv fn draw_plate(w: i64, h: i64, scale: f64) -> Canvas {
     c
 }
 
-priv fn draw_pill(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, drop: f64) needs { Host } {
+priv fn draw_pill(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, drop: f64) needs { FontHost } {
     let e = REC_EM * scale
     let p = scaled(pill_rect(), scale, drop)
     let (b0, b1) = buttons()

@@ -1,0 +1,80 @@
+/// Runs a real model. Set `MURMUR_TEST_PARAKEET` to a Parakeet file, `MURMUR_TEST_PCM` to raw 16 kHz mono f32 speech,
+/// `MURMUR_TEST_WORD` to a word in it, and `MURMUR_TEST_GPU` to a PCI address. Without them this test only checks
+/// a missing file. Add `--release`, because the processor needs optimized code to finish in time.
+namespace murmur
+
+priv struct ParakeetLive { model: str, pcm: Vec<f32>, word: str, gpu: str }
+
+priv fn pk_live() -> Option<ParakeetLive> needs { std.sys.Env, std.sys.Fs } {
+    let model = std.sys.Env.var("MURMUR_TEST_PARAKEET")?
+    let raw = std.sys.Fs.read(std.sys.Env.var("MURMUR_TEST_PCM")?) ?? []
+    let pcm = Vec.filled<f32>(raw.len() / 4, 0.0f32)
+    pk_dequantize(.F32, raw, mut pcm)
+    .Some(ParakeetLive { model: move model, pcm: move pcm, word: std.sys.Env.var("MURMUR_TEST_WORD")?, gpu: std.sys.Env.var("MURMUR_TEST_GPU")? })
+}
+
+/// The clip `times` times over.
+priv fn pk_repeat(pcm: [f32], times: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(pcm.len() * times)
+    for _ in 0..times { for v in pcm { out.push(v) } }
+    out
+}
+
+/// Starts a run, asks it to stop after `delay` milliseconds, and returns how it ended.
+priv fn pk_interrupt(mut m: ParakeetModel, pcm: [f32], delay: i64) -> Result<str, str> needs { ParakeetHost, std.sys.Clock } {
+    let abort = std.sync.Atomic.new(false)
+    scope {
+        let timer = fork {
+            std.sys.Clock.sleep(std.time.millis(delay))
+            abort.store(true, .Release)
+        }
+        let said = m.transcribe(pcm, abort)
+        std.tasks.Task.join_ok(move timer)
+        said
+    }
+}
+
+/// Why a model does not load, or an empty string when it does.
+priv fn pk_load_complaint(path: str, place: str) -> str needs { ParakeetHost, std.sys.Fs } {
+    match move ParakeetModel.load(path, place) {
+        .Ok(m) => {
+            m.close()
+            ""
+        },
+        .Err(why) => why,
+    }
+}
+
+/// Loads the model on `place`, puts it through its paces and returns what it heard.
+priv fn pk_check_backend(live: ParakeetLive, place: str, note: str) -> str needs { ParakeetHost, std.sys.Clock, std.sys.Fs, std.test.Asserts } {
+    match move ParakeetModel.load(live.model, place) {
+        .Ok(m) => {
+            assert m.device_note() == note
+            assert (m.device_index() >= 0) == (place == live.gpu)
+            let go = std.sync.Atomic.new(false)
+            let first = m.transcribe(live.pcm, go).unwrap_or("")
+            assert first.contains(live.word)
+            assert m.transcribe([], go) == .Ok("")
+            assert m.transcribe(Vec.filled<f32>(16000, 0.0f32), go) == .Ok("")
+            assert m.transcribe(live.pcm, std.sync.Atomic.new(true)) == .Err("cancelled")
+            assert pk_interrupt(mut m, pk_repeat(live.pcm, 8), 100) == .Err("cancelled")
+            assert m.transcribe(live.pcm, go) == .Ok(first.clone())
+            m.close()
+            first
+        },
+        .Err(why) => {
+            assert why == ""
+            ""
+        },
+    }
+}
+
+test "live parakeet hears the same words on the card and on the processor" {
+    provide { std.Unsafe } { provide { ParakeetCudaOs, std.sys.Host, std.tasks.PoolTasks } {
+        for place in ["cpu", "auto"] { assert pk_load_complaint("/nonexistent/model.bin", place).starts_with("cannot open /nonexistent/model.bin") }
+        let .Some(live) = pk_live() else { return }
+        let heard = pk_check_backend(live, live.gpu, "")
+        assert heard == pk_check_backend(live, "cpu", "")
+        assert heard == pk_check_backend(live, "ffff:ff:00.0", "no card matches ffff:ff:00.0")
+    } }
+}

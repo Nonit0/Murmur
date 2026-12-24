@@ -36,8 +36,8 @@ pub fn write_png(path: str, c: Canvas) needs { std.sys.Fs } fails { image.Error,
     std.sys.Fs.write(path, image.png_encode(img)?)?
 }
 
-pub fn render(job: RenderJob) needs { Host, std.sys.Fs } fails { image.Error, std.sys.IoError } {
-    let k = Kit { fonts: Fonts.new(), art: Art.load()? }
+pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error, std.sys.IoError } {
+    let k = Kit { fonts: Fonts.new()?, art: Art.load()? }
     let s = Scene {
         status: "Ready",
         model: "Whisper large-v3",

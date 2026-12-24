@@ -1,0 +1,668 @@
+/// Runs Whisper on an NVIDIA card through the driver library, which loads at run time.
+namespace murmur
+
+pub shareable extern service CudaOs {
+    fn open(name: std.ffi.CStr, flags: i32) -> std.ffi.MutPtr<u8> = "dlopen"
+    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> std.ffi.MutPtr<u8> = "dlsym"
+    fn close(handle: std.ffi.MutPtr<u8>) -> i32 = "dlclose"
+    @indirect fn call(fp: u64) -> i32
+    @indirect fn call_one(fp: u64, a: u64) -> i32
+    @indirect fn call_two(fp: u64, a: u64, b: u64) -> i32
+    @indirect fn call_three(fp: u64, a: u64, b: u64, c: u64) -> i32
+    @indirect fn read_number(fp: u64, @ptr mut out: [i32]) -> i32
+    @indirect fn read_number_of(fp: u64, @ptr mut out: [i32], a: u64) -> i32
+    @indirect fn read_attribute(fp: u64, @ptr mut out: [i32], attribute: u64, device: u64) -> i32
+    @indirect fn read_word_of(fp: u64, @ptr mut out: [u64], a: u64) -> i32
+    @indirect fn read_memory(fp: u64, @ptr mut free: [u64], @ptr mut total: [u64]) -> i32
+    @indirect fn read_text(fp: u64, @ptr mut out: [u8], cap: u64, device: u64) -> i32
+    @indirect fn upload(fp: u64, to: u64, @ptr from: [u8], len: u64) -> i32
+    @indirect fn download(fp: u64, @ptr mut to: [f32], from: u64, len: u64) -> i32
+    @indirect fn load_module(fp: u64, @ptr mut out: [u64], @ptr source: [u8], count: u64, keys: u64, values: u64) -> i32
+    @indirect fn find_kernel(fp: u64, @ptr mut out: [u64], module: u64, name: std.ffi.CStr) -> i32
+    @indirect fn launch(
+        fp: u64, kernel: u64, grid_x: u64, grid_y: u64, grid_z: u64, threads: u64, one_y: u64, one_z: u64,
+        shared: u64, stream: u64, params: u64, extra: u64,
+    ) -> i32
+}
+
+/// The driver entry points this engine calls.
+pub struct CudaApi {
+    lib: std.ffi.MutPtr<u8>
+    init: u64
+    device_count: u64
+    device_get: u64
+    device_name: u64
+    device_bus: u64
+    device_attribute: u64
+    context_retain: u64
+    context_release: u64
+    context_use: u64
+    context_wait: u64
+    memory_info: u64
+    memory_alloc: u64
+    memory_free: u64
+    memory_fill: u64
+    host_alloc: u64
+    host_free: u64
+    upload: u64
+    download: u64
+    module_load: u64
+    module_unload: u64
+    module_kernel: u64
+    launch: u64
+}
+
+/// One usable card. `id` is its PCI address, which stays the same when CUDA reorders devices.
+@derive(Eq)
+pub struct CudaCard { pub id: str, pub name: str, pub device: u64 }
+
+priv const RTLD_NOW: i32 = 2
+priv const COMPUTE_MAJOR: u64 = 75
+priv const COMPUTE_MINOR: u64 = 76
+/// `multiply` uses a tensor core instruction that arrived with compute capability 7.5.
+priv const OLDEST_COMPUTE: i32 = 75
+/// Up to this many rows, reading quantized weights directly beats expanding the matrix.
+priv const FEW: u64 = 8
+priv const TEXT_CAP: u64 = 256
+priv const PARAM_PAGE: u64 = 4096
+priv const PARAM_HEADER: u64 = 64
+
+/// Loads the driver, or returns `.None` on a machine without one.
+pub fn CudaApi.open() -> Option<CudaApi> needs { CudaOs } {
+    let lib = CudaOs.open(c"libcuda.so.1", RTLD_NOW)
+    if lib.is_null() { return .None }
+    let api = CudaApi {
+        lib,
+        init: CudaOs.sym(lib, c"cuInit").raw(),
+        device_count: CudaOs.sym(lib, c"cuDeviceGetCount").raw(),
+        device_get: CudaOs.sym(lib, c"cuDeviceGet").raw(),
+        device_name: CudaOs.sym(lib, c"cuDeviceGetName").raw(),
+        device_bus: CudaOs.sym(lib, c"cuDeviceGetPCIBusId").raw(),
+        device_attribute: CudaOs.sym(lib, c"cuDeviceGetAttribute").raw(),
+        context_retain: CudaOs.sym(lib, c"cuDevicePrimaryCtxRetain").raw(),
+        context_release: CudaOs.sym(lib, c"cuDevicePrimaryCtxRelease_v2").raw(),
+        context_use: CudaOs.sym(lib, c"cuCtxSetCurrent").raw(),
+        context_wait: CudaOs.sym(lib, c"cuCtxSynchronize").raw(),
+        memory_info: CudaOs.sym(lib, c"cuMemGetInfo_v2").raw(),
+        memory_alloc: CudaOs.sym(lib, c"cuMemAlloc_v2").raw(),
+        memory_free: CudaOs.sym(lib, c"cuMemFree_v2").raw(),
+        memory_fill: CudaOs.sym(lib, c"cuMemsetD8_v2").raw(),
+        host_alloc: CudaOs.sym(lib, c"cuMemAllocHost_v2").raw(),
+        host_free: CudaOs.sym(lib, c"cuMemFreeHost").raw(),
+        upload: CudaOs.sym(lib, c"cuMemcpyHtoD_v2").raw(),
+        download: CudaOs.sym(lib, c"cuMemcpyDtoH_v2").raw(),
+        module_load: CudaOs.sym(lib, c"cuModuleLoadDataEx").raw(),
+        module_unload: CudaOs.sym(lib, c"cuModuleUnload").raw(),
+        module_kernel: CudaOs.sym(lib, c"cuModuleGetFunction").raw(),
+        launch: CudaOs.sym(lib, c"cuLaunchKernel").raw(),
+    }
+    if !api.is_complete() || CudaOs.call_one(api.init, 0) != 0 {
+        api.close()
+        return .None
+    }
+    .Some(api)
+}
+
+priv fn CudaApi.is_complete(api: CudaApi) -> bool {
+    let entries: [u64; 22] = [
+        api.init, api.device_count, api.device_get, api.device_name, api.device_bus, api.device_attribute,
+        api.context_retain, api.context_release, api.context_use, api.context_wait, api.memory_info,
+        api.memory_alloc, api.memory_free, api.memory_fill, api.host_alloc, api.host_free, api.upload,
+        api.download, api.module_load, api.module_unload, api.module_kernel, api.launch,
+    ]
+    for entry in entries { if entry == 0 { return false } }
+    true
+}
+
+pub fn CudaApi.close(api: CudaApi) needs { CudaOs } { let _ = CudaOs.close(api.lib) }
+
+priv fn text_until_nul(raw: [u8]) -> str {
+    let end = std.bytes.find_byte(raw, 0, raw.len(), 0u8)
+    std.text.from_utf8_lossy(raw[..end])
+}
+
+/// The driver spells PCI addresses in capitals. Saved settings use lowercase.
+pub fn pci_id(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(raw) { out.push_byte(std.text.ascii_lower(b)) }
+    out.to_str() ?? ""
+}
+
+/// Lists the cards that can run the kernels.
+pub fn CudaApi.cards(api: CudaApi) -> Vec<CudaCard> needs { CudaOs } {
+    let cards: Vec<CudaCard> = []
+    let number: [i32; 1] = [0]
+    if CudaOs.read_number(api.device_count, mut number) != 0 { return cards }
+    for i in 0..std.num.max(number[0], 0).to_u64() {
+        if CudaOs.read_number_of(api.device_get, mut number, i) != 0 { continue }
+        let device = number[0].to_u64()
+        let major: [i32; 1] = [0]
+        let minor: [i32; 1] = [0]
+        let _ = CudaOs.read_attribute(api.device_attribute, mut major, COMPUTE_MAJOR, device)
+        let _ = CudaOs.read_attribute(api.device_attribute, mut minor, COMPUTE_MINOR, device)
+        if major[0] * 10 + minor[0] < OLDEST_COMPUTE { continue }
+        let bus = Vec.filled<u8>(TEXT_CAP, 0u8)
+        let name = Vec.filled<u8>(TEXT_CAP, 0u8)
+        if CudaOs.read_text(api.device_bus, mut bus, TEXT_CAP, device) != 0 { continue }
+        if CudaOs.read_text(api.device_name, mut name, TEXT_CAP, device) != 0 { continue }
+        cards.push(CudaCard { id: pci_id(text_until_nul(bus)), name: text_until_nul(name), device })
+    }
+    cards
+}
+
+priv fn expect(call: str, code: i32) fails { SpeechError } {
+    if code != 0 { fail SpeechError.Device { call: call.clone(), code } }
+}
+
+/// Free video memory in bytes, or zero when the card cannot be opened.
+pub fn CudaApi.free_memory(api: CudaApi, card: CudaCard) -> u64 needs { CudaOs } {
+    let context: [u64; 1] = [0]
+    if CudaOs.read_word_of(api.context_retain, mut context, card.device) != 0 { return 0 }
+    let free: [u64; 1] = [0]
+    let total: [u64; 1] = [0]
+    let ok = CudaOs.call_one(api.context_use, context[0]) == 0
+        && CudaOs.read_memory(api.memory_info, mut free, mut total) == 0
+    let _ = CudaOs.call_one(api.context_use, 0)
+    let _ = CudaOs.call_one(api.context_release, card.device)
+    if ok { free[0] } else { 0 }
+}
+
+@derive(Copy)
+priv struct CudaTensor { kind: CudaKind, at: u64, rows: u64, cols: u64 }
+
+@derive(Copy)
+priv struct Kernels {
+    dequantize_q5: u64 = 0
+    dequantize_q8: u64 = 0
+    project_q5: u64 = 0
+    project_q8: u64 = 0
+    project_f16: u64 = 0
+    multiply: u64 = 0
+    softmax: u64 = 0
+    normalize: u64 = 0
+}
+
+/// Working memory. Names ending in `_t` hold values transposed, one row per state dimension.
+priv struct Buffers {
+    base: u64 = 0
+    mel: u64 = 0
+    frames: u64 = 0
+    hidden: u64 = 0
+    normed: u64 = 0
+    query: u64 = 0
+    key: u64 = 0
+    value_t: u64 = 0
+    mixed: u64 = 0
+    wide: u64 = 0
+    scores: u64 = 0
+    dense: u64 = 0
+    cross_key: u64 = 0
+    cross_value_t: u64 = 0
+    self_key: u64 = 0
+    self_value_t: u64 = 0
+    decoded: u64 = 0
+    logits: u64 = 0
+    size: u64 = 0
+}
+
+/// A Whisper model on one card. Rows and strides below count bytes unless they say otherwise.
+pub linear struct WhisperCuda {
+    api: CudaApi
+    device: u64
+    context: u64
+    module: u64
+    kernels: Kernels
+    params: u64
+    weights: u64
+    buffers: Buffers
+    parts: WhisperParts<CudaTensor>
+    shape: Hparams
+}
+
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+priv fn Buffers.plan(h: Hparams) -> Buffers {
+    let frames = h.n_audio_ctx
+    let padded = round_up(frames, QUANT_BLOCK)
+    let state = h.n_audio_state
+    let text = round_up(h.n_text_ctx, QUANT_BLOCK)
+    let b = Buffers {}
+    let rows = std.num.max(frames, text)
+    b.mel = b.reserve((frames * 2 + 2) * h.n_mels * 2)
+    b.frames = b.reserve((frames * 2 + 2) * state * 2)
+    b.hidden = b.reserve(rows * state * 4)
+    b.normed = b.reserve(rows * state * 2)
+    b.query = b.reserve(rows * state * 2)
+    b.key = b.reserve(frames * state * 2)
+    b.value_t = b.reserve(padded * state * 2)
+    b.mixed = b.reserve(rows * state * 2)
+    b.wide = b.reserve(rows * state * 8)
+    b.scores = b.reserve(std.num.max(h.n_audio_head, h.n_text_head) * rows * std.num.max(padded, text) * 2)
+    b.dense = b.reserve(state * state * 8)
+    b.cross_key = b.reserve(h.n_text_layer * frames * state * 2)
+    b.cross_value_t = b.reserve(h.n_text_layer * padded * state * 2)
+    b.self_key = b.reserve(h.n_text_layer * text * state * 2)
+    b.self_value_t = b.reserve(h.n_text_layer * text * state * 2)
+    b.decoded = b.reserve(text * state * 2)
+    b.logits = b.reserve(h.n_vocab * 4)
+    b
+}
+
+priv fn Buffers.reserve(mut b: Buffers, bytes: u64) -> u64 {
+    let at = b.size
+    b.size = round_up(b.size + bytes, 256)
+    at
+}
+
+priv fn Buffers.based(b: Buffers, base: u64) -> Buffers {
+    Buffers {
+        base,
+        mel: base + b.mel,
+        frames: base + b.frames,
+        hidden: base + b.hidden,
+        normed: base + b.normed,
+        query: base + b.query,
+        key: base + b.key,
+        value_t: base + b.value_t,
+        mixed: base + b.mixed,
+        wide: base + b.wide,
+        scores: base + b.scores,
+        dense: base + b.dense,
+        cross_key: base + b.cross_key,
+        cross_value_t: base + b.cross_value_t,
+        self_key: base + b.self_key,
+        self_value_t: base + b.self_value_t,
+        decoded: base + b.decoded,
+        logits: base + b.logits,
+        size: b.size,
+    }
+}
+
+priv fn CudaTensor.plan(t: Tensor, at: u64) -> CudaTensor {
+    let kind: CudaKind = match t.kind {
+        .Q5_0 | .Q5_1 => .Q5,
+        .Q8_0 => .Q8,
+        .F16 => .F16,
+        .F32 => if t.elementwise { .F32 } else { .F16 },
+    }
+    if t.depth > 1 { return CudaTensor { kind: .F16, at, rows: t.depth, cols: t.cols * t.rows } }
+    CudaTensor { kind, at, rows: t.rows, cols: t.cols }
+}
+
+priv fn CudaTensor.row_bytes(t: CudaTensor) -> u64 { t.cols * t.kind.block_bytes() / QUANT_BLOCK }
+
+priv fn CudaTensor.byte_len(t: CudaTensor) -> u64 { t.rows * t.row_bytes() }
+
+/// Turns file bytes into the layout the kernels read. Every quantized block becomes whole
+/// 32-bit words, and Q5_0 becomes Q5_1 with an explicit offset.
+priv fn pack_for_cuda(file: [u8], t: Tensor, kind: CudaKind) -> Vec<u8> {
+    let src = t.bytes(file)
+    if t.depth > 1 { return half_bytes(convolution_rows(file, t)) }
+    if t.kind is .F32 && kind is .F16 {
+        let flat = Vec.filled<f32>(t.elements(), 0.0f32)
+        dequantize(.F32, src, mut flat)
+        return half_bytes(flat)
+    }
+    let blocks = t.elements() / QUANT_BLOCK
+    match t.kind {
+        .Q5_0 => {
+            let out = Vec.filled<u8>(blocks * 24, 0u8)
+            for b in 0..blocks {
+                let from = b * 22
+                let to = b * 24
+                let offset = (-16.0f32 * f16_at(src, from)).to_f16().to_bits()
+                std.simd.u8x16.store(std.simd.u8x16.load(src, from + 6), mut out, to + 8)
+                for i in 0..2u64 { out[to + i] = src[from + i] }
+                out[to + 2] = (offset & 255u16).to_u8()
+                out[to + 3] = (offset >> 8u16).to_u8()
+                for i in 0..4u64 { out[to + 4 + i] = src[from + 2 + i] }
+            }
+            out
+        },
+        .Q8_0 => {
+            let out = Vec.filled<u8>(blocks * 36, 0u8)
+            for b in 0..blocks {
+                for i in 0..2u64 { out[b * 36 + i] = src[b * 34 + i] }
+                for i in 0..2u64 {
+                    std.simd.u8x16.store(std.simd.u8x16.load(src, b * 34 + 2 + i * 16), mut out, b * 36 + 4 + i * 16)
+                }
+            }
+            out
+        },
+        .F32 | .F16 | .Q5_1 => src.to_vec(),
+    }
+}
+
+priv fn half_bytes(values: [f32]) -> Vec<u8> {
+    let out = Vec.filled<u8>(values.len() * 2, 0u8)
+    for i in 0..values.len() {
+        let bits = values[i].to_f16().to_bits()
+        out[i * 2] = (bits & 255u16).to_u8()
+        out[i * 2 + 1] = (bits >> 8u16).to_u8()
+    }
+    out
+}
+
+/// Loads the model onto `card`. Everything it took is released again when a step fails.
+pub fn WhisperCuda.open(api: CudaApi, card: CudaCard, file: [u8], model: WhisperFile, parts: WhisperParts<Tensor>) -> WhisperCuda needs { CudaOs, std.Unsafe, std.tasks.Tasks } fails { SpeechError } {
+    let context: [u64; 1] = [0]
+    expect("cuDevicePrimaryCtxRetain", CudaOs.read_word_of(api.context_retain, mut context, card.device))?
+    let offsets: Map<u64, u64> = Map.new()
+    let list: Vec<Tensor> = []
+    let total: u64 = 0
+    for t in model.tensors.values_view() {
+        list.push(t)
+        offsets.insert(t.at, total)
+        total = round_up(total + CudaTensor.plan(t, 0).byte_len(), 256)
+    }
+    let net = WhisperCuda {
+        api: api.clone(),
+        device: card.device,
+        context: context[0],
+        module: 0,
+        kernels: Kernels {},
+        params: 0,
+        weights: 0,
+        buffers: Buffers {},
+        parts: parts.map(|t| CudaTensor.plan(t, offsets.get(t.at) ?? 0)),
+        shape: model.hparams.clone(),
+    }
+    let ready = try net.fill(file, list, offsets, total)
+    match ready {
+        .Ok(_) => net,
+        .Err(err) => {
+            net.close()
+            fail err
+        },
+    }
+}
+
+priv fn WhisperCuda.fill(mut net: WhisperCuda, file: [u8], list: [Tensor], offsets: Map<u64, u64>, total: u64) needs { CudaOs, std.Unsafe, std.tasks.Tasks } fails { SpeechError } {
+    let api = net.api
+    net.enter()?
+    let word: [u64; 1] = [0]
+    expect("cuMemAllocHost", CudaOs.read_word_of(api.host_alloc, mut word, PARAM_PAGE))?
+    net.params = word[0]
+    let source = std.bytes.of_str(whisper_ptx())
+    source.push(0u8)
+    expect("cuModuleLoadDataEx", CudaOs.load_module(api.module_load, mut word, source, 0, 0, 0))?
+    net.module = word[0]
+    net.kernels = Kernels {
+        dequantize_q5: net.kernel(c"dequantize_q5")?,
+        dequantize_q8: net.kernel(c"dequantize_q8")?,
+        project_q5: net.kernel(c"project_q5")?,
+        project_q8: net.kernel(c"project_q8")?,
+        project_f16: net.kernel(c"project_f16")?,
+        multiply: net.kernel(c"multiply")?,
+        softmax: net.kernel(c"softmax")?,
+        normalize: net.kernel(c"normalize")?,
+    }
+    let plan = Buffers.plan(net.shape)
+    expect("cuMemAlloc", CudaOs.read_word_of(api.memory_alloc, mut word, plan.size))?
+    net.buffers = plan.based(word[0])
+    expect("cuMemsetD8", CudaOs.call_three(api.memory_fill, word[0], 0, plan.size))?
+    expect("cuMemAlloc", CudaOs.read_word_of(api.memory_alloc, mut word, total))?
+    let base = word[0]
+    net.weights = base
+    net.parts = net.parts.map(|t| CudaTensor { at: t.at + base, ..t })
+    let at: u64 = 0
+    while at < list.len() {
+        let batch = list[at..std.num.min(at + 32, list.len())]
+        let packed = std.tasks.par_map(batch, |t| pack_for_cuda(file, t, CudaTensor.plan(t, 0).kind))
+        for i in 0..batch.len() {
+            let to = base + (offsets.get(batch[i].at) ?? 0)
+            expect("cuMemcpyHtoD", CudaOs.upload(api.upload, to, packed[i], packed[i].len()))?
+        }
+        at += batch.len()
+    }
+}
+
+priv fn WhisperCuda.kernel(net: WhisperCuda, name: std.ffi.CStr) -> u64 needs { CudaOs } fails { SpeechError } {
+    let word: [u64; 1] = [0]
+    expect("cuModuleGetFunction", CudaOs.find_kernel(net.api.module_kernel, mut word, net.module, name))?
+    word[0]
+}
+
+pub fn WhisperCuda.close(move net: WhisperCuda) needs { CudaOs } {
+    let WhisperCuda { api, device, context, module, params, weights, buffers, .. } = move net
+    let _ = CudaOs.call_one(api.context_use, context)
+    let _ = CudaOs.call(api.context_wait)
+    if weights != 0 { let _ = CudaOs.call_one(api.memory_free, weights) }
+    if buffers.base != 0 { let _ = CudaOs.call_one(api.memory_free, buffers.base) }
+    if params != 0 { let _ = CudaOs.call_one(api.host_free, params) }
+    if module != 0 { let _ = CudaOs.call_one(api.module_unload, module) }
+    let _ = CudaOs.call_one(api.context_use, 0)
+    let _ = CudaOs.call_one(api.context_release, device)
+}
+
+/// Binds the context to the calling thread, which may differ between calls.
+priv fn WhisperCuda.enter(net: WhisperCuda) needs { CudaOs } fails { SpeechError } {
+    expect("cuCtxSetCurrent", CudaOs.call_one(net.api.context_use, net.context))?
+}
+
+priv fn WhisperCuda.wait(net: WhisperCuda) needs { CudaOs } fails { SpeechError } {
+    expect("cuCtxSynchronize", CudaOs.call(net.api.context_wait))?
+}
+
+/// Queues a kernel. The driver copies `params` out of the shared page before this returns.
+priv fn WhisperCuda.launch(net: WhisperCuda, kernel: u64, grid: (u64, u64, u64), threads: u64, params: [u64]) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let page = std.ffi.MutPtr.from_raw<u64>(net.params)
+    let first = PARAM_HEADER / 8
+    for i in 0..params.len() { page.write_at(first + i, params[i]) }
+    page.write_at(5, params.len() * 8)
+    let extra: [u64; 5] = [1, net.params + PARAM_HEADER, 2, net.params + 40, 0]
+    for i in 0..5u64 { page.write_at(i, extra[i]) }
+    expect("cuLaunchKernel", CudaOs.launch(net.api.launch, kernel, grid.0, grid.1, grid.2, threads, 1, 1, 0, 0, 0, net.params))?
+}
+
+/// `n` vectors of `k` values times `m` rows of weights.
+priv struct Product {
+    x: u64
+    x_stride: u64
+    w: u64
+    w_stride: u64
+    out: u64
+    out_stride: u64
+    n: u64
+    m: u64
+    k: u64
+    bias: u64 = 0
+    residual: u64 = 0
+    flags: u64 = OUT_F16
+    scale: f32 = 1.0f32
+    heads: u64 = 1
+    x_step: u64 = 0
+    w_step: u64 = 0
+    out_step: u64 = 0
+}
+
+priv fn WhisperCuda.multiply(net: WhisperCuda, p: Product) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let params: [u64; 16] = [
+        p.x, p.x_stride, p.w, p.w_stride, p.out, p.out_stride, p.n, p.m, p.k, p.bias, p.residual, p.flags,
+        p.scale.to_bits().to_u64(), p.x_step, p.w_step, p.out_step,
+    ]
+    net.launch(net.kernels.multiply, (round_up(p.m, TILE) / TILE, round_up(p.n, TILE) / TILE, p.heads), 512, params)?
+}
+
+/// Returns the address of `t` as half floats, expanding it into scratch memory if needed. The
+/// next call reuses that memory, which is safe because kernels run in order.
+priv fn WhisperCuda.dense(net: WhisperCuda, t: CudaTensor) -> u64 needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let kernel = match t.kind {
+        .Q5 => net.kernels.dequantize_q5,
+        .Q8 => net.kernels.dequantize_q8,
+        .F16 | .F32 => { return t.at },
+    }
+    let blocks = t.rows * t.cols / QUANT_BLOCK
+    net.launch(kernel, (round_up(blocks, 256) / 256, 1, 1), 256, [t.at, net.buffers.dense, blocks])?
+    net.buffers.dense
+}
+
+/// Computes `p` one output at a time without expanding the weights first. Outputs of one vector
+/// lie `apart` bytes from each other, and `out_stride` separates the vectors.
+priv fn WhisperCuda.project(net: WhisperCuda, kind: CudaKind, p: Product, apart: u64) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let kernel = match kind {
+        .Q5 => net.kernels.project_q5,
+        .Q8 => net.kernels.project_q8,
+        .F16 | .F32 => net.kernels.project_f16,
+    }
+    let params: [u64; 16] = [
+        p.w, p.w_stride, p.x, p.x_stride, p.out, apart, p.out_stride, p.m, round_up(p.k, QUANT_BLOCK) / QUANT_BLOCK,
+        p.bias, p.residual, p.flags, p.scale.to_bits().to_u64(), p.x_step, p.w_step, p.out_step,
+    ]
+    net.launch(kernel, (round_up(p.m, 8) / 8, p.heads, p.n), 256, params)?
+}
+
+/// `n` rows of half floats through a weight matrix.
+priv fn WhisperCuda.apply(net: WhisperCuda, t: CudaTensor, bias: u64, x: u64, n: u64, out: u64, residual: u64, flags: u64) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let width: u64 = if flags & OUT_F16 != 0 { 2 } else { 4 }
+    let p = Product {
+        x, x_stride: t.cols * 2, w: t.at, w_stride: t.row_bytes(), out, out_stride: t.rows * width,
+        n, m: t.rows, k: t.cols, bias, residual, flags,
+    }
+    if n <= FEW { return net.project(t.kind, p, width)? }
+    p.w = net.dense(t)?
+    p.w_stride = t.cols * 2
+    net.multiply(p)?
+}
+
+priv fn WhisperCuda.normalize(net: WhisperCuda, norm: Norm<CudaTensor>, x: u64, out: u64, n: u64) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let params: [u64; 6] = [x, norm.scale.at, norm.bias.at, out, n, net.shape.n_audio_state]
+    net.launch(net.kernels.normalize, (round_up(n, 8) / 8, 1, 1), 256, params)?
+}
+
+/// Writes `n` rows of keys, and `n` columns of values into a matrix with `stride` bytes per row.
+priv fn WhisperCuda.keys_values(net: WhisperCuda, a: Attention<CudaTensor>, x: u64, n: u64, key: u64, value_t: u64, stride: u64) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let state = net.shape.n_audio_state
+    net.apply(a.key, 0, x, n, key, 0, OUT_F16)?
+    if n <= FEW {
+        let t = a.value.weight
+        return net.project(t.kind, Product {
+            x, x_stride: state * 2, w: t.at, w_stride: t.row_bytes(), out: value_t, out_stride: 2,
+            n, m: state, k: state, bias: a.value.bias.at,
+        }, stride)?
+    }
+    let w = net.dense(a.value.weight)?
+    net.multiply(Product {
+        x: w, x_stride: state * 2, w: x, w_stride: state * 2, out: value_t, out_stride: stride,
+        n: state, m: n, k: state, bias: a.value.bias.at, flags: OUT_F16 | BIAS_BY_ROW,
+    })?
+}
+
+/// Multiplies two half float matrices with the kernel that suits the row count.
+priv fn WhisperCuda.combine(net: WhisperCuda, p: Product) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    if p.n <= FEW { net.project(.F16, p, 2)? } else { net.multiply(p)? }
+}
+
+/// Which keys a query may look at.
+@derive(Copy)
+priv struct Memory { key: u64, value_t: u64, stride: u64, seen: u64, causal: bool, past: u64, heads: u64 }
+
+/// Queries from `x` read `memory`, and the answer lands on top of the hidden state.
+priv fn WhisperCuda.attend(net: WhisperCuda, a: Attention<CudaTensor>, x: u64, n: u64, memory: Memory) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let b = net.buffers
+    let state = net.shape.n_audio_state
+    let width = state / memory.heads
+    let k = round_up(memory.seen, QUANT_BLOCK)
+    net.apply(a.query.weight, a.query.bias.at, x, n, b.query, 0, OUT_F16)?
+    net.combine(Product {
+        x: b.query, x_stride: state * 2, w: memory.key, w_stride: state * 2, out: b.scores, out_stride: k * 2,
+        n, m: memory.seen, k: width, scale: 1.0f32 / width.to_f32().sqrt(),
+        heads: memory.heads, x_step: width * 2, w_step: width * 2, out_step: n * k * 2,
+    })?
+    let rows = memory.heads * n
+    let causal: u64 = if memory.causal { n } else { 0 }
+    net.launch(net.kernels.softmax, (round_up(rows, 8) / 8, 1, 1), 256, [b.scores, k * 2, rows, memory.seen, causal, memory.past])?
+    net.combine(Product {
+        x: b.scores, x_stride: k * 2, w: memory.value_t, w_stride: memory.stride, out: b.mixed, out_stride: state * 2,
+        n, m: width, k,
+        heads: memory.heads, x_step: n * k * 2, w_step: width * memory.stride, out_step: width * 2,
+    })?
+    net.apply(a.out.weight, a.out.bias.at, b.mixed, n, b.hidden, b.hidden, 0)?
+}
+
+priv fn WhisperCuda.feed_forward(net: WhisperCuda, m: Mlp<CudaTensor>, n: u64) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    let b = net.buffers
+    net.normalize(m.norm, b.hidden, b.normed, n)?
+    net.apply(m.up.weight, m.up.bias.at, b.normed, n, b.wide, 0, OUT_GELU | OUT_F16)?
+    net.apply(m.down.weight, m.down.bias.at, b.wide, n, b.hidden, b.hidden, 0)?
+}
+
+/// Encodes one window of `2 * n_audio_ctx` frames and keeps the keys and values the decoder needs.
+pub fn WhisperCuda.encode(net: WhisperCuda, mel: [f32], abort: AbortFlag) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    net.enter()?
+    let h = net.shape
+    let b = net.buffers
+    let frames = h.n_audio_ctx
+    let state = h.n_audio_state
+    let halves = half_bytes(mel)
+    expect("cuMemcpyHtoD", CudaOs.upload(net.api.upload, b.mel + h.n_mels * 2, halves, halves.len()))?
+    net.multiply(Product {
+        x: b.mel, x_stride: h.n_mels * 2, w: net.parts.conv1.weight.at, w_stride: h.n_mels * 6,
+        out: b.frames + state * 2, out_stride: state * 2, n: frames * 2, m: state, k: h.n_mels * 3,
+        bias: net.parts.conv1.bias.at, flags: OUT_GELU | OUT_F16,
+    })?
+    net.multiply(Product {
+        x: b.frames, x_stride: state * 4, w: net.parts.conv2.weight.at, w_stride: state * 6,
+        out: b.hidden, out_stride: state * 4, n: frames, m: state, k: state * 3,
+        bias: net.parts.conv2.bias.at, residual: net.parts.encoder_positions.at, flags: OUT_GELU,
+    })?
+    let stride = round_up(frames, QUANT_BLOCK) * 2
+    let memory = Memory { key: b.key, value_t: b.value_t, stride, seen: frames, causal: false, past: 0, heads: h.n_audio_head }
+    for i in 0..net.parts.encoder.len() {
+        let block = net.parts.encoder[i]
+        net.normalize(block.attention.norm, b.hidden, b.normed, frames)?
+        net.keys_values(block.attention, b.normed, frames, b.key, b.value_t, stride)?
+        net.attend(block.attention, b.normed, frames, memory)?
+        net.feed_forward(block.mlp, frames)?
+        if i % 4 == 3 {
+            net.wait()?
+            if abort.is_set() { fail SpeechError.Cancelled }
+        }
+    }
+    net.normalize(net.parts.encoder_norm, b.hidden, b.normed, frames)?
+    for i in 0..net.parts.decoder.len() {
+        let key = b.cross_key + i * frames * state * 2
+        let value_t = b.cross_value_t + i * stride * state
+        net.keys_values(net.parts.decoder[i].cross, b.normed, frames, key, value_t, stride)?
+    }
+    net.wait()?
+}
+
+/// Runs embedded tokens through the decoder, after `past` tokens it has already seen.
+pub fn WhisperCuda.decode(net: WhisperCuda, embedded: [f32], past: u64) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    net.enter()?
+    let h = net.shape
+    let b = net.buffers
+    let state = h.n_text_state
+    let n = embedded.len() / state
+    let raw = std.bytes.Bytes.with_capacity(embedded.len() * 4)
+    for v in embedded { raw.push_u32_le(v.to_bits()) }
+    expect("cuMemcpyHtoD", CudaOs.upload(net.api.upload, b.hidden, raw, raw.len()))?
+    let text = round_up(h.n_text_ctx, QUANT_BLOCK)
+    let stride = round_up(h.n_audio_ctx, QUANT_BLOCK) * 2
+    for i in 0..net.parts.decoder.len() {
+        let block = net.parts.decoder[i]
+        let key = b.self_key + i * text * state * 2
+        let value_t = b.self_value_t + i * text * state * 2
+        net.normalize(block.attention.norm, b.hidden, b.normed, n)?
+        net.keys_values(block.attention, b.normed, n, key + past * state * 2, value_t + past * 2, text * 2)?
+        net.attend(block.attention, b.normed, n, Memory {
+            key, value_t, stride: text * 2, seen: past + n, causal: true, past, heads: h.n_text_head,
+        })?
+        net.normalize(block.cross.norm, b.hidden, b.normed, n)?
+        net.attend(block.cross, b.normed, n, Memory {
+            key: b.cross_key + i * h.n_audio_ctx * state * 2, value_t: b.cross_value_t + i * stride * state,
+            stride, seen: h.n_audio_ctx, causal: false, past: 0, heads: h.n_text_head,
+        })?
+        net.feed_forward(block.mlp, n)?
+    }
+    net.normalize(net.parts.decoder_norm, b.hidden, b.decoded, n)?
+}
+
+/// Scores every vocabulary entry for row `row` of the last `decode` call.
+pub fn WhisperCuda.logits(net: WhisperCuda, row: u64, mut out: [f32]) needs { CudaOs, std.Unsafe } fails { SpeechError } {
+    net.enter()?
+    let x = net.buffers.decoded + row * net.shape.n_text_state * 2
+    net.apply(net.parts.tokens, 0, x, 1, net.buffers.logits, 0, 0)?
+    expect("cuMemcpyDtoH", CudaOs.download(net.api.download, mut out, net.buffers.logits, out.len() * 4))?
+}

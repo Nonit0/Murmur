@@ -1,0 +1,165 @@
+/// The layers of a Whisper model, holding a tensor handle that each compute backend chooses.
+namespace murmur
+
+@derive(Copy)
+pub struct Norm<T> { pub scale: T, pub bias: T }
+
+@derive(Copy)
+pub struct Linear<T> { pub weight: T, pub bias: T }
+
+/// Whisper's key projection has no bias.
+@derive(Copy)
+pub struct Attention<T> { pub norm: Norm<T>, pub query: Linear<T>, pub key: T, pub value: Linear<T>, pub out: Linear<T> }
+
+@derive(Copy)
+pub struct Mlp<T> { pub norm: Norm<T>, pub up: Linear<T>, pub down: Linear<T> }
+
+@derive(Copy)
+pub struct EncoderBlock<T> { pub attention: Attention<T>, pub mlp: Mlp<T> }
+
+@derive(Copy)
+pub struct DecoderBlock<T> { pub attention: Attention<T>, pub cross: Attention<T>, pub mlp: Mlp<T> }
+
+pub struct WhisperParts<T> {
+    pub conv1: Linear<T>
+    pub conv2: Linear<T>
+    pub encoder_positions: T
+    pub encoder: Vec<EncoderBlock<T>>
+    pub encoder_norm: Norm<T>
+    pub tokens: T
+    pub decoder_positions: T
+    pub decoder: Vec<DecoderBlock<T>>
+    pub decoder_norm: Norm<T>
+}
+
+priv fn norm_part(f: WhisperFile, name: str, state: u64) -> Norm<Tensor> fails { SpeechError } {
+    Norm<Tensor> { scale: vector_part(f, "$name.weight", state)?, bias: vector_part(f, "$name.bias", state)? }
+}
+
+priv fn vector_part(f: WhisperFile, name: str, len: u64) -> Tensor fails { SpeechError } {
+    let t = f.tensor(name, len, 1)?
+    if !(t.kind is .F32) { fail SpeechError.Malformed { what: "$name is not stored as F32" } }
+    t
+}
+
+priv fn linear_part(f: WhisperFile, name: str, from: u64, to: u64) -> Linear<Tensor> fails { SpeechError } {
+    Linear<Tensor> { weight: f.tensor("$name.weight", from, to)?, bias: vector_part(f, "$name.bias", to)? }
+}
+
+priv fn attention_part(f: WhisperFile, name: str, state: u64) -> Attention<Tensor> fails { SpeechError } {
+    Attention<Tensor> {
+        norm: norm_part(f, "${name}_ln", state)?,
+        query: linear_part(f, "$name.query", state, state)?,
+        key: f.tensor("$name.key.weight", state, state)?,
+        value: linear_part(f, "$name.value", state, state)?,
+        out: linear_part(f, "$name.out", state, state)?,
+    }
+}
+
+priv fn mlp_part(f: WhisperFile, name: str, state: u64) -> Mlp<Tensor> fails { SpeechError } {
+    Mlp<Tensor> {
+        norm: norm_part(f, "${name}_ln", state)?,
+        up: linear_part(f, "$name.0", state, state * 4)?,
+        down: linear_part(f, "$name.2", state * 4, state)?,
+    }
+}
+
+pub fn WhisperFile.parts(f: WhisperFile) -> WhisperParts<Tensor> fails { SpeechError } {
+    let h = f.hparams
+    let state = h.n_audio_state
+    let encoder: Vec<EncoderBlock<Tensor>> = []
+    for i in 0..h.n_audio_layer {
+        encoder.push(EncoderBlock<Tensor> {
+            attention: attention_part(f, "encoder.blocks.$i.attn", state)?,
+            mlp: mlp_part(f, "encoder.blocks.$i.mlp", state)?,
+        })
+    }
+    let decoder: Vec<DecoderBlock<Tensor>> = []
+    for i in 0..h.n_text_layer {
+        decoder.push(DecoderBlock<Tensor> {
+            attention: attention_part(f, "decoder.blocks.$i.attn", state)?,
+            cross: attention_part(f, "decoder.blocks.$i.cross_attn", state)?,
+            mlp: mlp_part(f, "decoder.blocks.$i.mlp", state)?,
+        })
+    }
+    WhisperParts<Tensor> {
+        conv1: linear_part(f, "encoder.conv1", 3 * h.n_mels, state)?,
+        conv2: linear_part(f, "encoder.conv2", 3 * state, state)?,
+        encoder_positions: vector_part(f, "encoder.positional_embedding", state * h.n_audio_ctx)?,
+        encoder: move encoder,
+        encoder_norm: norm_part(f, "encoder.ln_post", state)?,
+        tokens: f.tensor("decoder.token_embedding.weight", state, h.n_vocab)?,
+        decoder_positions: vector_part(f, "decoder.positional_embedding", state * h.n_text_ctx)?,
+        decoder: move decoder,
+        decoder_norm: norm_part(f, "decoder.ln", state)?,
+    }
+}
+
+priv fn Norm.map<T: std.Copy, U>(n: Norm<T>, f: T -> U from { f }) -> Norm<U> {
+    Norm<U> { scale: f(n.scale), bias: f(n.bias) }
+}
+
+priv fn Linear.map<T: std.Copy, U>(l: Linear<T>, f: T -> U from { f }) -> Linear<U> {
+    Linear<U> { weight: f(l.weight), bias: f(l.bias) }
+}
+
+priv fn Attention.map<T: std.Copy, U>(a: Attention<T>, f: T -> U from { f }) -> Attention<U> {
+    Attention<U> { norm: a.norm.map(f), query: a.query.map(f), key: f(a.key), value: a.value.map(f), out: a.out.map(f) }
+}
+
+priv fn Mlp.map<T: std.Copy, U>(m: Mlp<T>, f: T -> U from { f }) -> Mlp<U> {
+    Mlp<U> { norm: m.norm.map(f), up: m.up.map(f), down: m.down.map(f) }
+}
+
+/// The same layers with every tensor handle replaced by `f` of it.
+pub fn WhisperParts.map<T: std.Copy, U>(p: WhisperParts<T>, f: T -> U from { f }) -> WhisperParts<U> {
+    let encoder: Vec<EncoderBlock<U>> = []
+    for b in p.encoder { encoder.push(EncoderBlock<U> { attention: b.attention.map(f), mlp: b.mlp.map(f) }) }
+    let decoder: Vec<DecoderBlock<U>> = []
+    for b in p.decoder {
+        decoder.push(DecoderBlock<U> { attention: b.attention.map(f), cross: b.cross.map(f), mlp: b.mlp.map(f) })
+    }
+    WhisperParts<U> {
+        conv1: p.conv1.map(f),
+        conv2: p.conv2.map(f),
+        encoder_positions: f(p.encoder_positions),
+        encoder: move encoder,
+        encoder_norm: p.encoder_norm.map(f),
+        tokens: f(p.tokens),
+        decoder_positions: f(p.decoder_positions),
+        decoder: move decoder,
+        decoder_norm: p.decoder_norm.map(f),
+    }
+}
+
+/// Reorders a convolution kernel from out, in, tap to out, tap, in. A row then lines up with
+/// three consecutive frames, which turns the convolution into a matrix product.
+pub fn convolution_rows(file: [u8], t: Tensor) -> Vec<f32> {
+    let taps = t.cols
+    let inputs = t.rows
+    let flat = Vec.filled<f32>(t.elements(), 0.0f32)
+    dequantize(t.kind, t.bytes(file), mut flat)
+    let out = Vec.filled<f32>(t.elements(), 0.0f32)
+    for o in 0..t.depth {
+        for i in 0..inputs {
+            for k in 0..taps { out[(o * taps + k) * inputs + i] = flat[(o * inputs + i) * taps + k] }
+        }
+    }
+    out
+}
+
+/// The decoder's input: each token's embedding plus its position's.
+pub fn embed_tokens(file: [u8], parts: WhisperParts<Tensor>, tokens: [u64], past: u64) -> Vec<f32> {
+    let width = parts.tokens.cols
+    let out = Vec.filled<f32>(tokens.len() * width, 0.0f32)
+    let positions = parts.decoder_positions.bytes(file)
+    let place = Vec.filled<f32>(width, 0.0f32)
+    let row_bytes = parts.tokens.row_bytes()
+    let table = parts.tokens.bytes(file)
+    for i in 0..tokens.len() {
+        dequantize(parts.tokens.kind, table[tokens[i] * row_bytes..(tokens[i] + 1) * row_bytes], mut out[i * width..(i + 1) * width])
+        dequantize(.F32, positions[(past + i) * width * 4..(past + i + 1) * width * 4], mut place)
+        for j in 0..width { out[i * width + j] += place[j] }
+    }
+    out
+}

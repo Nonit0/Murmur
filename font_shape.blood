@@ -1,0 +1,245 @@
+/// Text to glyphs: characters, combining marks, scripts and the order HarfBuzz works in.
+namespace murmur
+
+@derive(Copy, Eq)
+enum Script { Other, Latin, Greek, Cyrillic, Hebrew, Arabic, Coptic, Bopomofo }
+
+struct UnicodeTables {
+    /// The composed character for a base in the high half of the key and a mark in the low half.
+    compose: Map<u64, u64>
+    decompose: Map<u64, (u64, u64)>
+    /// The first character, last character and combining class of each run of combining marks, in order.
+    marks: Vec<(u64, u64, u64)>
+}
+
+pub fn UnicodeTables.load() -> UnicodeTables {
+    let t = UnicodeTables { compose: Map.new(), decompose: Map.new(), marks: [] }
+    let rows = unpack(DATA_COMPOSE)
+    for i in 0..rows.len() / 8 {
+        let whole = read_u16(rows, i * 8)
+        let base = read_u16(rows, i * 8 + 2)
+        let mark = read_u16(rows, i * 8 + 4)
+        t.decompose.insert(whole, (base, mark))
+        if read_u16(rows, i * 8 + 6) == 1 { t.compose.insert((base << 32) | mark, whole) }
+    }
+    let marks = unpack(DATA_MARKS)
+    for i in 0..marks.len() / 8 { t.marks.push((read_u32(marks, i * 8) & 0xffffff, read_u32(marks, i * 8 + 4), read_u32(marks, i * 8) >> 24)) }
+    t
+}
+
+/// The combining class of a mark, or `.None` for any other character.
+priv fn UnicodeTables.mark_order(t: UnicodeTables, cp: u64) -> Option<u64> {
+    if cp < 0x300 { return .None }
+    let low: u64 = 0
+    let high = t.marks.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if cp < t.marks[mid].0 {
+            high = mid
+        } else if cp > t.marks[mid].1 {
+            low = mid + 1
+        } else {
+            return .Some(t.marks[mid].2)
+        }
+    }
+    .None
+}
+
+/// Characters HarfBuzz never shows, such as joiners and variation selectors.
+priv fn is_ignorable(cp: u64) -> bool {
+    cp == 0xad || cp == 0x34f || cp == 0x61c || (cp >= 0x17b4 && cp <= 0x17b5) || (cp >= 0x180b && cp <= 0x180e) ||
+        (cp >= 0x200b && cp <= 0x200f) || (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2060 && cp <= 0x206f) ||
+        (cp >= 0xfe00 && cp <= 0xfe0f) || cp == 0xfeff || (cp >= 0xfff0 && cp <= 0xfff8) || (cp >= 0xe0000 && cp <= 0xe0fff)
+}
+
+/// Splits text into characters. Those that extend the one before share its byte offset.
+pub fn UnicodeTables.decode(t: UnicodeTables, text: str) -> Vec<ShapeItem> {
+    let out: Vec<ShapeItem> = Vec.with_capacity(text.len())
+    let at: u64 = 0
+    let flags: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let cp = c.c.to_u64()
+        let is_flag = cp >= 0x1f1e6 && cp <= 0x1f1ff
+        flags = if is_flag { flags + 1 } else { 0 }
+        let order = t.mark_order(cp)
+        let mark = order.is_some()
+        let joined = !out.is_empty() && out[out.len() - 1].cp == 0x200d && cp >= 0x2190
+        let extends = mark || joined || cp == 0x200d || (cp >= 0x1f3fb && cp <= 0x1f3ff) || (is_flag && flags % 2 == 0)
+        let byte = if extends && !out.is_empty() { out[out.len() - 1].byte } else { at }
+        out.push(ShapeItem { gid: 0, cp, byte, class: if mark { MARK_CLASS } else { 0 }, order: (order ?? 0).to_u8(), hidden: is_ignorable(cp) })
+        at += c.len
+    }
+    out
+}
+
+/// The script of the first character that has one. It decides for the whole line.
+pub fn Script.of(items: Vec<ShapeItem>) -> Script {
+    for it in items {
+        if it.class != MARK_CLASS && Script.of_char(it.cp) is .Some(s) { return s }
+    }
+    .Other
+}
+
+priv fn Script.of_char(cp: u64) -> Option<Script> {
+    if cp < 0x80 { return if (cp | 0x20) >= 'a' && (cp | 0x20) <= 'z' { .Some(.Latin) } else { .None } }
+    if cp < 0xc0 { return if cp == 0xaa || cp == 0xba { .Some(.Latin) } else { .None } }
+    if cp == 0xd7 || cp == 0xf7 || (cp >= 0x2b9 && cp <= 0x2df) || (cp >= 0x2000 && cp <= 0x2bff && cp != 0x212a && cp != 0x2126) { return .None }
+    if (cp >= 0x3000 && cp <= 0x3004) || (cp >= 0x3008 && cp <= 0x3020) || (cp >= 0xff01 && cp <= 0xff20) || cp >= 0x1d000 && cp <= 0x1ffff { return .None }
+    if cp < 0x370 || (cp >= 0x1e00 && cp <= 0x1eff) || (cp >= 0x2c60 && cp <= 0x2c7f) || (cp >= 0xa722 && cp <= 0xa7ff) || (cp >= 0xfb00 && cp <= 0xfb06) { return .Some(.Latin) }
+    if (cp >= 0x3e2 && cp <= 0x3ef) || (cp >= 0x2c80 && cp <= 0x2cff) { return .Some(.Coptic) }
+    if cp < 0x400 || (cp >= 0x1f00 && cp <= 0x1fff) { return .Some(.Greek) }
+    if cp < 0x530 || (cp >= 0x1c80 && cp <= 0x1c8f) || (cp >= 0xa640 && cp <= 0xa69f) { return .Some(.Cyrillic) }
+    if (cp >= 0x591 && cp <= 0x5f4) || (cp >= 0xfb1d && cp <= 0xfb4f) { return .Some(.Hebrew) }
+    if (cp >= 0x600 && cp <= 0x8ff) || (cp >= 0xfb50 && cp <= 0xfdff) || (cp >= 0xfe70 && cp <= 0xfefc) { return .Some(.Arabic) }
+    if (cp >= 0x3105 && cp <= 0x312f) || (cp >= 0x31a0 && cp <= 0x31bf) { return .Some(.Bopomofo) }
+    .Some(.Other)
+}
+
+pub fn Script.index(s: Script) -> u64 {
+    match s { .Other => 0, .Latin => 1, .Greek => 2, .Cyrillic => 3, .Hebrew => 4, .Arabic => 5, .Coptic => 6, .Bopomofo => 7 }
+}
+
+pub fn Script.tag(s: Script) -> str {
+    match s { .Other => "DFLT", .Latin => "latn", .Greek => "grek", .Cyrillic => "cyrl", .Hebrew => "hebr", .Arabic => "arab", .Coptic => "copt", .Bopomofo => "bopo" }
+}
+
+pub fn Script.is_rtl(s: Script) -> bool { s == .Hebrew || s == .Arabic }
+
+/// The bracket that faces the other way in right-to-left text.
+priv fn mirrored(cp: u64) -> u64 {
+    match cp {
+        0x28 => 0x29,
+        0x29 => 0x28,
+        0x3c => 0x3e,
+        0x3e => 0x3c,
+        0x5b => 0x5d,
+        0x5d => 0x5b,
+        0x7b => 0x7d,
+        0x7d => 0x7b,
+        0xab => 0xbb,
+        0xbb => 0xab,
+        0x2039 => 0x203a,
+        0x203a => 0x2039,
+        _ => cp,
+    }
+}
+
+/// Composes a mark onto its base when the font has the result, and splits what it lacks.
+priv fn SfntFont.normalize(f: SfntFont, t: UnicodeTables, mut items: Vec<ShapeItem>) {
+    sort_marks(mut items)
+    let out: Vec<ShapeItem> = Vec.with_capacity(items.len())
+    let base: u64 = 0
+    for it in items {
+        if it.class == MARK_CLASS && !out.is_empty() {
+            let open = base == out.len() - 1 || out[out.len() - 1].order < it.order
+            if open && t.compose.get_cloned((out[base].cp << 32) | it.cp) is .Some(whole) && f.glyph_for(whole) != 0 {
+                out[base].cp = whole
+                continue
+            }
+        }
+        f.push_split(t, it, 0, mut out)
+        if it.order == 0 { base = out.len() - 1 }
+    }
+    items = out
+}
+
+/// Puts each run of marks in canonical order. Marks of one class keep theirs.
+priv fn sort_marks(mut items: Vec<ShapeItem>) {
+    for i in 1..items.len() {
+        let j = i
+        while j > 0 && items[j].order != 0 && items[j - 1].order > items[j].order {
+            items.swap(j - 1, j)
+            j -= 1
+        }
+    }
+}
+
+priv fn SfntFont.push_split(f: SfntFont, t: UnicodeTables, it: ShapeItem, depth: u64, mut out: Vec<ShapeItem>) {
+    if it.cp >= 0xc0 && depth < 4 && f.glyph_for(it.cp) == 0 && t.decompose.get_cloned(it.cp) is .Some(parts) {
+        if f.glyph_for(parts.1) != 0 && f.can_draw(t, parts.0, depth) {
+            f.push_split(t, ShapeItem { cp: parts.0, ..it }, depth + 1, mut out)
+            out.push(ShapeItem { cp: parts.1, class: MARK_CLASS, ..it })
+            return
+        }
+    }
+    out.push(it)
+}
+
+priv fn SfntFont.can_draw(f: SfntFont, t: UnicodeTables, cp: u64, depth: u64) -> bool {
+    if f.glyph_for(cp) != 0 { return true }
+    if depth < 4 && t.decompose.get_cloned(cp) is .Some(parts) { return f.glyph_for(parts.1) != 0 && f.can_draw(t, parts.0, depth + 1) }
+    false
+}
+
+/// The advance of a space the font lacks, as a share of the em or of another glyph.
+priv fn SfntFont.space_width(f: SfntFont, cp: u64, size: i64) -> Option<i64> {
+    let part = match cp {
+        0x2001 | 0x2003 | 0x3000 => 1i64,
+        0x2000 | 0x2002 => 2,
+        0x2004 => 3,
+        0x2005 => 4,
+        0x2009 => 5,
+        0x2006 => 6,
+        0x200a => 16,
+        _ => 0,
+    }
+    if part > 0 { return .Some((size + part / 2) / part) }
+    match cp {
+        0xa0 => .Some(f.advance(f.glyph_for(' '), size)),
+        0x202f => .Some(f.advance(f.glyph_for(' '), size) / 2),
+        0x205f => .Some(size * 4 / 18),
+        0x2007 => .Some(f.advance(f.glyph_for('0'), size)),
+        0x2008 => .Some(f.advance(f.glyph_for('.'), size)),
+        _ => .None,
+    }
+}
+
+/// The advance as FreeType scales it for HarfBuzz, through 16.16 pixels.
+priv fn SfntFont.advance(f: SfntFont, gid: u64, size: i64) -> i64 { (mul_div(f.advance_units(gid), f.scale(size), 64) + 512) >> 10 }
+
+/// Turns characters into placed glyphs, in the order they appear from left to right.
+pub fn SfntFont.shape_items(f: SfntFont, t: UnicodeTables, plan: LayoutPlan, rtl: bool, size: i64, mut items: Vec<ShapeItem>) {
+    f.normalize(t, mut items)
+    let space = f.glyph_for(' ')
+    let widths: Map<u64, i64> = Map.new()
+    for it in mut items {
+        let gid = f.glyph_for(if rtl { mirrored(it.cp) } else { it.cp })
+        if gid == 0 && it.cp == 0x2011 { gid = f.glyph_for(0x2010) }
+        if gid == 0 && space != 0 && f.space_width(it.cp, size) is .Some(w) {
+            gid = space
+            widths.insert(it.cp, w)
+        }
+        it.gid = gid
+        it.class = f.class_for(gid, it.class == MARK_CLASS)
+    }
+    f.substitute(plan, mut items)
+    for it in mut items { it.advance = f.advance(it.gid, size) }
+    f.place(plan, size, mut items)
+    for it in mut items {
+        if it.class == MARK_CLASS { it.advance = 0 }
+        if widths.get_cloned(it.cp) is .Some(w) && it.gid == space { it.advance = w }
+        if it.hidden {
+            it.gid = space
+            it.advance = 0
+            it.x = 0
+        }
+    }
+    settle_marks(rtl, mut items)
+    if rtl { items.reverse() }
+}
+
+/// Makes mark positions relative to where the pen stands when the mark is drawn.
+priv fn settle_marks(rtl: bool, mut items: Vec<ShapeItem>) {
+    for i in 0..items.len() {
+        if items[i].host == 0 { continue }
+        let host = i - items[i].host.to_u64()
+        items[i].x += items[host].x
+        items[i].y += items[host].y
+        if rtl {
+            for k in (host + 1)..(i + 1) { items[i].x += items[k].advance }
+        } else {
+            for k in host..i { items[i].x -= items[k].advance }
+        }
+    }
+}

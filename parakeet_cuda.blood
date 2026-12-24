@@ -1,0 +1,751 @@
+/// Runs the Parakeet encoder on an NVIDIA card through the driver library, which loads at run time.
+namespace murmur
+
+pub shareable extern service ParakeetCudaOs {
+    fn open(name: std.ffi.CStr, flags: i32) -> std.ffi.MutPtr<u8> = "dlopen"
+    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> std.ffi.MutPtr<u8> = "dlsym"
+    fn close(handle: std.ffi.MutPtr<u8>) -> i32 = "dlclose"
+    @indirect fn call(fp: u64) -> i32
+    @indirect fn call_one(fp: u64, a: u64) -> i32
+    @indirect fn call_three(fp: u64, a: u64, b: u64, c: u64) -> i32
+    @indirect fn read_number(fp: u64, @ptr mut out: [i32]) -> i32
+    @indirect fn read_number_of(fp: u64, @ptr mut out: [i32], a: u64) -> i32
+    @indirect fn read_attribute(fp: u64, @ptr mut out: [i32], attribute: u64, device: u64) -> i32
+    @indirect fn read_word_of(fp: u64, @ptr mut out: [u64], a: u64) -> i32
+    @indirect fn read_memory(fp: u64, @ptr mut free: [u64], @ptr mut total: [u64]) -> i32
+    @indirect fn read_text(fp: u64, @ptr mut out: [u8], cap: u64, device: u64) -> i32
+    @indirect fn upload(fp: u64, to: u64, @ptr from: [u8], len: u64) -> i32
+    @indirect fn download(fp: u64, @ptr mut to: [f32], from: u64, len: u64) -> i32
+    @indirect fn load_module(fp: u64, @ptr mut out: [u64], @ptr source: [u8], count: u64, keys: u64, values: u64) -> i32
+    @indirect fn find_kernel(fp: u64, @ptr mut out: [u64], module: u64, name: std.ffi.CStr) -> i32
+    @indirect fn launch(
+        fp: u64, kernel: u64, grid_x: u64, grid_y: u64, grid_z: u64, threads: u64, one_y: u64, one_z: u64,
+        shared: u64, stream: u64, params: u64, extra: u64,
+    ) -> i32
+}
+
+/// The driver entry points this engine calls.
+pub struct ParakeetCudaApi {
+    lib: std.ffi.MutPtr<u8>
+    init: u64
+    device_count: u64
+    device_get: u64
+    device_name: u64
+    device_bus: u64
+    device_attribute: u64
+    context_retain: u64
+    context_release: u64
+    context_use: u64
+    context_wait: u64
+    memory_info: u64
+    memory_alloc: u64
+    memory_free: u64
+    memory_fill: u64
+    host_alloc: u64
+    host_free: u64
+    upload: u64
+    download: u64
+    module_load: u64
+    module_unload: u64
+    module_kernel: u64
+    launch: u64
+}
+
+/// One usable card. `id` is its PCI address, which stays the same when CUDA reorders devices.
+@derive(Eq)
+pub struct ParakeetCard { pub id: str, pub name: str, pub device: u64 }
+
+priv const PK_RTLD_NOW: i32 = 2
+priv const PK_COMPUTE_MAJOR: u64 = 75
+priv const PK_COMPUTE_MINOR: u64 = 76
+/// `multiply` uses a tensor core instruction that arrived with compute capability 7.5.
+priv const PK_OLDEST_COMPUTE: i32 = 75
+priv const PK_TEXT_CAP: u64 = 256
+priv const PK_PARAM_PAGE: u64 = 4096
+priv const PK_PARAM_HEADER: u64 = 64
+/// Encoder frames the convolutions handle at once, which bounds their memory.
+priv const PK_STEM_BATCH: u64 = 256
+/// Attention rows computed at once, which bounds the score memory of long clips.
+priv const PK_QUERY_BATCH: u64 = 1024
+/// Room for 40 seconds. Longer clips grow it.
+priv const PK_FIRST_CAPACITY: u64 = 512
+priv const PK_WAIT_BLOCKS: u64 = 4
+
+/// Loads the driver, or returns `.None` on a machine without one.
+pub fn ParakeetCudaApi.open() -> Option<ParakeetCudaApi> needs { ParakeetCudaOs } {
+    let lib = ParakeetCudaOs.open(c"libcuda.so.1", PK_RTLD_NOW)
+    if lib.is_null() { return .None }
+    let api = ParakeetCudaApi {
+        lib,
+        init: ParakeetCudaOs.sym(lib, c"cuInit").raw(),
+        device_count: ParakeetCudaOs.sym(lib, c"cuDeviceGetCount").raw(),
+        device_get: ParakeetCudaOs.sym(lib, c"cuDeviceGet").raw(),
+        device_name: ParakeetCudaOs.sym(lib, c"cuDeviceGetName").raw(),
+        device_bus: ParakeetCudaOs.sym(lib, c"cuDeviceGetPCIBusId").raw(),
+        device_attribute: ParakeetCudaOs.sym(lib, c"cuDeviceGetAttribute").raw(),
+        context_retain: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRetain").raw(),
+        context_release: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRelease_v2").raw(),
+        context_use: ParakeetCudaOs.sym(lib, c"cuCtxSetCurrent").raw(),
+        context_wait: ParakeetCudaOs.sym(lib, c"cuCtxSynchronize").raw(),
+        memory_info: ParakeetCudaOs.sym(lib, c"cuMemGetInfo_v2").raw(),
+        memory_alloc: ParakeetCudaOs.sym(lib, c"cuMemAlloc_v2").raw(),
+        memory_free: ParakeetCudaOs.sym(lib, c"cuMemFree_v2").raw(),
+        memory_fill: ParakeetCudaOs.sym(lib, c"cuMemsetD8_v2").raw(),
+        host_alloc: ParakeetCudaOs.sym(lib, c"cuMemAllocHost_v2").raw(),
+        host_free: ParakeetCudaOs.sym(lib, c"cuMemFreeHost").raw(),
+        upload: ParakeetCudaOs.sym(lib, c"cuMemcpyHtoD_v2").raw(),
+        download: ParakeetCudaOs.sym(lib, c"cuMemcpyDtoH_v2").raw(),
+        module_load: ParakeetCudaOs.sym(lib, c"cuModuleLoadDataEx").raw(),
+        module_unload: ParakeetCudaOs.sym(lib, c"cuModuleUnload").raw(),
+        module_kernel: ParakeetCudaOs.sym(lib, c"cuModuleGetFunction").raw(),
+        launch: ParakeetCudaOs.sym(lib, c"cuLaunchKernel").raw(),
+    }
+    if !api.is_complete() || ParakeetCudaOs.call_one(api.init, 0) != 0 {
+        api.close()
+        return .None
+    }
+    .Some(api)
+}
+
+priv fn ParakeetCudaApi.is_complete(api: ParakeetCudaApi) -> bool {
+    let entries: [u64; 22] = [
+        api.init, api.device_count, api.device_get, api.device_name, api.device_bus, api.device_attribute,
+        api.context_retain, api.context_release, api.context_use, api.context_wait, api.memory_info,
+        api.memory_alloc, api.memory_free, api.memory_fill, api.host_alloc, api.host_free, api.upload,
+        api.download, api.module_load, api.module_unload, api.module_kernel, api.launch,
+    ]
+    for entry in entries { if entry == 0 { return false } }
+    true
+}
+
+pub fn ParakeetCudaApi.close(api: ParakeetCudaApi) needs { ParakeetCudaOs } { let _ = ParakeetCudaOs.close(api.lib) }
+
+/// Text up to the first zero byte. PCI addresses are compared in lowercase.
+priv fn pk_driver_text(raw: [u8], lowercase: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 0 { break }
+        out.push_byte(if lowercase { std.text.ascii_lower(b) } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Lists the cards that can run the kernels, in the driver's order.
+pub fn ParakeetCudaApi.cards(api: ParakeetCudaApi) -> Vec<ParakeetCard> needs { ParakeetCudaOs } {
+    let cards: Vec<ParakeetCard> = []
+    let number: [i32; 1] = [0]
+    if ParakeetCudaOs.read_number(api.device_count, mut number) != 0 { return cards }
+    for i in 0..std.num.max(number[0], 0).to_u64() {
+        if ParakeetCudaOs.read_number_of(api.device_get, mut number, i) != 0 { continue }
+        let device = number[0].to_u64()
+        let major: [i32; 1] = [0]
+        let minor: [i32; 1] = [0]
+        let _ = ParakeetCudaOs.read_attribute(api.device_attribute, mut major, PK_COMPUTE_MAJOR, device)
+        let _ = ParakeetCudaOs.read_attribute(api.device_attribute, mut minor, PK_COMPUTE_MINOR, device)
+        if major[0] * 10 + minor[0] < PK_OLDEST_COMPUTE { continue }
+        let bus = Vec.filled<u8>(PK_TEXT_CAP, 0u8)
+        let name = Vec.filled<u8>(PK_TEXT_CAP, 0u8)
+        if ParakeetCudaOs.read_text(api.device_bus, mut bus, PK_TEXT_CAP, device) != 0 { continue }
+        if ParakeetCudaOs.read_text(api.device_name, mut name, PK_TEXT_CAP, device) != 0 { continue }
+        cards.push(ParakeetCard { id: pk_driver_text(bus, true), name: pk_driver_text(name, false), device })
+    }
+    cards
+}
+
+priv fn pk_expect(call: str, code: i32) fails { ParakeetError } {
+    if code != 0 { fail ParakeetError.Device { call: call.clone(), code } }
+}
+
+/// Free video memory in bytes, or zero when the card cannot be opened.
+pub fn ParakeetCudaApi.free_memory(api: ParakeetCudaApi, card: ParakeetCard) -> u64 needs { ParakeetCudaOs } {
+    let context: [u64; 1] = [0]
+    if ParakeetCudaOs.read_word_of(api.context_retain, mut context, card.device) != 0 { return 0 }
+    let free: [u64; 1] = [0]
+    let total: [u64; 1] = [0]
+    let ok = ParakeetCudaOs.call_one(api.context_use, context[0]) == 0
+        && ParakeetCudaOs.read_memory(api.memory_info, mut free, mut total) == 0
+    let _ = ParakeetCudaOs.call_one(api.context_use, 0)
+    let _ = ParakeetCudaOs.call_one(api.context_release, card.device)
+    if ok { free[0] } else { 0 }
+}
+
+/// A matrix or vector in video memory. Quantized matrices expand to half floats before use.
+@derive(Copy)
+priv struct ParakeetCudaTensor { quantized: bool = false, at: u64, rows: u64, cols: u64 }
+
+priv struct ParakeetCudaMixer { norm: ParakeetNorm<ParakeetCudaTensor>, up: ParakeetCudaTensor, taps: ParakeetCudaTensor, down: ParakeetCudaTensor }
+
+priv struct ParakeetCudaBlock {
+    before: ParakeetFeed<ParakeetCudaTensor>
+    attention: ParakeetAttention<ParakeetCudaTensor>
+    mixer: ParakeetCudaMixer
+    after: ParakeetFeed<ParakeetCudaTensor>
+    norm: ParakeetNorm<ParakeetCudaTensor>
+}
+
+/// How a tensor from the file changes on its way to the card.
+priv enum ParakeetPack {
+    Blocks { t: ParakeetTensor }
+    Halves { t: ParakeetTensor }
+    Floats { t: ParakeetTensor }
+    Taps { t: ParakeetTensor }
+    Flat { t: ParakeetTensor, channels: u64 }
+    Mixer { m: ParakeetMixer }
+}
+
+priv fn ParakeetPack.byte_len(p: ParakeetPack) -> u64 {
+    match p {
+        .Blocks(t) => t.elements() / PK_BLOCK * PK_CUDA_BLOCK,
+        .Halves(t) | .Flat { t, .. } => t.elements() * 2,
+        .Floats(t) | .Taps(t) => t.elements() * 4,
+        .Mixer(m) => (m.depthwise.cols + 1) * m.depthwise.rows * 4,
+    }
+}
+
+priv fn ParakeetPack.build(p: ParakeetPack, file: [u8]) -> Vec<u8> {
+    match p {
+        .Blocks(t) => pk_word_blocks(t.bytes(file)),
+        .Halves(t) => pk_half_bytes(t.floats(file)),
+        .Floats(t) => pk_float_bytes(t.floats(file)),
+        .Taps(t) => pk_float_bytes(pk_turn_taps(t.floats(file))),
+        .Flat { t, channels } => pk_half_bytes(pk_turn_flat(t.floats(file), channels, t.cols / channels)),
+        .Mixer(m) => pk_float_bytes(pk_fold_batch_norm(file, m)),
+    }
+}
+
+/// Pads Q8_0 blocks from 34 to 36 bytes, so that kernels can load whole words.
+priv fn pk_word_blocks(src: [u8]) -> Vec<u8> {
+    let blocks = src.len() / PK_BLOCK_BYTES
+    let out = Vec.filled<u8>(blocks * PK_CUDA_BLOCK, 0u8)
+    for b in 0..blocks {
+        let from = b * PK_BLOCK_BYTES
+        let to = b * PK_CUDA_BLOCK
+        for i in 0..2u64 {
+            out[to + i] = src[from + i]
+            std.simd.u8x16.store(std.simd.u8x16.load(src, from + 2 + i * 16), mut out, to + 4 + i * 16)
+        }
+    }
+    out
+}
+
+priv fn pk_half_bytes(values: [f32]) -> Vec<u8> {
+    let out = Vec.filled<u8>(values.len() * 2, 0u8)
+    for i in 0..values.len() {
+        let bits = values[i].to_f16().to_bits()
+        out[i * 2] = (bits & 255u16).to_u8()
+        out[i * 2 + 1] = (bits >> 8u16).to_u8()
+    }
+    out
+}
+
+priv fn pk_float_bytes(values: [f32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(values.len() * 4)
+    for v in values { out.push_u32_le(v.to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct ParakeetUpload { pack: ParakeetPack, at: u64 }
+
+/// Assigns every tensor its place in one block of video memory that starts at `base`.
+priv struct ParakeetPlan { base: u64, size: u64, uploads: Vec<ParakeetUpload> }
+
+priv fn pk_round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+priv fn ParakeetPlan.place(mut p: ParakeetPlan, move pack: ParakeetPack) -> u64 {
+    let at = p.base + p.size
+    p.size += pk_round_up(pack.byte_len(), 256)
+    p.uploads.push(ParakeetUpload { pack: move pack, at })
+    at
+}
+
+priv fn ParakeetPlan.vector(mut p: ParakeetPlan, t: ParakeetTensor) -> ParakeetCudaTensor {
+    ParakeetCudaTensor { at: p.place(.Floats(t)), rows: t.rows, cols: t.cols }
+}
+
+priv fn ParakeetPlan.matrix(mut p: ParakeetPlan, t: ParakeetTensor) -> ParakeetCudaTensor {
+    let quantized = t.kind == .Q8_0
+    ParakeetCudaTensor { quantized, at: p.place(if quantized { .Blocks(t) } else { .Halves(t) }), rows: t.rows, cols: t.cols }
+}
+
+priv fn ParakeetPlan.norm(mut p: ParakeetPlan, n: ParakeetNorm<ParakeetTensor>) -> ParakeetNorm<ParakeetCudaTensor> {
+    ParakeetNorm<ParakeetCudaTensor> { scale: p.vector(n.scale), bias: p.vector(n.bias) }
+}
+
+priv fn ParakeetPlan.linear(mut p: ParakeetPlan, l: ParakeetLinear<ParakeetTensor>) -> ParakeetLinear<ParakeetCudaTensor> {
+    ParakeetLinear<ParakeetCudaTensor> { weight: p.matrix(l.weight), bias: p.vector(l.bias) }
+}
+
+priv fn ParakeetPlan.taps(mut p: ParakeetPlan, l: ParakeetLinear<ParakeetTensor>) -> ParakeetLinear<ParakeetCudaTensor> {
+    let weight = ParakeetCudaTensor { at: p.place(.Taps(l.weight)), rows: PK_TAPS, cols: l.weight.rows }
+    ParakeetLinear<ParakeetCudaTensor> { weight, bias: p.vector(l.bias) }
+}
+
+priv fn ParakeetPlan.feed(mut p: ParakeetPlan, f: ParakeetFeed<ParakeetTensor>) -> ParakeetFeed<ParakeetCudaTensor> {
+    ParakeetFeed<ParakeetCudaTensor> { norm: p.norm(f.norm), up: p.matrix(f.up), down: p.matrix(f.down) }
+}
+
+priv fn ParakeetPlan.stem(mut p: ParakeetPlan, s: ParakeetStem<ParakeetTensor>) -> ParakeetStem<ParakeetCudaTensor> {
+    let flat = s.out.weight
+    ParakeetStem<ParakeetCudaTensor> {
+        first: p.taps(s.first),
+        second: p.taps(s.second),
+        second_mix: p.linear(s.second_mix),
+        third: p.taps(s.third),
+        third_mix: p.linear(s.third_mix),
+        out: ParakeetLinear<ParakeetCudaTensor> {
+            weight: ParakeetCudaTensor { at: p.place(.Flat { t: flat, channels: s.first.weight.rows }), rows: flat.rows, cols: flat.cols },
+            bias: p.vector(s.out.bias),
+        },
+    }
+}
+
+priv fn ParakeetPlan.block(mut p: ParakeetPlan, b: ParakeetBlock) -> ParakeetCudaBlock {
+    let a = b.attention
+    let m = b.mixer
+    ParakeetCudaBlock {
+        before: p.feed(b.before),
+        attention: ParakeetAttention<ParakeetCudaTensor> {
+            norm: p.norm(a.norm),
+            query: p.matrix(a.query),
+            key: p.matrix(a.key),
+            value: p.matrix(a.value),
+            out: p.matrix(a.out),
+            position: p.matrix(a.position),
+            content: p.vector(a.content),
+            place: p.vector(a.place),
+        },
+        mixer: ParakeetCudaMixer {
+            norm: p.norm(m.norm),
+            up: p.matrix(m.up),
+            taps: ParakeetCudaTensor { at: p.place(.Mixer(m.clone())), rows: m.depthwise.cols, cols: m.depthwise.rows },
+            down: p.matrix(m.down),
+        },
+        after: p.feed(b.after),
+        norm: p.norm(b.norm),
+    }
+}
+
+@derive(Copy)
+priv struct ParakeetKernels {
+    dequantize: u64 = 0
+    multiply: u64 = 0
+    blend: u64 = 0
+    normalize: u64 = 0
+    mix: u64 = 0
+    halve: u64 = 0
+}
+
+/// Working memory for clips of up to `frames` encoder frames. Sizes are in `lay_out`.
+priv struct ParakeetBuffers {
+    base: u64 = 0
+    frames: u64 = 0
+    mel: u64 = 0
+    stem_a: u64 = 0
+    stem_b: u64 = 0
+    stem_c: u64 = 0
+    hidden: u64 = 0
+    normed: u64 = 0
+    wide: u64 = 0
+    content: u64 = 0
+    place: u64 = 0
+    key: u64 = 0
+    value_t: u64 = 0
+    angles: u64 = 0
+    positions: u64 = 0
+    content_scores: u64 = 0
+    place_scores: u64 = 0
+    weights: u64 = 0
+    mixed: u64 = 0
+    dense: u64 = 0
+    size: u64 = 0
+}
+
+priv fn ParakeetBuffers.reserve(mut b: ParakeetBuffers, bytes: u64) -> u64 {
+    let at = b.base + b.size
+    b.size += pk_round_up(bytes, 256)
+    at
+}
+
+priv fn ParakeetBuffers.lay_out(h: ParakeetShape, frames: u64, base: u64) -> ParakeetBuffers {
+    let b = ParakeetBuffers { base, frames }
+    let state = h.state
+    let stem = PK_STEM_BATCH + 1
+    let queries = std.num.min(frames, PK_QUERY_BATCH)
+    b.mel = b.reserve(stem * 8 * h.mels * 2)
+    b.stem_a = b.reserve(stem * 4 * h.mels / 2 * h.channels * 2)
+    b.stem_b = b.reserve(stem * 2 * h.mels / 4 * h.channels * 2)
+    b.stem_c = b.reserve(stem * 2 * h.mels / 4 * h.channels * 2)
+    b.hidden = b.reserve(frames * state * 4)
+    b.normed = b.reserve(frames * state * 2)
+    b.wide = b.reserve(frames * state * 8)
+    b.content = b.reserve(frames * state * 2)
+    b.place = b.reserve(frames * state * 2)
+    b.key = b.reserve(frames * state * 2)
+    b.value_t = b.reserve(frames * state * 2)
+    b.angles = b.reserve(frames * 2 * state * 2)
+    b.positions = b.reserve(frames * 2 * state * 2)
+    b.content_scores = b.reserve(h.heads * queries * frames * 4)
+    b.place_scores = b.reserve(h.heads * queries * (frames + queries) * 4)
+    b.weights = b.reserve(h.heads * queries * frames * 2)
+    b.mixed = b.reserve(frames * state * 2)
+    b.dense = b.reserve(state * state * 8)
+    b
+}
+
+/// The Parakeet encoder on one card. Strides below count bytes.
+pub linear struct ParakeetCuda {
+    api: ParakeetCudaApi
+    device: u64
+    context: u64
+    module: u64
+    kernels: ParakeetKernels
+    params: u64
+    weights: u64
+    buffers: ParakeetBuffers
+    stem: ParakeetStem<ParakeetCudaTensor>
+    blocks: Vec<ParakeetCudaBlock>
+    joint: ParakeetLinear<ParakeetCudaTensor>
+    shape: ParakeetShape
+}
+
+/// Loads the encoder onto `card`. A failed step releases everything it took, except the driver
+/// library, which stays with the caller.
+pub fn ParakeetCuda.open(api: ParakeetCudaApi, card: ParakeetCard, file: [u8], shape: ParakeetShape, encoder: ParakeetEncoder) -> ParakeetCuda needs { ParakeetCudaOs, std.Unsafe, std.tasks.Tasks } fails { ParakeetError } {
+    let context: [u64; 1] = [0]
+    pk_expect("cuDevicePrimaryCtxRetain", ParakeetCudaOs.read_word_of(api.context_retain, mut context, card.device))?
+    let none = ParakeetPlan { base: 0, size: 0, uploads: [] }
+    let net = ParakeetCuda {
+        api: api.clone(),
+        device: card.device,
+        context: context[0],
+        module: 0,
+        kernels: ParakeetKernels {},
+        params: 0,
+        weights: 0,
+        buffers: ParakeetBuffers {},
+        stem: none.stem(encoder.stem),
+        blocks: [none.block(b) for b in encoder.blocks],
+        joint: none.linear(encoder.joint),
+        shape: shape.clone(),
+    }
+    let ready = try net.fill(file, encoder, none.size)
+    match ready {
+        .Ok(_) => net,
+        .Err(e) => {
+            net.release()
+            fail e
+        },
+    }
+}
+
+/// `size` is how much the weights take.
+priv fn ParakeetCuda.fill(mut net: ParakeetCuda, file: [u8], encoder: ParakeetEncoder, size: u64) needs { ParakeetCudaOs, std.Unsafe, std.tasks.Tasks } fails { ParakeetError } {
+    let api = net.api
+    net.enter()?
+    let word: [u64; 1] = [0]
+    pk_expect("cuMemAllocHost", ParakeetCudaOs.read_word_of(api.host_alloc, mut word, PK_PARAM_PAGE))?
+    net.params = word[0]
+    let source = std.bytes.of_str(pk_ptx())
+    source.push(0u8)
+    pk_expect("cuModuleLoadDataEx", ParakeetCudaOs.load_module(api.module_load, mut word, source, 0, 0, 0))?
+    net.module = word[0]
+    net.kernels = ParakeetKernels {
+        dequantize: net.kernel(c"dequantize")?,
+        multiply: net.kernel(c"multiply")?,
+        blend: net.kernel(c"blend")?,
+        normalize: net.kernel(c"normalize")?,
+        mix: net.kernel(c"mix")?,
+        halve: net.kernel(c"halve")?,
+    }
+    net.grow(PK_FIRST_CAPACITY)?
+    pk_expect("cuMemAlloc", ParakeetCudaOs.read_word_of(api.memory_alloc, mut word, size))?
+    net.weights = word[0]
+    let plan = ParakeetPlan { base: net.weights, size: 0, uploads: [] }
+    net.stem = plan.stem(encoder.stem)
+    net.blocks = [plan.block(b) for b in encoder.blocks]
+    net.joint = plan.linear(encoder.joint)
+    let at: u64 = 0
+    while at < plan.uploads.len() {
+        let batch = plan.uploads[at..std.num.min(at + 32, plan.uploads.len())]
+        let packed = std.tasks.par_map(batch, |u| u.pack.build(file))
+        for i in 0..batch.len() {
+            pk_expect("cuMemcpyHtoD", ParakeetCudaOs.upload(api.upload, batch[i].at, packed[i], packed[i].len()))?
+        }
+        at += batch.len()
+    }
+}
+
+/// Makes room for clips of `frames` encoder frames.
+priv fn ParakeetCuda.grow(mut net: ParakeetCuda, frames: u64) needs { ParakeetCudaOs } fails { ParakeetError } {
+    if frames <= net.buffers.frames { return }
+    if net.buffers.base != 0 { pk_expect("cuMemFree", ParakeetCudaOs.call_one(net.api.memory_free, net.buffers.base))? }
+    net.buffers = ParakeetBuffers {}
+    let room = pk_round_up(frames, PK_FIRST_CAPACITY)
+    let size = ParakeetBuffers.lay_out(net.shape, room, 0).size
+    let word: [u64; 1] = [0]
+    pk_expect("cuMemAlloc", ParakeetCudaOs.read_word_of(net.api.memory_alloc, mut word, size))?
+    net.buffers = ParakeetBuffers.lay_out(net.shape, room, word[0])
+    pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(net.api.memory_fill, word[0], 0, size))?
+}
+
+priv fn ParakeetCuda.kernel(net: ParakeetCuda, name: std.ffi.CStr) -> u64 needs { ParakeetCudaOs } fails { ParakeetError } {
+    let word: [u64; 1] = [0]
+    pk_expect("cuModuleGetFunction", ParakeetCudaOs.find_kernel(net.api.module_kernel, mut word, net.module, name))?
+    word[0]
+}
+
+/// Gives back what the card holds.
+priv fn ParakeetCuda.release(move net: ParakeetCuda) needs { ParakeetCudaOs } {
+    let ParakeetCuda { api, device, context, module, params, weights, buffers, .. } = move net
+    let _ = ParakeetCudaOs.call_one(api.context_use, context)
+    let _ = ParakeetCudaOs.call(api.context_wait)
+    if weights != 0 { let _ = ParakeetCudaOs.call_one(api.memory_free, weights) }
+    if buffers.base != 0 { let _ = ParakeetCudaOs.call_one(api.memory_free, buffers.base) }
+    if params != 0 { let _ = ParakeetCudaOs.call_one(api.host_free, params) }
+    if module != 0 { let _ = ParakeetCudaOs.call_one(api.module_unload, module) }
+    let _ = ParakeetCudaOs.call_one(api.context_use, 0)
+    let _ = ParakeetCudaOs.call_one(api.context_release, device)
+}
+
+pub fn ParakeetCuda.close(move net: ParakeetCuda) needs { ParakeetCudaOs } {
+    let api = net.api
+    net.release()
+    api.close()
+}
+
+/// Binds the context to the calling thread, which may differ between calls.
+priv fn ParakeetCuda.enter(net: ParakeetCuda) needs { ParakeetCudaOs } fails { ParakeetError } {
+    pk_expect("cuCtxSetCurrent", ParakeetCudaOs.call_one(net.api.context_use, net.context))?
+}
+
+priv fn ParakeetCuda.wait(net: ParakeetCuda) needs { ParakeetCudaOs } fails { ParakeetError } {
+    pk_expect("cuCtxSynchronize", ParakeetCudaOs.call(net.api.context_wait))?
+}
+
+priv bundle ParakeetGpu = { ParakeetCudaOs, std.Unsafe }
+
+/// Queues a kernel. The driver copies `params` out of the shared page before this returns.
+priv fn ParakeetCuda.launch(net: ParakeetCuda, kernel: u64, grid: (u64, u64, u64), threads: u64, params: [u64]) needs { ParakeetGpu } fails { ParakeetError } {
+    let page = std.ffi.MutPtr.from_raw<u64>(net.params)
+    let first = PK_PARAM_HEADER / 8
+    for i in 0..params.len() { page.write_at(first + i, params[i]) }
+    page.write_at(5, params.len() * 8)
+    let extra: [u64; 5] = [1, net.params + PK_PARAM_HEADER, 2, net.params + 40, 0]
+    for i in 0..5u64 { page.write_at(i, extra[i]) }
+    pk_expect("cuLaunchKernel", ParakeetCudaOs.launch(net.api.launch, kernel, grid.0, grid.1, grid.2, threads, 1, 1, 0, 0, 0, net.params))?
+}
+
+/// `n` rows of `k` half floats times `m` rows of weights, once per head. The steps lead from one
+/// head to the next.
+priv struct ParakeetProduct {
+    x: u64
+    x_stride: u64
+    w: u64
+    w_stride: u64
+    out: u64
+    out_stride: u64
+    n: u64
+    m: u64
+    k: u64
+    bias: u64 = 0
+    residual: u64 = 0
+    flags: u64 = PK_OUT_HALF
+    scale: f32 = 1.0f32
+    heads: u64 = 1
+    x_step: u64 = 0
+    w_step: u64 = 0
+    out_step: u64 = 0
+}
+
+priv fn ParakeetCuda.multiply(net: ParakeetCuda, p: ParakeetProduct) needs { ParakeetGpu } fails { ParakeetError } {
+    let params: [u64; 16] = [
+        p.x, p.x_stride, p.w, p.w_stride, p.out, p.out_stride, p.n, p.m, p.k, p.bias, p.residual, p.flags,
+        p.scale.to_bits().to_u64(), p.x_step, p.w_step, p.out_step,
+    ]
+    net.launch(net.kernels.multiply, (pk_round_up(p.m, PK_TILE) / PK_TILE, pk_round_up(p.n, PK_TILE) / PK_TILE, p.heads), 512, params)?
+}
+
+/// Returns the address of `t` as half floats, expanding it into scratch memory if needed. The
+/// next call reuses that memory, which is safe because kernels run in order.
+priv fn ParakeetCuda.dense(net: ParakeetCuda, t: ParakeetCudaTensor) -> u64 needs { ParakeetGpu } fails { ParakeetError } {
+    if !t.quantized { return t.at }
+    let blocks = t.rows * t.cols / PK_BLOCK
+    net.launch(net.kernels.dequantize, (pk_round_up(blocks, 256) / 256, 1, 1), 256, [t.at, net.buffers.dense, blocks])?
+    net.buffers.dense
+}
+
+/// `n` rows of half floats through a weight matrix.
+priv fn ParakeetCuda.apply(net: ParakeetCuda, t: ParakeetCudaTensor, bias: u64, x: u64, n: u64, out: u64, flags: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    let width: u64 = if flags & PK_OUT_HALF != 0 { 2 } else { 4 }
+    net.multiply(ParakeetProduct {
+        x, x_stride: t.cols * 2, w: net.dense(t)?, w_stride: t.cols * 2, out, out_stride: t.rows * width,
+        n, m: t.rows, k: t.cols, bias, flags,
+    })?
+}
+
+/// Adds `scale` times the product to the hidden state.
+priv fn ParakeetCuda.add_to_hidden(net: ParakeetCuda, t: ParakeetCudaTensor, x: u64, n: u64, scale: f32) needs { ParakeetGpu } fails { ParakeetError } {
+    let hidden = net.buffers.hidden
+    net.multiply(ParakeetProduct {
+        x, x_stride: t.cols * 2, w: net.dense(t)?, w_stride: t.cols * 2, out: hidden, out_stride: t.rows * 4,
+        n, m: t.rows, k: t.cols, residual: hidden, flags: 0, scale,
+    })?
+}
+
+/// Normalizes the hidden state into half floats at `normed`, or in place.
+priv fn ParakeetCuda.normalize(net: ParakeetCuda, norm: ParakeetNorm<ParakeetCudaTensor>, n: u64, in_place: bool) needs { ParakeetGpu } fails { ParakeetError } {
+    let b = net.buffers
+    let (out, half): (u64, u64) = if in_place { (b.hidden, 0) } else { (b.normed, 1) }
+    net.launch(net.kernels.normalize, (pk_round_up(n, 8) / 8, 1, 1), 256, [b.hidden, norm.scale.at, norm.bias.at, out, n, net.shape.state, half])?
+}
+
+priv fn ParakeetCuda.feed_forward(net: ParakeetCuda, f: ParakeetFeed<ParakeetCudaTensor>, n: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    let b = net.buffers
+    net.normalize(f.norm, n, false)?
+    net.apply(f.up, 0, b.normed, n, b.wide, PK_SILU | PK_OUT_HALF)?
+    net.add_to_hidden(f.down, b.wide, n, 0.5f32)?
+}
+
+priv fn ParakeetCuda.mix_frames(net: ParakeetCuda, m: ParakeetCudaMixer, n: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    let b = net.buffers
+    let state = net.shape.state
+    net.normalize(m.norm, n, false)?
+    net.apply(m.up, 0, b.normed, n, b.wide, PK_OUT_HALF)?
+    net.launch(net.kernels.mix, (pk_round_up(state, 256) / 256, n, 1), 256, [b.wide, m.taps.at, b.mixed, n, state, m.taps.rows])?
+    net.add_to_hidden(m.down, b.mixed, n, 1.0f32)?
+}
+
+/// The keys and positions that a batch of queries can reach.
+@derive(Copy, Eq)
+pub struct ParakeetSpan {
+    pub first_key: u64
+    pub keys: u64
+    pub first_place: u64
+    pub places: u64
+    /// Query q finds key k at position `offset + k - q`, all counted from the first ones. This
+    /// wraps around for keys out of reach.
+    pub offset: u32
+}
+
+/// Position `reach + k - q` belongs to key k and query q. Keys start at a multiple of 32, which
+/// keeps their loads aligned.
+pub fn pk_span(first: u64, count: u64, frames: u64, reach: u64) -> ParakeetSpan {
+    let first_key = (first - std.num.min(first, reach)) / 32 * 32
+    let keys = std.num.min(frames, first + count + reach) - first_key
+    let last = first + count - 1
+    let lowest = reach + first_key
+    let first_place = lowest - std.num.min(lowest, last)
+    let places = std.num.min(reach * 2, reach + first_key + keys - 1 - first) + 1 - first_place
+    let offset = lowest.to_u32().wrapping_sub((first + first_place).to_u32())
+    ParakeetSpan { first_key, keys, first_place, places, offset }
+}
+
+priv fn ParakeetCuda.attend(net: ParakeetCuda, a: ParakeetAttention<ParakeetCudaTensor>, n: u64, reach: u64, abort: std.sync.Atomic<bool>) needs { ParakeetGpu } fails { ParakeetError } {
+    let b = net.buffers
+    let state = net.shape.state
+    let heads = net.shape.heads
+    let width = state / heads
+    let stride = pk_round_up(n, PK_BLOCK) * 2
+    let shrink = 1.0f32 / width.to_f32().sqrt()
+    net.normalize(a.norm, n, false)?
+    net.apply(a.query, a.content.at, b.normed, n, b.content, PK_OUT_HALF)?
+    net.apply(a.query, a.place.at, b.normed, n, b.place, PK_OUT_HALF)?
+    net.apply(a.key, 0, b.normed, n, b.key, PK_OUT_HALF)?
+    net.apply(a.position, 0, b.angles, reach * 2 + 1, b.positions, PK_OUT_HALF)?
+    net.multiply(ParakeetProduct {
+        x: net.dense(a.value)?, x_stride: state * 2, w: b.normed, w_stride: state * 2, out: b.value_t, out_stride: stride,
+        n: state, m: n, k: state,
+    })?
+    let first: u64 = 0
+    while first < n {
+        let count = std.num.min(n - first, PK_QUERY_BATCH)
+        let span = pk_span(first, count, n, reach)
+        let padded = pk_round_up(span.keys, PK_BLOCK)
+        let scored = ParakeetProduct {
+            x: b.content + first * state * 2, x_stride: state * 2, w: b.key + span.first_key * state * 2, w_stride: state * 2,
+            out: b.content_scores, out_stride: padded * 4, n: count, m: span.keys, k: width, flags: 0, scale: shrink,
+            heads, x_step: width * 2, w_step: width * 2, out_step: count * padded * 4,
+        }
+        net.multiply(scored)?
+        net.multiply(ParakeetProduct {
+            x: b.place + first * state * 2, w: b.positions + span.first_place * state * 2,
+            out: b.place_scores, out_stride: span.places * 4, m: span.places, out_step: count * span.places * 4, ..scored
+        })?
+        let rows = heads * count
+        net.launch(net.kernels.blend, (pk_round_up(rows, 8) / 8, 1, 1), 256, [
+            b.content_scores, padded * 4, b.place_scores, span.places * 4, b.weights, padded * 2,
+            rows, count, span.keys, padded, span.offset.to_u64(), span.places,
+        ])?
+        net.multiply(ParakeetProduct {
+            x: b.weights, x_stride: padded * 2, w: b.value_t + span.first_key * 2, w_stride: stride,
+            out: b.mixed + first * state * 2, out_stride: state * 2, n: count, m: width, k: padded,
+            heads, x_step: count * padded * 2, w_step: width * stride, out_step: width * 2,
+        })?
+        first += count
+        if first < n { net.pause(abort)? }
+    }
+    net.add_to_hidden(a.out, b.mixed, n, 1.0f32)?
+}
+
+/// Waits for the card, then stops if someone asked for that.
+priv fn ParakeetCuda.pause(net: ParakeetCuda, abort: std.sync.Atomic<bool>) needs { ParakeetCudaOs } fails { ParakeetError } {
+    net.wait()?
+    if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+}
+
+priv fn ParakeetCuda.halve(net: ParakeetCuda, l: ParakeetLinear<ParakeetCudaTensor>, x: u64, frames: u64, bands: u64, inputs: u64, out: u64, relu: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    net.launch(net.kernels.halve, (bands / 2, (frames + 1) / 2, 1), 256, [x, l.weight.at, l.bias.at, out, frames, bands, inputs, net.shape.channels, relu])?
+}
+
+/// Shrinks mel frames 8 times in time and in bands, then projects them into the hidden state.
+priv fn ParakeetCuda.subsample(net: ParakeetCuda, mel: [f32], n: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    let b = net.buffers
+    let s = net.stem
+    let bands = net.shape.mels
+    let channels = net.shape.channels
+    let first: u64 = 0
+    while first < n {
+        let count = std.num.min(n - first, PK_STEM_BATCH)
+        let cut = pk_cut(first, count, mel.len() / bands)
+        let rows = cut.to - cut.from
+        let halves = pk_half_bytes(mel[cut.from * bands..cut.to * bands])
+        pk_expect("cuMemcpyHtoD", ParakeetCudaOs.upload(net.api.upload, b.mel, halves, halves.len()))?
+        net.halve(s.first, b.mel, rows, bands, 1, b.stem_a, 1)?
+        rows = (rows + 1) / 2
+        net.halve(s.second, b.stem_a, rows, bands / 2, channels, b.stem_b, 0)?
+        rows = (rows + 1) / 2
+        net.apply(s.second_mix.weight, s.second_mix.bias.at, b.stem_b, rows * bands / 4, b.stem_c, PK_RELU | PK_OUT_HALF)?
+        net.halve(s.third, b.stem_c, rows, bands / 4, channels, b.stem_b, 0)?
+        rows = (rows + 1) / 2
+        net.apply(s.third_mix.weight, s.third_mix.bias.at, b.stem_b, rows * bands / 8, b.stem_c, PK_RELU | PK_OUT_HALF)?
+        let flat = b.stem_c + cut.dropped * s.out.weight.cols * 2
+        net.apply(s.out.weight, s.out.bias.at, flat, count, b.hidden + first * net.shape.state * 4, 0)?
+        first += count
+    }
+}
+
+/// Encodes mel frames and projects them for the joint network, one row per 80 ms.
+pub fn ParakeetCuda.encode(mut net: ParakeetCuda, mel: [f32], abort: std.sync.Atomic<bool>) -> Vec<f32> needs { ParakeetGpu } fails { ParakeetError } {
+    net.enter()?
+    let h = net.shape
+    let n = (mel.len() / h.mels + 7) / 8
+    let reach = pk_reach(n)
+    net.grow(std.num.max(n, reach + 1))?
+    let angles = pk_half_bytes(pk_positions(reach, h.state))
+    pk_expect("cuMemcpyHtoD", ParakeetCudaOs.upload(net.api.upload, net.buffers.angles, angles, angles.len()))?
+    net.subsample(mel, n)?
+    for i in 0..net.blocks.len() {
+        let block = net.blocks[i]
+        net.feed_forward(block.before, n)?
+        net.attend(block.attention, n, reach, abort)?
+        net.mix_frames(block.mixer, n)?
+        net.feed_forward(block.after, n)?
+        net.normalize(block.norm, n, i + 1 < net.blocks.len())?
+        if i % PK_WAIT_BLOCKS == PK_WAIT_BLOCKS - 1 { net.pause(abort)? }
+    }
+    let count = n * h.predictor
+    let out = Vec.filled<f32>(count, 0.0f32)
+    net.apply(net.joint.weight, net.joint.bias.at, net.buffers.normed, n, net.buffers.hidden, 0)?
+    pk_expect("cuMemcpyDtoH", ParakeetCudaOs.download(net.api.download, mut out, net.buffers.hidden, count * 4))?
+    out
+}

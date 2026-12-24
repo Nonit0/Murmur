@@ -1,0 +1,280 @@
+/// Turns audio into text: prompts, the greedy decoding loop and Whisper's token rules.
+namespace murmur
+
+/// Raised from another thread to stop a transcription.
+pub linear struct AbortFlag { cell: std.sync.Shared<std.sync.Atomic<bool>> }
+
+pub fn AbortFlag.new() -> AbortFlag { AbortFlag { cell: std.sync.Shared.new_atomic<bool>(false) } }
+
+pub fn AbortFlag.share(a: AbortFlag) -> AbortFlag { AbortFlag { cell: a.cell.share() } }
+
+pub fn AbortFlag.cell_share(a: AbortFlag) -> std.sync.Shared<std.sync.Atomic<bool>> { a.cell.share() }
+
+pub fn AbortFlag.set(a: AbortFlag, on: bool) { std.sync.Shared.with(a.cell, |c| c.store(on, .Release)) }
+
+pub fn AbortFlag.is_set(a: AbortFlag) -> bool { std.sync.Shared.with(a.cell, |c| c.load(.Acquire)) }
+
+pub fn AbortFlag.close(move a: AbortFlag) {
+    let AbortFlag { cell } = move a
+    std.sync.Shared.release_atomic(move cell)
+}
+
+pub bundle SpeechHost = { CudaOs, ParakeetCudaOs, std.Unsafe, std.tasks.Tasks }
+
+/// Audio shorter than this gets no timestamps. Longer audio needs them to place the next window.
+priv const UNTIMED_SAMPLES: u64 = 28 * SAMPLE_RATE
+/// Clips under a tenth of a second hold no speech.
+priv const SHORTEST_FRAMES: u64 = 10
+priv const SILENCE_PROBABILITY: f32 = 0.6f32
+priv const SILENCE_CONFIDENCE: f32 = -1.0f32
+/// A timestamp token stands for 20 ms, which is two frames.
+priv const FRAMES_PER_STAMP: u64 = 2
+priv const LATEST_FIRST_STAMP: u64 = 50
+priv const LOOP_TOKENS: u64 = 32
+priv const LONGEST_LOOP: u64 = 8
+
+priv fn silence(mut logits: [f32], from: u64, to: u64) { for i in from..to { logits[i] = std.f32.NEG_INFINITY } }
+
+/// Bars tokens that would break Whisper's timestamp grammar. Stamps come in pairs around text,
+/// never run backwards, and open the transcript.
+priv fn apply_stamp_rules(v: Vocab, spoken: [u64], mut logits: [f32]) {
+    let first = v.first_timestamp()
+    let count = spoken.len()
+    let end = logits.len()
+    if count == 0 {
+        silence(mut logits, 0, first)
+        silence(mut logits, first + LATEST_FIRST_STAMP + 1, end)
+        return
+    }
+    let last_is_stamp = spoken[count - 1] >= first
+    let earlier_is_stamp = count < 2 || spoken[count - 2] >= first
+    if last_is_stamp {
+        if earlier_is_stamp { silence(mut logits, first, end) } else { silence(mut logits, 0, v.end_of_text()) }
+    }
+    let i = count
+    while i > 0 {
+        i -= 1
+        if spoken[i] >= first {
+            let lowest = if last_is_stamp && !earlier_is_stamp { spoken[i] } else { spoken[i] + 1 }
+            silence(mut logits, first, std.num.min(lowest, end))
+            break
+        }
+    }
+    let top = highest(logits)
+    let stamps = std.f32.ln(exp_sum(logits[first..end], top))
+    if stamps > highest(logits[0..first]) - top { silence(mut logits, 0, first) }
+}
+
+/// The most likely token and its log probability.
+priv fn pick(logits: [f32]) -> (u64, f32) {
+    let top = highest(logits)
+    let at: u64 = 0
+    while at + 1 < logits.len() && logits[at] != top { at += 1 }
+    (at, 0.0f32 - std.f32.ln(exp_sum(logits, top)))
+}
+
+/// How many trailing tokens only repeat what came before, or zero.
+pub fn repeated_tail(tokens: [u64]) -> u64 {
+    let count = tokens.len()
+    if count < LOOP_TOKENS { return 0 }
+    for period in 1..LONGEST_LOOP + 1 {
+        for i in count - LOOP_TOKENS + period..count {
+            if tokens[i] != tokens[i - period] { break }
+        } else { return LOOP_TOKENS - period }
+    }
+    0
+}
+
+/// One decoded window: its tokens, and how far the audio is settled.
+priv struct HeardWindow { tokens: Vec<u64>, confidence: f32, no_speech: f32, looped: bool }
+
+/// A loaded model with everything a transcription needs.
+pub linear struct Whisper {
+    map: std.ReadMap
+    file: WhisperFile
+    parts: WhisperParts<Tensor>
+    barred: Vec<u64>
+    cuda: Option<WhisperCuda>
+    cpu: CpuState
+}
+
+priv fn open_card(api: Option<CudaApi>, card: Option<CudaCard>, map: [u8], file: WhisperFile, parts: WhisperParts<Tensor>) -> Option<WhisperCuda> needs { SpeechHost, std.sys.Stdio } {
+    let .Some(driver) = api else { return .None }
+    let .Some(c) = card else { return .None }
+    let opened = try WhisperCuda.open(driver, c, map, file, parts)
+    match move opened {
+        .Ok(net) => .Some(move net),
+        .Err(err) => {
+            log("${c.name} failed, using CPU: ${err.message()}")
+            .None
+        },
+    }
+}
+
+/// Reads the model in `map` and loads it onto `card`, or prepares the CPU. It uses the CPU too when the card fails.
+pub fn Whisper.open(move map: std.ReadMap, api: Option<CudaApi>, card: Option<CudaCard>) -> Whisper needs { SpeechHost, std.sys.Stdio } fails { SpeechError } {
+    let read = try {
+        let file = WhisperFile.parse(map.view_of())?
+        let parts = file.parts()?
+        (move file, move parts)
+    }
+    match move read {
+        .Ok(model) => {
+            let (file, parts) = move model
+            let cuda = open_card(api, card, map.view_of(), file, parts)
+            let barred = barred_tokens(file.vocab)
+            let cpu = if cuda.is_none() { CpuState.new(file.hparams) } else { CpuState {} }
+            Whisper { map: move map, file: move file, parts: move parts, barred: move barred, cuda: move cuda, cpu: move cpu }
+        },
+        .Err(err) => {
+            map.close() ?? ()
+            fail err
+        },
+    }
+}
+
+pub fn Whisper.on_gpu(w: Whisper) -> bool { w.cuda.is_some() }
+
+pub fn Whisper.close(move w: Whisper) needs { SpeechHost } {
+    let Whisper { map, cuda, .. } = move w
+    if move cuda is .Some(net) { net.close() }
+    map.close() ?? ()
+}
+
+/// Tokens a transcript never contains, whatever the audio.
+priv fn barred_tokens(v: Vocab) -> Vec<u64> {
+    let out = v.non_speech()
+    let (from, to) = v.language_span()
+    for id in from..to { out.push(id) }
+    for id in [v.start(), v.translate(), v.transcribe(), v.start_lm(), v.previous(), v.no_speech(), v.no_timestamps()] { out.push(id) }
+    out
+}
+
+priv fn Whisper.feed(mut w: Whisper, tokens: [u64], past: u64) needs { SpeechHost } fails { SpeechError } {
+    let embedded = embed_tokens(w.map.view_of(), w.parts, tokens, past)
+    if w.cuda is .Some(net) { net.decode(embedded, past)? }
+    else { w.cpu.decode(w.map.view_of(), w.parts, w.file.hparams, move embedded, past) }
+}
+
+priv fn Whisper.encode(mut w: Whisper, mel: [f32], abort: AbortFlag) needs { SpeechHost } fails { SpeechError } {
+    if w.cuda is .Some(net) { net.encode(mel, abort)? }
+    else { w.cpu.encode(w.map.view_of(), w.parts, w.file.hparams, mel, abort)? }
+}
+
+/// Scores every vocabulary entry after row `row` of the last `feed` call.
+priv fn Whisper.logits(mut w: Whisper, row: u64, mut out: [f32]) needs { SpeechHost } fails { SpeechError } {
+    if w.cuda is .Some(net) { net.logits(row, mut out)? }
+    else { w.cpu.logits(w.map.view_of(), w.parts, row, mut out) }
+}
+
+/// The language the encoded window most likely holds.
+priv fn Whisper.detect_language(mut w: Whisper, mut logits: [f32]) -> u64 needs { SpeechHost } fails { SpeechError } {
+    w.feed([w.file.vocab.start()], 0)?
+    w.logits(0, mut logits)?
+    let (from, to) = w.file.vocab.language_span()
+    let best = from
+    for id in from..to { if logits[id] > logits[best] { best = id } }
+    best
+}
+
+/// Decodes the encoded window. `history` conditions the text on earlier words.
+priv fn Whisper.decode_window(mut w: Whisper, history: [u64], language: u64, timed: bool, abort: AbortFlag, mut logits: [f32]) -> HeardWindow needs { SpeechHost } fails { SpeechError } {
+    let half = w.file.hparams.n_text_ctx / 2
+    let prefix: Vec<u64> = []
+    if !history.is_empty() {
+        prefix.push(w.file.vocab.previous())
+        for id in history[history.len() - std.num.min(history.len(), half - 1)..] { prefix.push(id) }
+    }
+    let start_row = prefix.len()
+    prefix.push(w.file.vocab.start())
+    prefix.push(language)
+    prefix.push(w.file.vocab.transcribe())
+    if !timed { prefix.push(w.file.vocab.no_timestamps()) }
+    w.feed(prefix, 0)?
+    w.logits(start_row, mut logits)?
+    let top = highest(logits)
+    let no_speech = std.f32.exp(logits[w.file.vocab.no_speech()] - top) / exp_sum(logits, top)
+    w.logits(prefix.len() - 1, mut logits)?
+    let tokens: Vec<u64> = []
+    let total = 0.0f32
+    let looped = false
+    let past = prefix.len()
+    let limit = std.num.min(half - 4, w.file.hparams.n_text_ctx - past)
+    let end_of_text = w.file.vocab.end_of_text()
+    let blank = w.file.vocab.encode(" ")
+    loop {
+        for id in w.barred { logits[id] = std.f32.NEG_INFINITY }
+        if tokens.is_empty() {
+            for id in blank { logits[id] = std.f32.NEG_INFINITY }
+            logits[end_of_text] = std.f32.NEG_INFINITY
+        }
+        if timed { apply_stamp_rules(w.file.vocab, tokens, mut logits) }
+        else { silence(mut logits, w.file.vocab.first_timestamp(), logits.len()) }
+        let (id, chance) = pick(logits)
+        total += chance
+        if id == end_of_text { break }
+        tokens.push(id)
+        let extra = repeated_tail(tokens)
+        if extra > 0 {
+            tokens.truncate(tokens.len() - extra)
+            looped = true
+            break
+        }
+        if tokens.len() >= limit { break }
+        if abort.is_set() { fail SpeechError.Cancelled }
+        w.feed([id], past)?
+        past += 1
+        w.logits(0, mut logits)?
+    }
+    let confidence = total / (tokens.len() + 1).to_f32()
+    HeardWindow { tokens: move tokens, confidence, no_speech, looped }
+}
+
+/// How many tokens of a timed window are settled, and how many frames they cover. Text after
+/// the last pair of stamps may be cut off, so the next window hears it again.
+pub fn settled(first_stamp: u64, tokens: [u64]) -> (u64, u64) {
+    let count = tokens.len()
+    if count >= 2 && tokens[count - 1] >= first_stamp && tokens[count - 2] < first_stamp { return (count, WINDOW_FRAMES) }
+    let i = count
+    while i > 1 {
+        i -= 1
+        if tokens[i] >= first_stamp && tokens[i - 1] >= first_stamp {
+            let frames = (tokens[i - 1] - first_stamp) * FRAMES_PER_STAMP
+            if frames > 0 { return (i, frames) }
+        }
+    }
+    (count, WINDOW_FRAMES)
+}
+
+/// Transcribes 16 kHz mono audio. An unknown `lang`, such as `auto`, makes Whisper detect it.
+pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], prompt: str, lang: str, abort: AbortFlag) -> str needs { SpeechHost } fails { SpeechError } {
+    let total = pcm.len() / MEL_HOP
+    let timed = pcm.len() >= UNTIMED_SAMPLES
+    let mel = log_mel(pcm, w.file.filters)
+    let logits = Vec.filled<f32>(w.file.hparams.n_vocab, 0.0f32)
+    let history = w.file.vocab.encode(prompt)
+    let text: Vec<u64> = []
+    let language = w.file.vocab.language(lang)
+    let seek: u64 = 0
+    while seek + SHORTEST_FRAMES < total {
+        if abort.is_set() { fail SpeechError.Cancelled }
+        w.encode(mel.window(seek), abort)?
+        let spoken_in: u64 = if language is .Some(id) { id } else { w.detect_language(mut logits)? }
+        language = .Some(spoken_in)
+        let window = w.decode_window(history, spoken_in, timed, abort, mut logits)?
+        if window.no_speech > SILENCE_PROBABILITY && window.confidence < SILENCE_CONFIDENCE {
+            seek += WINDOW_FRAMES
+            continue
+        }
+        let (count, frames) = if timed { settled(w.file.vocab.first_timestamp(), window.tokens) } else { (window.tokens.len(), WINDOW_FRAMES) }
+        if window.looped { history.clear() }
+        for id in window.tokens[..count] {
+            if w.file.vocab.is_text(id) {
+                text.push(id)
+                if !window.looped { history.push(id) }
+            }
+        }
+        seek += frames
+    }
+    w.file.vocab.decode(text)
+}

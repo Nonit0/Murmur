@@ -1,0 +1,655 @@
+/// Reads the XKB keymap a compositor hands to its clients, and says what each key types.
+namespace murmur
+
+priv const MOD_SHIFT: u32 = 1
+priv const MOD_LOCK: u32 = 2
+priv const MOD_CTRL: u32 = 4
+priv const REAL_MODS: u32 = 255
+priv const SYM_UNKNOWN: u32 = 0xffffffff
+priv const SYM_UNICODE: u32 = 0x01000000
+
+@derive(Copy, Eq)
+priv enum TokKind { Word, Text, Key, Mark }
+
+/// A slice of the keymap source. Quotes and angle brackets are left out.
+@derive(Copy)
+priv struct Tok {
+    kind: TokKind
+    from: u64
+    to: u64
+}
+
+@derive(Copy, Eq)
+pub struct XkbSym {
+    pub sym: u32
+    pub cp: u32
+}
+
+@derive(Copy)
+priv struct TypeEntry {
+    mods: u32
+    keeps: u32
+    level: u64
+}
+
+priv struct XkbType {
+    mods: u32
+    entries: Vec<TypeEntry>
+}
+
+@derive(Copy, Eq)
+priv enum ModMatch { NoneOf, AnyOfOrNone, AnyOf, AllOf, Exactly }
+
+@derive(Copy)
+priv struct Interpret {
+    sym: u32
+    how: ModMatch
+    mods: u32
+    virtual_mod: u32
+    base_only: bool
+    repeats: bool
+}
+
+priv struct KeyGroup {
+    type_name: str
+    syms: Vec<XkbSym>
+}
+
+priv struct XkbKey {
+    groups: Vec<KeyGroup>
+    repeats: bool
+    virtual_mods: u32
+}
+
+/// Everything a key press means right now.
+@derive(Copy, Eq)
+pub struct KeyMeaning {
+    pub sym: u32
+    pub cp: u32
+    pub ctrl: bool
+    pub shift: bool
+}
+
+pub struct XkbKeymap {
+    keys: Map<u32, XkbKey>
+    types: Map<str, XkbType>
+}
+
+priv struct Reader {
+    src: Vec<u8>
+    toks: Vec<Tok>
+    at: u64
+    names: Map<str, XkbSym>
+    codes: Map<str, u32>
+    /// Virtual modifiers hold bits 8 and up in the order the keymap names them.
+    mod_bits: Map<str, u32>
+    /// The real modifiers behind each virtual bit.
+    mapped: Map<u32, u32>
+    interprets: Vec<Interpret>
+    interpret_repeats: bool
+    keys: Map<u32, XkbKey>
+    types: Map<str, XkbType>
+    explicit_repeat: Set<u32>
+    explicit_actions: Set<u32>
+    modmap: Map<u32, u32>
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn tokenize(src: [u8]) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let at: u64 = 0
+    let end = src.len()
+    while at < end && src[at] != 0u8 {
+        let b = src[at]
+        if is_name_byte(b) {
+            let from = at
+            while at < end && is_name_byte(src[at]) { at += 1 }
+            out.push(Tok { kind: .Word, from, to: at })
+        } else if b == '"' {
+            let to = std.bytes.find_byte(src, at + 1, end, '"')
+            out.push(Tok { kind: .Text, from: at + 1, to })
+            at = std.num.min(to + 1, end)
+        } else if b == '<' {
+            let to = std.bytes.find_byte(src, at + 1, end, '>')
+            out.push(Tok { kind: .Key, from: at + 1, to })
+            at = std.num.min(to + 1, end)
+        } else if b == '#' || (b == '/' && at + 1 < end && src[at + 1] == '/') {
+            at = std.bytes.find_byte(src, at, end, '\n')
+        } else {
+            if b > ' ' { out.push(Tok { kind: .Mark, from: at, to: at + 1 }) }
+            at += 1
+        }
+    }
+    out
+}
+
+priv fn hex_value(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 8 { return .None }
+    let v: u64 = 0
+    for b in std.bytes.of_str(s) {
+        let d = std.text.ascii_lower(b)
+        let n: u64 = if d >= '0' && d <= '9' { (d - '0').to_u64() } else if d >= 'a' && d <= 'f' { (d - 'a').to_u64() + 10 } else { return .None }
+        v = v * 16 + n
+    }
+    .Some(v.to_u32())
+}
+
+priv fn number_value(s: str) -> Option<u32> {
+    if s.starts_with("0x") || s.starts_with("0X") { return hex_value(s[2..]) }
+    let .Some(n) = (try std.num.parse_u64(s)).ok() else { return .None }
+    if n > 0xffffffff { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn sym_of_char(cp: u32) -> u32 { if cp < 0x100 { cp } else { SYM_UNICODE | cp } }
+
+/// The character a keysym in the Unicode or Latin-1 range types, or 0.
+priv fn char_of_sym(sym: u32) -> u32 {
+    if (sym >= 0x20 && sym <= 0x7e) || (sym >= 0xa0 && sym <= 0xff) { return sym }
+    if sym >= SYM_UNICODE && sym <= SYM_UNICODE + 0x10ffff { return sym - SYM_UNICODE }
+    0
+}
+
+priv fn upper_cp(cp: u32) -> u32 {
+    if cp == 0xdf { return 0x1e9e }
+    if std.text.Char.check(cp) is .Some(c) { std.text.upper_char(c) } else { cp }
+}
+
+priv fn lower_cp(cp: u32) -> u32 {
+    if std.text.Char.check(cp) is .Some(c) { std.text.lower_char(c) } else { cp }
+}
+
+/// Superscript letters count as lowercase, though they have no capital.
+priv fn is_superscript(cp: u32) -> bool {
+    cp == 0xaa || cp == 0xba || (cp >= 0x2b0 && cp <= 0x2b8) || (cp >= 0x2e0 && cp <= 0x2e4) || (cp >= 0x1d2c && cp <= 0x1d6a) || cp == 0x207f || cp == 0x10fc
+}
+
+priv fn is_lower_sym(s: XkbSym) -> bool { s.cp != 0 && (upper_cp(s.cp) != s.cp || is_superscript(s.cp)) }
+priv fn is_upper_sym(s: XkbSym) -> bool { s.cp != 0 && lower_cp(s.cp) != s.cp }
+priv fn is_keypad_sym(s: XkbSym) -> bool { s.sym >= 0xff80 && s.sym <= 0xffbd }
+
+/// The type XKB gives a key that names none.
+priv fn automatic_type(syms: [XkbSym]) -> str {
+    let n = syms.len()
+    if n <= 1 { return "ONE_LEVEL" }
+    let cased = is_lower_sym(syms[0]) && is_upper_sym(syms[1])
+    let keypad = is_keypad_sym(syms[0]) || is_keypad_sym(syms[1])
+    if n == 2 { return if cased { "ALPHABETIC" } else if keypad { "KEYPAD" } else { "TWO_LEVEL" } }
+    if n > 4 { return if cased { "EIGHT_LEVEL_ALPHABETIC" } else { "EIGHT_LEVEL" } }
+    if cased {
+        let both = n == 4 && is_lower_sym(syms[2]) && is_upper_sym(syms[3])
+        return if both { "FOUR_LEVEL_ALPHABETIC" } else { "FOUR_LEVEL_SEMIALPHABETIC" }
+    }
+    if keypad { "FOUR_LEVEL_KEYPAD" } else { "FOUR_LEVEL" }
+}
+
+priv fn load_names() -> Map<str, XkbSym> {
+    let names: Map<str, XkbSym> = Map.with_capacity<str, XkbSym>(2200)
+    let table = keysym_table()
+    for line in table.lines() {
+        let parts = line.split(" ")
+        if parts.len() != 3 { continue }
+        let sym = hex_value(parts[1]) ?? 0
+        let cp = hex_value(parts[2]) ?? 0
+        names.insert(parts[0].clone(), XkbSym { sym, cp })
+    }
+    names
+}
+
+priv fn Reader.new(source: [u8]) -> Reader {
+    let mod_bits = Map.new<str, u32>()
+    let real: [str; 8] = ["Shift", "Lock", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5"]
+    for i in 0..8 { mod_bits.insert(real[i].clone(), 1u32 << i.to_u32()) }
+    Reader {
+        toks: tokenize(source),
+        src: source.to_vec(),
+        at: 0,
+        names: load_names(),
+        codes: Map.new<str, u32>(),
+        mod_bits: move mod_bits,
+        mapped: Map.new<u32, u32>(),
+        interprets: [],
+        interpret_repeats: false,
+        keys: Map.new<u32, XkbKey>(),
+        types: Map.new<str, XkbType>(),
+        explicit_repeat: Set.new<u32>(),
+        explicit_actions: Set.new<u32>(),
+        modmap: Map.new<u32, u32>(),
+    }
+}
+
+priv fn Reader.done(r: Reader) -> bool { r.at >= r.toks.len() }
+
+priv fn Reader.text(r: Reader) -> str {
+    if r.done() { return "" }
+    let t = r.toks[r.at]
+    std.text.from_utf8_slice(r.src[t.from..t.to]) ?? ""
+}
+
+priv fn Reader.is_mark(r: Reader, b: u8) -> bool {
+    !r.done() && r.toks[r.at].kind == .Mark && r.src[r.toks[r.at].from] == b
+}
+
+priv fn Reader.is_kind(r: Reader, k: TokKind) -> bool { !r.done() && r.toks[r.at].kind == k }
+
+/// Steps over `b` when it comes next.
+priv fn Reader.accept(mut r: Reader, b: u8) -> bool {
+    let hit = r.is_mark(b)
+    if hit { r.at += 1 }
+    hit
+}
+
+priv fn Reader.take_text(mut r: Reader) -> str {
+    let s = r.text()
+    r.at += 1
+    s
+}
+
+/// Steps over everything up to `stop` outside brackets, and over `stop` itself.
+priv fn Reader.skip_past(mut r: Reader, stop: u8) {
+    let depth: u64 = 0
+    while !r.done() {
+        if depth == 0 && r.accept(stop) { return }
+        if r.is_mark('{') || r.is_mark('[') || r.is_mark('(') { depth += 1 }
+        if r.is_mark('}') || r.is_mark(']') || r.is_mark(')') {
+            if depth == 0 { return }
+            depth -= 1
+        }
+        r.at += 1
+    }
+}
+
+/// Reads `[Group1]` or `[2]` and returns the number, or 1 without brackets.
+priv fn Reader.index(mut r: Reader) -> u64 {
+    if !r.accept('[') { return 1 }
+    let n = trailing_number(r.take_text())
+    let _ = r.accept(']')
+    n
+}
+
+priv fn trailing_number(s: str) -> u64 {
+    let raw = std.bytes.of_str(s)
+    let from = raw.len()
+    while from > 0 && raw[from - 1] >= '0' && raw[from - 1] <= '9' { from -= 1 }
+    std.num.parse_u64(s[from..]) ?? 1
+}
+
+priv fn Reader.mod_bit(mut r: Reader, name: str) -> u32 {
+    if name == "none" || name == "None" { return 0 }
+    if name == "all" || name == "All" { return REAL_MODS }
+    if number_value(name) is .Some(n) { return n }
+    if r.mod_bits.get_cloned(name) is .Some(b) { return b }
+    let next = r.mod_bits.len()
+    if next >= 32 { return 0 }
+    let bit = 1u32 << next.to_u32()
+    r.mod_bits.insert(name.clone(), bit)
+    bit
+}
+
+/// Reads `Shift+Lock+LevelThree`.
+priv fn Reader.mods(mut r: Reader) -> u32 {
+    let bits: u32 = 0
+    while r.is_kind(.Word) {
+        let name = r.take_text()
+        bits = bits | r.mod_bit(name)
+        if !r.accept('+') { break }
+    }
+    bits
+}
+
+priv fn Reader.sym(mut r: Reader) -> XkbSym {
+    let name = r.take_text()
+    if r.names.get_cloned(name) is .Some(s) { return s }
+    if name == "NoSymbol" { return XkbSym { sym: 0, cp: 0 } }
+    if name == "VoidSymbol" { return XkbSym { sym: 0xffffff, cp: 0 } }
+    if name.len() == 1 && is_name_byte(name.byte(0)) {
+        let digit = name.byte(0).to_u32()
+        return XkbSym { sym: digit, cp: digit }
+    }
+    if name.starts_with("U") && hex_value(name[1..]) is .Some(cp) {
+        let sym = sym_of_char(cp)
+        return XkbSym { sym, cp: char_of_sym(sym) }
+    }
+    if name.starts_with("0x") && hex_value(name[2..]) is .Some(sym) { return XkbSym { sym, cp: char_of_sym(sym) } }
+    XkbSym { sym: SYM_UNKNOWN, cp: 0 }
+}
+
+priv fn Reader.keycodes(mut r: Reader) {
+    while !r.done() && !r.is_mark('}') {
+        let is_key = r.is_kind(.Key)
+        let word = r.take_text()
+        if is_key {
+            let _ = r.accept('=')
+            if number_value(r.text()) is .Some(code) { r.codes.insert(move word, code) }
+        } else if word == "alias" {
+            let name = r.take_text()
+            let _ = r.accept('=')
+            if r.codes.get_cloned(r.text()) is .Some(code) { r.codes.insert(move name, code) }
+        }
+        r.skip_past(';')
+    }
+}
+
+priv fn Reader.virtual_modifiers(mut r: Reader) {
+    while r.is_kind(.Word) {
+        let bit = r.mod_bit(r.take_text())
+        if r.accept('=') {
+            let real = r.mods()
+            r.mapped.insert(bit, real)
+        }
+        if !r.accept(',') { break }
+    }
+}
+
+priv fn Reader.types_section(mut r: Reader) {
+    while !r.done() && !r.is_mark('}') {
+        let word = r.take_text()
+        if word == "virtual_modifiers" { r.virtual_modifiers() } else if word == "type" && r.is_kind(.Text) { r.key_type() }
+        r.skip_past(';')
+    }
+}
+
+priv fn Reader.key_type(mut r: Reader) {
+    let name = r.take_text()
+    let t = XkbType { mods: 0, entries: [] }
+    let kept: Map<u32, u32> = Map.new<u32, u32>()
+    let _ = r.accept('{')
+    while !r.done() && !r.is_mark('}') {
+        let word = r.take_text()
+        if word == "modifiers" && r.accept('=') {
+            t.mods = r.mods()
+        } else if (word == "map" || word == "preserve") && r.accept('[') {
+            let mods = r.mods()
+            let _ = r.accept(']')
+            let _ = r.accept('=')
+            if word == "map" {
+                t.entries.push(TypeEntry { mods, keeps: 0, level: trailing_number(r.take_text()) })
+            } else {
+                kept.insert(mods, r.mods())
+            }
+        }
+        r.skip_past(';')
+    }
+    let _ = r.accept('}')
+    for e in mut t.entries { e.keeps = kept.remove(e.mods) ?? 0 }
+    r.types.insert(move name, move t)
+}
+
+priv fn Reader.is_true(mut r: Reader) -> bool {
+    let word = std.text.ascii_lower_str(r.take_text())
+    word == "true" || word == "yes" || word == "on"
+}
+
+priv fn Reader.compat_section(mut r: Reader) {
+    while !r.done() && !r.is_mark('}') {
+        let word = r.take_text()
+        if word == "virtual_modifiers" { r.virtual_modifiers() } else if word == "interpret" {
+            if r.accept('.') {
+                if r.take_text() == "repeat" && r.accept('=') { r.interpret_repeats = r.is_true() }
+            } else {
+                r.interpret()
+            }
+        }
+        r.skip_past(';')
+    }
+}
+
+priv fn Reader.interpret(mut r: Reader) {
+    let sym: u32 = 0
+    if r.text() == "Any" { r.at += 1 } else { sym = r.sym().sym }
+    let i = Interpret { sym, how: .AnyOfOrNone, mods: REAL_MODS, virtual_mod: 0, base_only: false, repeats: r.interpret_repeats }
+    if r.accept('+') {
+        let word = r.take_text()
+        if r.accept('(') {
+            i.how = match word {
+                "NoneOf" => .NoneOf,
+                "AnyOf" => .AnyOf,
+                "AllOf" => .AllOf,
+                "Exactly" => .Exactly,
+                _ => .AnyOfOrNone,
+            }
+            i.mods = r.mods()
+            let _ = r.accept(')')
+        } else {
+            i.how = .Exactly
+            i.mods = r.mod_bit(word)
+            if r.accept('+') { i.mods = i.mods | r.mods() }
+        }
+    }
+    let _ = r.accept('{')
+    while !r.done() && !r.is_mark('}') {
+        let word = std.text.ascii_lower_str(r.take_text())
+        if r.accept('=') {
+            match word {
+                "virtualmodifier" | "virtualmod" => i.virtual_mod = r.mods(),
+                "repeat" => i.repeats = r.is_true(),
+                "usemodmapmods" | "usemodmap" => {
+                    let level = std.text.ascii_lower_str(r.take_text())
+                    i.base_only = level == "level1" || level == "levelone"
+                },
+                _ => (),
+            }
+        }
+        r.skip_past(';')
+    }
+    let _ = r.accept('}')
+    r.interprets.push(move i)
+}
+
+priv fn Reader.symbols_section(mut r: Reader) {
+    while !r.done() && !r.is_mark('}') {
+        let word = r.take_text()
+        if word == "virtual_modifiers" { r.virtual_modifiers() } else if word == "key" && r.is_kind(.Key) { r.key() } else if word == "modifier_map" {
+            let bit = r.mod_bit(r.take_text())
+            let _ = r.accept('{')
+            while !r.done() && !r.is_mark('}') {
+                let is_key = r.is_kind(.Key)
+                let name = r.take_text()
+                if is_key && r.codes.get_cloned(name) is .Some(code) {
+                    let had = r.modmap.get_cloned(code) ?? 0
+                    r.modmap.insert(code, had | bit)
+                }
+                let _ = r.accept(',')
+            }
+            let _ = r.accept('}')
+        }
+        r.skip_past(';')
+    }
+}
+
+/// Reads `a, B, { c, d }` up to the closing bracket. A level with several symbols types nothing.
+priv fn Reader.levels(mut r: Reader) -> Vec<XkbSym> {
+    let syms: Vec<XkbSym> = []
+    while !r.done() && !r.accept(']') {
+        if r.accept('{') {
+            r.skip_past('}')
+            syms.push(XkbSym { sym: SYM_UNKNOWN, cp: 0 })
+        } else {
+            syms.push(r.sym())
+        }
+        let _ = r.accept(',')
+    }
+    syms
+}
+
+priv fn put_group(mut groups: Vec<KeyGroup>, index: u64, move syms: Vec<XkbSym>) {
+    groups.reserve(index)
+    while groups.len() < index { groups.push(KeyGroup { type_name: "", syms: [] }) }
+    if index > 0 { groups[index - 1].syms = move syms }
+}
+
+priv fn Reader.key(mut r: Reader) {
+    let name = r.take_text()
+    let .Some(code) = r.codes.get_cloned(name) else { return }
+    let k = XkbKey { groups: [], repeats: true, virtual_mods: 0 }
+    let shared_type = ""
+    let group_types: Map<u64, str> = Map.new<u64, str>()
+    let _ = r.accept('{')
+    while !r.done() && !r.is_mark('}') {
+        if r.accept('[') {
+            let next = k.groups.len() + 1
+            put_group(mut k.groups, next, r.levels())
+        } else {
+            let word = std.text.ascii_lower_str(r.take_text())
+            let indexed = r.is_mark('[')
+            let index = r.index()
+            if r.accept('=') {
+                match word {
+                    "symbols" => { if index <= 32 && r.accept('[') { put_group(mut k.groups, index, r.levels()) } },
+                    "type" => { if indexed { group_types.insert(index, r.take_text()) } else { shared_type = r.take_text() } },
+                    "repeat" => {
+                        k.repeats = r.is_true()
+                        let _ = r.explicit_repeat.insert(code)
+                    },
+                    "virtualmods" | "virtualmodifiers" | "vmods" => k.virtual_mods = r.mods(),
+                    "actions" => { let _ = r.explicit_actions.insert(code) },
+                    _ => (),
+                }
+            }
+        }
+        r.skip_past(',')
+    }
+    let _ = r.accept('}')
+    for i in 0..k.groups.len() {
+        let named = group_types.remove(i + 1) ?? shared_type
+        k.groups[i].type_name = if named.is_empty() { automatic_type(k.groups[i].syms) } else { named }
+    }
+    r.keys.insert(code, move k)
+}
+
+priv fn Interpret.fits(i: Interpret, sym: u32, level: u64, modmap: u32) -> bool {
+    if i.sym != 0 && i.sym != sym { return false }
+    let mods = if i.base_only && level != 0 { 0u32 } else { modmap }
+    match i.how {
+        .NoneOf => (i.mods & mods) == 0,
+        .AnyOfOrNone => mods == 0 || (i.mods & mods) != 0,
+        .AnyOf => (i.mods & mods) != 0,
+        .AllOf => (i.mods & mods) == i.mods,
+        .Exactly => i.mods == mods,
+    }
+}
+
+/// Lets the interprets decide which keys repeat and which real modifiers stand behind each virtual one.
+priv fn Reader.apply_interprets(mut r: Reader) {
+    let codes = r.keys.keys()
+    for code in codes {
+        let modmap = r.modmap.get_cloned(code) ?? 0
+        let fixed_repeat = r.explicit_repeat.contains(code)
+        let virtual_mods: u32 = 0
+        let repeats = false
+        if r.keys.get_view(code) is .Some(k) {
+            virtual_mods = k.virtual_mods
+            if fixed_repeat { repeats = k.repeats }
+            if !r.explicit_actions.contains(code) {
+                for g in 0..k.groups.len() {
+                    for l in 0..k.groups[g].syms.len() {
+                        let sym = k.groups[g].syms[l].sym
+                        if sym == 0 { continue }
+                        let base = g == 0 && l == 0
+                        let hit = false
+                        for i in r.interprets {
+                            if !i.fits(sym, l, modmap) { continue }
+                            hit = true
+                            if base || !i.base_only { virtual_mods = virtual_mods | i.virtual_mod }
+                            if base && !fixed_repeat { repeats = i.repeats }
+                            break
+                        }
+                        if !hit && base && !fixed_repeat { repeats = true }
+                    }
+                }
+            }
+        }
+        let _ = r.keys.modify(code) { mut k => k.repeats = repeats }
+        for bit in 8..32 {
+            let mask = 1u32 << bit.to_u32()
+            if (virtual_mods & mask) != 0 {
+                let had = r.mapped.get_cloned(mask) ?? 0
+                r.mapped.insert(mask, had | modmap)
+            }
+        }
+    }
+}
+
+priv fn Reader.real_mods(r: Reader, mods: u32) -> u32 {
+    let out = mods & REAL_MODS
+    for bit in 8..32 {
+        let mask = 1u32 << bit.to_u32()
+        if (mods & mask) != 0 { out = out | (r.mapped.get_cloned(mask) ?? 0) }
+    }
+    out
+}
+
+/// Turns virtual modifiers into real ones. An entry whose modifiers map to nothing can never match.
+priv fn Reader.resolve_types(mut r: Reader) {
+    let taken = std.mem.replace(mut r.types, Map.new<str, XkbType>())
+    for pair in move taken.into_entries() {
+        let (name, t) = move pair
+        let entries: Vec<TypeEntry> = []
+        for e in t.entries {
+            let mods = r.real_mods(e.mods)
+            if e.mods != 0 && mods == 0 { continue }
+            entries.push(TypeEntry { mods, keeps: r.real_mods(e.keeps), level: e.level })
+        }
+        let mods = r.real_mods(t.mods)
+        r.types.insert(move name, XkbType { mods, entries: move entries })
+    }
+}
+
+/// Reads an `xkb_keymap` block. Returns nothing when the text defines no keys.
+pub fn XkbKeymap.parse(source: [u8]) -> Option<XkbKeymap> {
+    let r = Reader.new(source)
+    while !r.done() && !r.is_mark('{') { r.at += 1 }
+    let _ = r.accept('{')
+    while !r.done() && !r.is_mark('}') {
+        let section = r.take_text()
+        if !section.starts_with("xkb_") { continue }
+        if r.is_kind(.Text) { r.at += 1 }
+        let _ = r.accept('{')
+        match section {
+            "xkb_keycodes" => r.keycodes(),
+            "xkb_types" => r.types_section(),
+            "xkb_compatibility" | "xkb_compat" => r.compat_section(),
+            "xkb_symbols" => r.symbols_section(),
+            _ => (),
+        }
+        r.skip_past(';')
+        if r.accept('}') { let _ = r.accept(';') }
+    }
+    if r.keys.is_empty() { return .None }
+    r.apply_interprets()
+    r.resolve_types()
+    let Reader { keys, types, .. } = move r
+    .Some(XkbKeymap { keys: move keys, types: move types })
+}
+
+pub fn XkbKeymap.repeats(m: XkbKeymap, code: u32) -> bool {
+    if m.keys.get_view(code) is .Some(k) { k.repeats } else { false }
+}
+
+/// What key `code` means under the modifier mask and layout the compositor last sent.
+pub fn XkbKeymap.meaning(m: XkbKeymap, code: u32, mods: u32, layout: u32) -> KeyMeaning {
+    let found = XkbSym { sym: 0, cp: 0 }
+    let used: u32 = 0
+    if m.keys.get_view(code) is .Some(k) && !k.groups.is_empty() {
+        let g = layout.to_u64() % k.groups.len()
+        let level: u64 = 1
+        if m.types.get_view(k.groups[g].type_name) is .Some(t) {
+            used = t.mods
+            for e in t.entries {
+                if e.mods != (mods & t.mods) { continue }
+                level = e.level
+                used = t.mods & (e.keeps ^ 0xffffffff)
+                break
+            }
+        }
+        if level >= 1 && level <= k.groups[g].syms.len() { found = k.groups[g].syms[level - 1] }
+    }
+    if found.sym == SYM_UNKNOWN { found = XkbSym { sym: 0, cp: 0 } }
+    if (mods & MOD_LOCK) != 0 && (used & MOD_LOCK) == 0 && is_lower_sym(found) {
+        let cp = upper_cp(found.cp)
+        found = XkbSym { sym: sym_of_char(cp), cp }
+    }
+    KeyMeaning { sym: found.sym, cp: found.cp, ctrl: (mods & MOD_CTRL) != 0, shift: (mods & MOD_SHIFT) != 0 }
+}

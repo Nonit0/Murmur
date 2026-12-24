@@ -1,0 +1,166 @@
+/// The layers of a Parakeet model, holding a tensor handle that each compute backend chooses.
+namespace murmur
+
+@derive(Copy)
+pub struct ParakeetNorm<T> { pub scale: T, pub bias: T }
+
+@derive(Copy)
+pub struct ParakeetLinear<T> { pub weight: T, pub bias: T }
+
+/// Half of a feed-forward sandwich.
+@derive(Copy)
+pub struct ParakeetFeed<T> { pub norm: ParakeetNorm<T>, pub up: T, pub down: T }
+
+/// Self-attention with relative positions. `content` and `place` are the learned query offsets.
+@derive(Copy)
+pub struct ParakeetAttention<T> {
+    pub norm: ParakeetNorm<T>
+    pub query: T
+    pub key: T
+    pub value: T
+    pub out: T
+    pub position: T
+    pub content: T
+    pub place: T
+}
+
+/// Batch norm runs on fixed statistics here, so it is only a gain and a shift.
+pub struct ParakeetMixer {
+    pub norm: ParakeetNorm<ParakeetTensor>
+    pub up: ParakeetTensor
+    pub depthwise: ParakeetTensor
+    pub down: ParakeetTensor
+    pub batch: ParakeetNorm<ParakeetTensor>
+    pub mean: ParakeetTensor
+    pub variance: ParakeetTensor
+}
+
+pub struct ParakeetBlock {
+    pub before: ParakeetFeed<ParakeetTensor>
+    pub attention: ParakeetAttention<ParakeetTensor>
+    pub mixer: ParakeetMixer
+    pub after: ParakeetFeed<ParakeetTensor>
+    pub norm: ParakeetNorm<ParakeetTensor>
+}
+
+/// The convolutions that turn 8 mel frames into one encoder frame.
+@derive(Copy)
+pub struct ParakeetStem<T> {
+    pub first: ParakeetLinear<T>
+    pub second: ParakeetLinear<T>
+    pub second_mix: ParakeetLinear<T>
+    pub third: ParakeetLinear<T>
+    pub third_mix: ParakeetLinear<T>
+    pub out: ParakeetLinear<T>
+}
+
+pub struct ParakeetEncoder {
+    pub stem: ParakeetStem<ParakeetTensor>
+    pub blocks: Vec<ParakeetBlock>
+    /// Projects encoder frames to the width of the joint network.
+    pub joint: ParakeetLinear<ParakeetTensor>
+}
+
+pub struct ParakeetLstm { pub input: ParakeetTensor, pub hidden: ParakeetTensor, pub bias: ParakeetTensor }
+
+/// The prediction and joint networks, which run on the processor.
+pub struct ParakeetDecoder {
+    pub embedding: ParakeetTensor
+    pub lstm: Vec<ParakeetLstm>
+    pub joint: ParakeetLinear<ParakeetTensor>
+    pub logits: ParakeetLinear<ParakeetTensor>
+}
+
+/// Convolution kernels are 3 by 3.
+pub const PK_TAPS: u64 = 9
+
+priv fn pk_norm(f: ParakeetFile, name: str, width: u64) -> ParakeetNorm<ParakeetTensor> fails { ParakeetError } {
+    ParakeetNorm<ParakeetTensor> { scale: f.tensor("$name.weight", width, 1)?, bias: f.tensor("$name.bias", width, 1)? }
+}
+
+priv fn pk_linear(f: ParakeetFile, name: str, from: u64, to: u64) -> ParakeetLinear<ParakeetTensor> fails { ParakeetError } {
+    ParakeetLinear<ParakeetTensor> { weight: f.tensor("$name.weight", from, to)?, bias: f.tensor("$name.bias", to, 1)? }
+}
+
+priv fn pk_feed(f: ParakeetFile, block: str, which: u64) -> ParakeetFeed<ParakeetTensor> fails { ParakeetError } {
+    let state = f.shape.state
+    ParakeetFeed<ParakeetTensor> {
+        norm: pk_norm(f, "$block.norm_feed_forward$which", state)?,
+        up: f.tensor("$block.feed_forward$which.linear1.weight", state, state * 4)?,
+        down: f.tensor("$block.feed_forward$which.linear2.weight", state * 4, state)?,
+    }
+}
+
+priv fn pk_attention(f: ParakeetFile, block: str) -> ParakeetAttention<ParakeetTensor> fails { ParakeetError } {
+    let state = f.shape.state
+    ParakeetAttention<ParakeetTensor> {
+        norm: pk_norm(f, "$block.norm_self_att", state)?,
+        query: f.tensor("$block.self_attn.linear_q.weight", state, state)?,
+        key: f.tensor("$block.self_attn.linear_k.weight", state, state)?,
+        value: f.tensor("$block.self_attn.linear_v.weight", state, state)?,
+        out: f.tensor("$block.self_attn.linear_out.weight", state, state)?,
+        position: f.tensor("$block.self_attn.linear_pos.weight", state, state)?,
+        content: f.tensor("$block.self_attn.pos_bias_u", state, 1)?,
+        place: f.tensor("$block.self_attn.pos_bias_v", state, 1)?,
+    }
+}
+
+priv fn pk_mixer(f: ParakeetFile, block: str) -> ParakeetMixer fails { ParakeetError } {
+    let state = f.shape.state
+    ParakeetMixer {
+        norm: pk_norm(f, "$block.norm_conv", state)?,
+        up: f.tensor("$block.conv.pointwise_conv1.weight", state, state * 2)?,
+        depthwise: f.tensor("$block.conv.depthwise_conv.weight", f.shape.kernel, state)?,
+        down: f.tensor("$block.conv.pointwise_conv2.weight", state, state)?,
+        batch: pk_norm(f, "$block.conv.batch_norm", state)?,
+        mean: f.tensor("$block.conv.batch_norm.running_mean", state, 1)?,
+        variance: f.tensor("$block.conv.batch_norm.running_var", state, 1)?,
+    }
+}
+
+pub fn ParakeetFile.encoder(f: ParakeetFile) -> ParakeetEncoder fails { ParakeetError } {
+    let h = f.shape
+    let conv = "encoder.pre_encode.conv"
+    let blocks: Vec<ParakeetBlock> = []
+    for i in 0..h.layers {
+        let block = "encoder.layers.$i"
+        blocks.push(ParakeetBlock {
+            before: pk_feed(f, block, 1)?,
+            attention: pk_attention(f, block)?,
+            mixer: pk_mixer(f, block)?,
+            after: pk_feed(f, block, 2)?,
+            norm: pk_norm(f, "$block.norm_out", h.state)?,
+        })
+    }
+    ParakeetEncoder {
+        stem: ParakeetStem<ParakeetTensor> {
+            first: pk_linear(f, "$conv.0", PK_TAPS, h.channels)?,
+            second: pk_linear(f, "$conv.2", PK_TAPS, h.channels)?,
+            second_mix: pk_linear(f, "$conv.3", h.channels, h.channels)?,
+            third: pk_linear(f, "$conv.5", PK_TAPS, h.channels)?,
+            third_mix: pk_linear(f, "$conv.6", h.channels, h.channels)?,
+            out: pk_linear(f, "encoder.pre_encode.out", h.channels * h.mels / 8, h.state)?,
+        },
+        blocks: move blocks,
+        joint: pk_linear(f, "joint.enc", h.state, h.predictor)?,
+    }
+}
+
+pub fn ParakeetFile.decoder(f: ParakeetFile) -> ParakeetDecoder fails { ParakeetError } {
+    let width = f.shape.predictor
+    let lstm: Vec<ParakeetLstm> = []
+    for i in 0..f.shape.predictor_layers {
+        let name = "decoder.prediction.dec_rnn.lstm"
+        lstm.push(ParakeetLstm {
+            input: f.tensor("$name.weight_ih_l$i", width, width * 4)?,
+            hidden: f.tensor("$name.weight_hh_l$i", width, width * 4)?,
+            bias: f.tensor("$name.bias_h_l$i", width * 4, 1)?,
+        })
+    }
+    ParakeetDecoder {
+        embedding: f.tensor("decoder.prediction.embed.weight", width, f.shape.vocab + 1)?,
+        lstm: move lstm,
+        joint: pk_linear(f, "joint.pred", width, width)?,
+        logits: pk_linear(f, "joint.joint_net.2", width, f.shape.vocab + 1 + f.durations.len())?,
+    }
+}

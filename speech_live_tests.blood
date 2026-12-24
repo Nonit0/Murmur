@@ -1,0 +1,112 @@
+/// Runs a real model. Set `MURMUR_TEST_MODEL` to a Whisper file, `MURMUR_TEST_PCM` to raw 16 kHz mono f32 speech,
+/// `MURMUR_TEST_WORD` to a word in it, and `MURMUR_TEST_GPU` to a PCI address. Without them these tests pass at once.
+namespace murmur
+
+priv bundle LiveSpeech = { std.sys.Host, std.os.Libc, std.tasks.Tasks, CudaOs, std.Unsafe }
+
+priv struct LiveSetup { model: str, pcm: Vec<f32>, word: str, gpu: str }
+
+priv fn live_setup() -> Option<LiveSetup> needs { std.sys.Env, std.sys.Fs } {
+    let model = std.sys.Env.var("MURMUR_TEST_MODEL")?
+    let path = std.sys.Env.var("MURMUR_TEST_PCM")?
+    let raw = std.sys.Fs.read(path) ?? []
+    let pcm = Vec.filled<f32>(raw.len() / 4, 0.0f32)
+    dequantize(.F32, raw, mut pcm)
+    .Some(LiveSetup {
+        model: move model,
+        pcm: move pcm,
+        word: std.sys.Env.var("MURMUR_TEST_WORD")?,
+        gpu: std.sys.Env.var("MURMUR_TEST_GPU")?,
+    })
+}
+
+/// Waits up to a minute for the next event, the way the main loop does.
+priv fn next_event(mut s: Speech, mut seen: Vec<SpeechEvent>) -> Option<SpeechEvent> needs { LiveSpeech } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    std.sys.Poll.register(mut p, s.fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    if seen.is_empty() {
+        let ready: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut p, mut ready, .Some(60000000000))?
+        for event in move s.poll_events() { seen.push(move event) }
+    }
+    std.sys.Poll.close(mut p)?
+    (try seen.remove(0)).ok()
+}
+
+priv fn hears(event: Option<SpeechEvent>, word: str, wanted: i32) -> bool {
+    if event is .Some(.Text { job, text, .. }) { job == wanted && text.contains(word) } else { false }
+}
+
+priv fn loads(event: Option<SpeechEvent>, wanted: i32, on_gpu: bool) -> bool {
+    if event is .Some(.Loaded { request, gpu, .. }) { request == wanted && (gpu >= 0) == on_gpu } else { false }
+}
+
+priv fn check_engine(mut s: Speech, live: LiveSetup) needs { LiveSpeech, std.test.Asserts } fails { std.sys.IoError } {
+    let seen: Vec<SpeechEvent> = []
+    assert next_event(mut s, mut seen)? is .Some(.Gpus { .. })
+
+    let first = s.load(live.model, ENGINE_WHISPER, live.gpu)
+    assert loads(next_event(mut s, mut seen)?, first, true)
+    assert s.run(live.pcm, "", "en", 1)
+    assert hears(next_event(mut s, mut seen)?, live.word, 1)
+    assert s.run(live.pcm, "Murmur.", "auto", 2)
+    assert hears(next_event(mut s, mut seen)?, live.word, 2)
+
+    // Canceled at once, a run must fail rather than finish.
+    assert s.run(live.pcm, "", "en", 3)
+    s.cancel()
+    assert next_event(mut s, mut seen)? is .Some(.RunFailed { job: 3, .. })
+    let long: Vec<f32> = []
+    for _ in 0..20 { for v in live.pcm { long.push(v) } }
+    assert s.run(long, "", "en", 4)
+    std.sys.Clock.sleep(std.time.millis(100))
+    s.cancel()
+    assert next_event(mut s, mut seen)? is .Some(.RunFailed { job: 4, .. })
+
+    // A run after an unload loads the model again and says so.
+    s.unload()
+    std.sys.Clock.sleep(std.time.millis(300))
+    assert s.run(live.pcm, "", "en", 5)
+    assert loads(next_event(mut s, mut seen)?, first, true)
+    assert hears(next_event(mut s, mut seen)?, live.word, 5)
+
+    let missing = s.load("/nonexistent/model.bin", ENGINE_WHISPER, live.gpu)
+    assert next_event(mut s, mut seen)? is .Some(.LoadFailed { request, .. }) && request == missing
+    let parakeet = s.load(live.model, ENGINE_PARAKEET, live.gpu)
+    assert next_event(mut s, mut seen)? is .Some(.LoadFailed { request, .. }) && request == parakeet
+
+    // A card that is not there falls back to the CPU.
+    let absent = s.load(live.model, ENGINE_WHISPER, "ffff:ff:00.0")
+    assert loads(next_event(mut s, mut seen)?, absent, false)
+    assert s.run(live.pcm, "", "en", 6)
+    std.sys.Clock.sleep(std.time.millis(200))
+    let canceled = std.sys.Clock.now()
+    s.cancel()
+    assert next_event(mut s, mut seen)? is .Some(.RunFailed { job: 6, .. })
+    log("the CPU stopped in ${(std.sys.Clock.now() - canceled) / 1000000} ms")
+
+    let back = s.load(live.model, ENGINE_WHISPER, live.gpu)
+    assert loads(next_event(mut s, mut seen)?, back, true)
+    assert s.run(live.pcm, "", "en", 7)
+    assert hears(next_event(mut s, mut seen)?, live.word, 7)
+}
+
+test "live engine loads, transcribes, cancels, switches and recovers" {
+    provide { std.Unsafe } { provide { CudaOs, ParakeetCudaOs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        assert Speech.parakeet_ok()
+        let .Some(live) = live_setup() else { return }
+        let s = Speech.start(true)?
+        let jobs = s.jobs()
+        let checked = scope {
+            let worker = fork { run_speech_worker(jobs) }
+            let result = try check_engine(mut s, live)
+            // Closing with work still queued must not hang.
+            let _ = s.run(live.pcm, "", "en", 8)
+            s.close()
+            std.tasks.Task.join_ok(move worker)
+            result
+        }
+        std.sync.Receiver.release(move jobs)
+        checked?
+    } }
+}

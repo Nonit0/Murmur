@@ -1,0 +1,108 @@
+/// NeMo's audio front end: 16 kHz sound to normalized log-mel frames.
+namespace murmur
+
+pub const PK_HOP: u64 = 160
+priv const PK_PREEMPHASIS: f32 = 0.97f32
+/// NeMo adds 2 to the power of -24 before the logarithm.
+priv const PK_LOG_GUARD: f64 = 0.00000005960464477539063
+priv const PK_SPREAD_GUARD: f64 = 0.00001
+priv const PK_MEL_TASK: u64 = 32
+
+/// Roots of unity and the bit-reversed order for one power-of-two transform.
+pub struct ParakeetFft { cos: Vec<f32>, sin: Vec<f32>, order: Vec<u64> }
+
+pub fn ParakeetFft.new(n: u64) -> ParakeetFft {
+    let cos: Vec<f32> = []
+    let sin: Vec<f32> = []
+    let order: Vec<u64> = [0]
+    for i in 0..n / 2 {
+        let (s, c) = std.f64.sin_cos(6.283185307179586 * i.to_f64() / n.to_f64())
+        cos.push(c.to_f32())
+        sin.push(s.to_f32())
+    }
+    while order.len() < n {
+        for i in mut order { i *= 2 }
+        for i in 0..order.len() { order.push(order[i] + 1) }
+    }
+    ParakeetFft { cos: move cos, sin: move sin, order: move order }
+}
+
+/// Transforms `re` and `im` in place. The input is already in bit-reversed order.
+pub fn ParakeetFft.run(f: ParakeetFft, mut re: [f32], mut im: [f32]) {
+    let n = re.len()
+    let half: u64 = 1
+    while half < n {
+        let step = n / (half * 2)
+        let start: u64 = 0
+        while start < n {
+            for k in 0..half {
+                let c = f.cos[k * step]
+                let s = f.sin[k * step]
+                let a = start + k
+                let b = a + half
+                let x = re[b] * c + im[b] * s
+                let y = im[b] * c - re[b] * s
+                re[b] = re[a] - x
+                im[b] = im[a] - y
+                re[a] += x
+                im[a] += y
+            }
+            start += half * 2
+        }
+        half *= 2
+    }
+}
+
+/// How many mel frames `samples` samples produce.
+pub fn pk_mel_frames(samples: u64) -> u64 { samples / PK_HOP + 1 }
+
+/// Normalized log-mel frames, one row of `bands` values per frame.
+pub fn pk_log_mel(pcm: [f32], filters: ParakeetFilters) -> Vec<f32> needs { std.tasks.Tasks } {
+    let size = (filters.bins - 1) * 2
+    let bands = filters.weights.len() / filters.bins
+    let lead = size / 2
+    let sound = Vec.filled<f32>(pcm.len() + size, 0.0f32)
+    for i in 0..pcm.len() { sound[lead + i] = pcm[i] - if i == 0 { 0.0f32 } else { PK_PREEMPHASIS * pcm[i - 1] } }
+    let fft = ParakeetFft.new(size)
+    let margin = (size - filters.window.len()) / 2
+    let mel = Vec.filled<f32>(pk_mel_frames(pcm.len()) * bands, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut mel, PK_MEL_TASK * bands) { (task: u64, mut rows: [f32]) -> () =>
+        let re = Vec.filled<f32>(size, 0.0f32)
+        let im = Vec.filled<f32>(size, 0.0f32)
+        for t in 0..rows.len() / bands {
+            let from = (task * PK_MEL_TASK + t) * PK_HOP
+            for i in 0..size {
+                let at = fft.order[i]
+                let inside = at >= margin && at - margin < filters.window.len()
+                re[i] = if inside { sound[from + at] * filters.window[at - margin] } else { 0.0f32 }
+                im[i] = 0.0f32
+            }
+            fft.run(mut re, mut im)
+            for k in 0..filters.bins { re[k] = re[k] * re[k] + im[k] * im[k] }
+            for b in 0..bands {
+                let sum: f64 = 0.0
+                for k in 0..filters.bins { sum += (re[k] * filters.weights[b * filters.bins + k]).to_f64() }
+                rows[t * bands + b] = std.f64.ln(sum + PK_LOG_GUARD).to_f32()
+            }
+        }
+    }
+    pk_normalize_bands(mut mel, bands, pcm.len() / PK_HOP)
+    mel
+}
+
+/// Gives every band zero mean and unit deviation, measured over the first `valid` frames.
+priv fn pk_normalize_bands(mut mel: [f32], bands: u64, valid: u64) {
+    let frames = mel.len() / bands
+    for b in 0..bands {
+        let sum: f64 = 0.0
+        for t in 0..valid { sum += mel[t * bands + b].to_f64() }
+        let mean = sum / std.num.max(valid, 1).to_f64()
+        let spread: f64 = 0.0
+        for t in 0..valid {
+            let d = mel[t * bands + b].to_f64() - mean
+            spread += d * d
+        }
+        let deviation = (spread / (std.num.max(valid, 2) - 1).to_f64()).sqrt()
+        for t in 0..frames { mel[t * bands + b] = ((mel[t * bands + b].to_f64() - mean) / (deviation + PK_SPREAD_GUARD)).to_f32() }
+    }
+}

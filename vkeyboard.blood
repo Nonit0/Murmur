@@ -1,0 +1,191 @@
+/// Plans what a virtual keyboard pastes or types. Apps look at which key was pressed as well as what it means, so "f"
+/// has to come from the F key of a US layout.
+namespace murmur
+
+pub const KEY_LEFT_SHIFT: u32 = 42
+pub const KEY_INSERT: u32 = 110
+
+priv const KEYS: u64 = 48
+priv const SPACE_KEY: u64 = 47
+priv const SETTLE: u64 = 12
+priv const NO_SLOT: u64 = 96
+
+/// Every printing key, with what it types alone and with Shift.
+priv const PLAIN: str = "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./ "
+priv const SHIFTED: str = "~!@#$$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>? "
+
+priv fn key_code(key: u64) -> u32 {
+    let codes: [u32; 48] = [
+        41, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 43,
+        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 57,
+    ]
+    codes[key]
+}
+
+/// The name XKB knows a character by, or "NoSymbol" when no key can type it.
+pub fn keysym_name(cp: u32) -> str {
+    let punctuation: [str; 33] = [
+        "space", "exclam", "quotedbl", "numbersign", "dollar", "percent", "ampersand", "apostrophe",
+        "parenleft", "parenright", "asterisk", "plus", "comma", "minus", "period", "slash",
+        "colon", "semicolon", "less", "equal", "greater", "question", "at",
+        "bracketleft", "backslash", "bracketright", "asciicircum", "underscore", "grave",
+        "braceleft", "bar", "braceright", "asciitilde",
+    ]
+    if cp >= 0x20 && cp <= 0x7e {
+        let b = cp.to_u8()
+        if is_letter_or_digit(b) { return std.text.from_utf8_slice([b]) ?? "NoSymbol" }
+        let at = cp - 0x20
+        if at > 15 { at -= 10 }
+        if at > 22 { at -= 26 }
+        if at > 28 { at -= 26 }
+        return punctuation[at.to_u64()].clone()
+    }
+    match cp {
+        0x08 => "BackSpace",
+        0x09 => "Tab",
+        0x0a => "Linefeed",
+        0x0b => "Clear",
+        0x0d => "Return",
+        0x1b => "Escape",
+        0x7f => "Delete",
+        _ => if is_typeable(cp) { "U${std.text.fmt_hex_u64_upper(cp.to_u64(), 4)}" } else { "NoSymbol" },
+    }
+}
+
+priv fn is_letter_or_digit(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Leaves out control characters, surrogates, and the code points Unicode reserves as noncharacters.
+priv fn is_typeable(cp: u32) -> bool {
+    cp >= 0xa0 && std.text.Char.check(cp).is_some() && !(cp >= 0xfdd0 && cp <= 0xfdef) && (cp & 0xfffe) != 0xfffe
+}
+
+priv fn find_slot(slots: [u32], c: u32) -> u64 {
+    for i in 0..slots.len() { if slots[i] == c { return i } }
+    NO_SLOT
+}
+
+/// Gives a character its own US key, or any free one when it has none.
+priv fn place(mut slots: Vec<u32>, c: u32) -> bool {
+    if find_slot(slots, c) != NO_SLOT { return true }
+    let own = us_slot(c)
+    if own != NO_SLOT && slots[own] == 0 {
+        slots[own] = c
+        return true
+    }
+    for i in 0..KEYS * 2 {
+        // Shifted symbols are the least used, so they go first.
+        let at = (i + KEYS) % (KEYS * 2)
+        if at % KEYS != SPACE_KEY && slots[at] == 0 {
+            slots[at] = c
+            return true
+        }
+    }
+    false
+}
+
+priv fn us_slot(c: u32) -> u64 {
+    for i in 0..KEYS {
+        if PLAIN.byte(i).to_u32() == c { return i }
+        if SHIFTED.byte(i).to_u32() == c { return KEYS + i }
+    }
+    NO_SLOT
+}
+
+/// A keymap that types the characters in `slots`, plain keys first and shifted ones after.
+priv fn typing_keymap(slots: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("xkb_keymap {\nxkb_keycodes \"murmur\" {\nminimum = 8;\nmaximum = 255;\n")
+    for i in 0..KEYS {
+        let code = key_code(i)
+        out.push_str("<K$code> = ${code + 8};\n")
+    }
+    out.push_str("};\nxkb_types \"murmur\" { include \"complete\" };\nxkb_compatibility \"murmur\" { include \"complete\" };\nxkb_symbols \"murmur\" {\n")
+    for i in 0..KEYS {
+        out.push_str("key <K${key_code(i)}> { type = \"TWO_LEVEL\", [ ${keysym_name(slots[i])}, ${keysym_name(slots[KEYS + i])} ] };\n")
+    }
+    out.push_str("};\n};\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A keymap with Shift and Insert only.
+priv fn paste_keymap() -> Vec<u8> {
+    std.bytes.of_str("xkb_keymap {\nxkb_keycodes \"murmur\" {\nminimum = 8;\nmaximum = 255;\n<LFSH> = 50;\n<INS> = 118;\n};\nxkb_types \"murmur\" { include \"complete\" };\nxkb_compatibility \"murmur\" { include \"complete\" };\nxkb_symbols \"murmur\" {\nkey <LFSH> { [ Shift_L ] };\nkey <INS> { [ Insert ] };\nmodifier_map Shift { <LFSH> };\n};\n};\n")
+}
+
+pub enum TypeStep {
+    /// The app needs a moment to take in the last change.
+    Wait
+    Keymap { map: Vec<u8> }
+    /// Press and release a key. `turn` says that Shift changes first.
+    Key { code: u32, shift: bool, turn: bool }
+    /// Press Shift+Insert, the one paste key that desktop apps and set-up terminals share.
+    Paste
+    Done
+}
+
+@derive(Copy, Eq)
+priv enum Job { Keys, Paste, Spent }
+
+/// Text on its way to an app, one keymap at a time. A keymap has room for 94 characters besides the space.
+pub struct Typist {
+    job: Job
+    text: Vec<u32>
+    at: u64
+    /// Ends the part the current keymap covers.
+    until: u64
+    slots: Vec<u32>
+    shift: bool
+    settle: u64
+}
+
+pub fn Typist.of_text(text: [u32]) -> Typist {
+    let t = Typist { job: .Keys, text: text.to_vec(), at: 0, until: 0, slots: [], shift: false, settle: SETTLE }
+    let _ = t.cover()
+    t
+}
+
+pub fn Typist.of_paste() -> Typist {
+    Typist { job: .Paste, text: [], at: 0, until: 0, slots: [], shift: false, settle: SETTLE }
+}
+
+/// Fits as much of the remaining text as one keymap has room for. Returns false when nothing fits.
+priv fn Typist.cover(mut t: Typist) -> bool {
+    t.slots = Vec.filled<u32>(KEYS * 2, 0u32)
+    t.until = t.at
+    while t.until < t.text.len() && place(mut t.slots, t.text[t.until]) { t.until += 1 }
+    t.until > t.at
+}
+
+/// The keymap that has to reach the compositor before the next key.
+pub fn Typist.keymap(t: Typist) -> Vec<u8> {
+    if t.job == .Keys { typing_keymap(t.slots) } else { paste_keymap() }
+}
+
+pub fn Typist.holds_shift(t: Typist) -> bool { t.shift }
+
+pub fn Typist.step(mut t: Typist) -> TypeStep {
+    if t.settle > 0 {
+        t.settle -= 1
+        return .Wait
+    }
+    if t.job == .Paste {
+        t.job = .Spent
+        t.settle = SETTLE
+        return .Paste
+    }
+    if t.job == .Spent || t.at == t.text.len() { return .Done }
+    if t.at == t.until {
+        if !t.cover() { return .Done }
+        t.settle = SETTLE
+        return .Keymap { map: t.keymap() }
+    }
+    let slot = find_slot(t.slots, t.text[t.at])
+    t.at += 1
+    let shift = slot >= KEYS
+    let turn = shift != t.shift
+    t.shift = shift
+    if t.at == t.text.len() || t.at == t.until { t.settle = SETTLE }
+    .Key { code: key_code(slot % KEYS), shift, turn }
+}

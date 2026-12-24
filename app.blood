@@ -3,7 +3,10 @@ namespace murmur
 
 priv const RATE: u64 = 16000
 priv const TAP_MS: f64 = 300.0
-priv const TAIL_MS: f64 = 120.0
+priv const TAIL_MS: f64 = 220.0
+priv const TAIL_QUIET_MS: f64 = 120.0
+priv const TAIL_MAX_MS: f64 = 450.0
+priv const TAIL_SPEECH_RMS: f64 = 0.012
 priv const DEAF_MS: f64 = 1500.0
 priv const NOTICE_MS: f64 = 2100.0
 priv const OPEN_MS: f64 = 350.0
@@ -42,6 +45,7 @@ pub linear struct App {
     held: bool
     began: f64
     ended: f64
+    tail_speech: f64
     level: f64
     pcm: Vec<f32>
     chunk: Vec<f32>
@@ -53,7 +57,11 @@ pub linear struct App {
     gpus: Vec<Gpu>
     reload_pending: bool
     active_device: str
+    way: Wayland
+    mic: AudioCapture
+    speech: Speech
     clipboard: Option<Clipboard>
+    tray: Option<Tray>
     fetcher: Option<FetchQueue>
     fetch: Option<Fetch>
     fetch_seen: u64
@@ -83,7 +91,7 @@ pub linear struct App {
     copied_until: f64
 }
 
-pub bundle Platform = { std.sys.Host, std.tasks.Tasks, http.Client, Host, ClipOs, std.Unsafe }
+pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, ClipOs, WayOs, CudaOs, ParakeetCudaOs, std.Unsafe }
 
 pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
@@ -91,11 +99,28 @@ priv fn debug(msg: str) needs { std.sys.Env, std.sys.Stdio } {
     if std.sys.Env.var("MURMUR_DEBUG").is_some() { log(msg) }
 }
 
-pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Error } {
-    let art = Art.load()?
+pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> App needs { Platform } fails { FontError, image.Error } {
+    let art_res = try Art.load()
+    let art = match move art_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            way.close()
+            speech.close()
+            fail err
+        },
+    }
+    let fonts_res = try Fonts.new()
+    let fonts = match move fonts_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            way.close()
+            speech.close()
+            fail err
+        },
+    }
     let settings = load_settings(paths)
     if !can_run(model_by_id(settings.model)) {
-        log("${settings.model} needs whisper.cpp 1.9.6, using ${models()[0].name}")
+        log("${settings.model} is not supported yet, using ${models()[0].name}")
         settings.model = models()[0].id.clone()
     }
     let history = load_history(paths)
@@ -106,12 +131,13 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
         settings: move settings,
         history: move history,
         quit: false,
-        kit: Kit { fonts: Fonts.new(), art: move art },
+        kit: Kit { fonts: move fonts, art: move art },
         still: false,
         phase: .Idle,
         held: false,
         began: 0.0,
         ended: 0.0,
+        tail_speech: 0.0,
         level: 0.0,
         pcm: [],
         chunk: Vec.filled<f32>(65536, 0.0),
@@ -123,7 +149,11 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
         gpus: [],
         reload_pending: false,
         active_device: "",
+        way: move way,
+        mic: AudioCapture.new(),
+        speech: move speech,
         clipboard: Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? ""),
+        tray: .None,
         fetcher: .None,
         fetch: .None,
         fetch_seen: 0,
@@ -220,19 +250,79 @@ priv fn App.paste_text(mut a: App) -> str needs { Platform } {
     ""
 }
 
+pub fn App.start_tray(mut a: App, argb: [u32], size: i32) -> bool needs { Platform } {
+    let started = Tray.start(argb, size)
+    if move started is .Some(t) {
+        a.set_still(t.reduced_motion())
+        a.set_tray(.Some(move t))
+        return true
+    }
+    false
+}
+
+pub fn App.tray_fd(a: App) -> i32 {
+    if a.tray is .Some(t) { t.fd() } else { -1 }
+}
+
+pub fn App.tray_has_writes(a: App) -> bool {
+    if a.tray is .Some(t) { t.has_pending_writes() } else { false }
+}
+
+priv fn App.set_tray(mut a: App, move next: Option<Tray>) needs { Platform } {
+    let old = std.mem.replace(mut a.tray, move next)
+    if move old is .Some(t) { t.close() }
+}
+
+pub fn App.drop_tray(mut a: App) needs { Platform } { a.set_tray(.None) }
+
+pub fn App.pump_tray(mut a: App) -> bool needs { Platform } {
+    let taken = std.mem.replace(mut a.tray, .None)
+    let .Some(t) = move taken else { return false }
+    let events = t.pump()
+    let open = t.is_open()
+    a.set_tray(.Some(move t))
+    for ev in events {
+        match ev {
+            TRAY_ACTIVATE => a.toggle_window(),
+            TRAY_OPEN => a.show_window(),
+            _ => a.quit = true,
+        }
+    }
+    open
+}
+
 pub fn App.set_fetcher(mut a: App, move queue: FetchQueue) {
     let old = std.mem.replace(mut a.fetcher, .Some(move queue))
     if move old is .Some(q) { q.close() }
 }
 
+pub fn App.way_fd(a: App) -> i32 { a.way.fd() }
+pub fn App.way_is_open(a: App) -> bool { a.way.is_open() }
+pub fn App.way_has_writes(a: App) -> bool { a.way.has_pending_writes() }
+pub fn App.register_shortcuts(mut a: App) -> bool needs { Platform } { a.way.shortcuts_register() }
+
+pub fn App.pump_way(mut a: App, now: f64) needs { Platform } {
+    for e in a.way.pump(now) { a.on_event(e) }
+}
+
+pub fn App.speech_fd(a: App) -> i32 { a.speech.fd() }
+pub fn App.speech_jobs(a: App) -> std.sync.Receiver<SpeechJob> { a.speech.jobs() }
+
+pub fn App.pump_speech(mut a: App) needs { Platform } {
+    for ev in move a.speech.poll_events() { a.on_speech_event(move ev) }
+}
+
 /// Releases everything and puts Hyprland back as it was.
 pub fn App.finish(move a: App) needs { Platform } {
-    if a.phase is .Listening | .Ending { Host.audio_stop() }
-    Host.speech_cancel()
+    a.speech.cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
-    Host.type_stop()
-    let App { clipboard, fetch, fetcher, .. } = move a
+    a.way.type_stop()
+    let App { way, mic, speech, clipboard, tray, fetch, fetcher, .. } = move a
+    speech.close()
+    mic.close()
+    way.close()
     if move clipboard is .Some(c) { c.close() }
+    if move tray is .Some(t) { t.close() }
     if move fetch is .Some(f) { f.stop() }
     if move fetcher is .Some(q) { q.close() }
 }
@@ -244,6 +334,9 @@ pub fn App.bind(a: App) needs { Platform } {
         log("hold ${shortcut_name(a.settings.shortcut)} to dictate")
     }
 }
+
+/// Captures waiting for the audio worker.
+pub fn App.mic_jobs(a: App) -> std.sync.Receiver<AudioJob> { a.mic.jobs() }
 
 priv fn App.escape(a: App, on: bool) needs { Platform } {
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, escape_lua(on)) }
@@ -267,13 +360,18 @@ priv fn App.status(a: App) -> str needs { Platform } {
 }
 
 /// The tray's hover text.
-pub fn App.tell_tray(a: App) needs { Platform } {
+pub fn App.tell_tray(mut a: App) needs { Platform } {
     let device = if a.active_device.is_empty() { "" } else { " · ${a.active_device}" }
-    Host.tray_tip(std.bytes.of_str("Murmur · ${a.status()}$device · hold ${shortcut_name(a.settings.shortcut)}"))
+    let tip = "Murmur · ${a.status()}$device · hold ${shortcut_name(a.settings.shortcut)}"
+    let taken = std.mem.replace(mut a.tray, .None)
+    if move taken is .Some(t) {
+        t.set_tip(tip)
+        a.set_tray(.Some(move t))
+    }
 }
 
-/// Whether the installed library can load this model.
-priv fn can_run(m: Model) -> bool needs { Host } { m.engine != ENGINE_PARAKEET || Host.speech_parakeet_ok() == 1 }
+/// Whether the speech engine supports this model.
+priv fn can_run(m: Model) -> bool { m.engine != ENGINE_PARAKEET || Speech.parakeet_ok() }
 
 /// Starts fetching the selected model when it is not on disk yet.
 pub fn App.need_model(mut a: App) -> bool needs { Platform } {
@@ -341,7 +439,7 @@ priv fn App.step_fetch(mut a: App) needs { Platform } {
 pub fn App.load_engine(mut a: App) needs { Platform } {
     let m = model_by_id(a.settings.model)
     let path = std.path.join(a.paths.models(), m.file)
-    a.load_request = Host.speech_load(std.bytes.of_str(path), m.engine, std.bytes.of_str(a.settings.gpu))
+    a.load_request = a.speech.load(path, m.engine, a.settings.gpu)
     a.engine_loaded = true
     a.engine_used = now_ms()
 }
@@ -355,7 +453,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) needs { Platform } {
     }
     // Focus has to be back in the app that receives the text.
     if a.win_open && a.win_focused { a.hide_window() }
-    if Host.audio_start() != 1 {
+    if !a.mic.start() {
         a.notice("No microphone")
         return
     }
@@ -388,15 +486,16 @@ pub fn App.accept(mut a: App) needs { Platform } {
     }
     a.phase = .Ending
     a.ended = now
+    a.tail_speech = 0.0
     a.capsule.thinking = true
 }
 
 pub fn App.cancel(mut a: App) needs { Platform } {
     if a.phase is .Idle { return }
     debug("cancelled")
-    if a.phase is .Listening | .Ending { Host.audio_stop() }
-    Host.speech_cancel()
-    Host.type_stop()
+    if a.phase is .Listening | .Ending { a.mic.stop() }
+    a.speech.cancel()
+    a.way.type_stop()
     a.job = next_job(a.job)
     a.settle()
     a.leave_capsule()
@@ -414,9 +513,17 @@ priv fn App.settle(mut a: App) needs { Platform } {
     a.tell_tray()
 }
 
+/// Whether the post-release tail has waited long enough for delayed Bluetooth and PipeWire audio.
+pub fn tail_done(ended: f64, last_speech: f64, now: f64) -> bool {
+    let elapsed = now - ended
+    if elapsed >= TAIL_MAX_MS { return true }
+    if elapsed < TAIL_MS { return false }
+    last_speech <= ended || now - last_speech >= TAIL_QUIET_MS
+}
+
 /// Takes new samples and measures how loud they are.
-priv fn App.hear(mut a: App, dt: f64) needs { Platform } {
-    let n = Host.audio_take(mut a.chunk).to_u64()
+priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
+    let n = a.mic.take(mut a.chunk).to_u64()
     if n > 0 {
         let sum = 0.0
         for i in 0..n {
@@ -424,6 +531,8 @@ priv fn App.hear(mut a: App, dt: f64) needs { Platform } {
             sum += s.to_f64() * s.to_f64()
             a.pcm.push(s)
         }
+        let rms = std.f64.sqrt(sum / n.to_f64())
+        if a.phase is .Ending && rms >= TAIL_SPEECH_RMS { a.tail_speech = now }
         let db = 10.0 * std.f64.log10(sum / n.to_f64() + 0.0000000001)
         // -52 dB is a quiet room and -20 dB is close speech.
         let goal = clamp01((db + 52.0) / 32.0)
@@ -448,7 +557,7 @@ pub fn loudest(pcm: [f32]) -> f64 {
 }
 
 priv fn App.transcribe(mut a: App) needs { Platform } {
-    Host.audio_stop()
+    a.mic.stop()
     let peak = loudest(a.pcm)
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4")
     if peak < 0.003 {
@@ -465,65 +574,76 @@ priv fn App.transcribe(mut a: App) needs { Platform } {
     a.phase = .Transcribing
     a.job = next_job(a.job)
     let prompt = prompt_for(a.settings.words)
-    let ok = Host.speech_run(a.pcm, std.bytes.of_str(prompt), std.bytes.of_str(a.settings.language), a.job)
-    if ok != 1 {
+    let ok = a.speech.run(a.pcm, prompt, a.settings.language, a.job)
+    if !ok {
         a.settle()
         a.notice("Out of memory")
     }
     a.win_dirty = true
 }
 
-/// Handles a report from the speech thread. Reports for older jobs are dropped.
-pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32, gpu: i32) needs { Platform } {
-    if (code == SPEECH_LOADED || code == SPEECH_LOAD_FAILED) && job != a.load_request { return }
-    if code == SPEECH_LOADED {
-        debug("model answered in $ms ms")
-        a.active_device = active_device(a.gpus, gpu)
-        a.engine_loaded = true
-        a.engine_warm = true
-        a.win_dirty = true
-        a.tell_tray()
-        return
-    }
-    if code == SPEECH_LOAD_FAILED {
-        a.engine_loaded = false
-        a.engine_warm = false
-        a.active_device = ""
-        a.win_dirty = true
-        a.tell_tray()
-        if a.phase is .Idle { a.notice("The model did not load") }
-    }
-    if !(a.phase is .Transcribing) || (job != a.job && code != SPEECH_LOAD_FAILED) { return }
-    if code == SPEECH_LOAD_FAILED || code == SPEECH_RUN_FAILED {
-        a.settle()
-        a.notice(if code == SPEECH_LOAD_FAILED { "The model did not load" } else { "Transcription failed" })
-        return
-    }
-    let raw = Vec.filled<u8>(65536, 0u8)
-    let n = Host.speech_text(mut raw).to_u64()
-    let text = finish_text(std.text.from_utf8_slice(raw[..n]) ?? "", a.settings.clean_up, a.settings.words)
-    if text.is_empty() {
-        a.settle()
-        a.notice("No speech heard")
-        return
-    }
-    if a.settings.keep_history { a.remember(text) }
-    a.said = text.clone()
-    a.phase = .Typing
-    // Pasting lands in one go, and leaves the text on the clipboard to paste again elsewhere.
-    a.pasting = a.copy_text("$text ") && Host.type_paste() == 1
-    if a.pasting { return }
-    let keys: Vec<u32> = []
-    for c: u32 in "$text ".chars() { keys.push(c) }
-    if Host.type_start(keys) != 1 {
-        log("this desktop has no virtual keyboard")
-        a.offer_copy(text)
+/// Handles a report from the speech worker. Reports for older jobs are dropped.
+priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform } {
+    match move event {
+        .Gpus { list } => {
+            a.gpus = device_choices(list)
+            a.win_dirty = true
+        },
+        .Loaded { request, ms, gpu } => {
+            if request != a.load_request { return }
+            debug("model answered in $ms ms")
+            a.active_device = active_device(a.gpus, gpu)
+            a.engine_loaded = true
+            a.engine_warm = true
+            a.win_dirty = true
+            a.tell_tray()
+        },
+        .LoadFailed { request } => {
+            if request != a.load_request { return }
+            a.engine_loaded = false
+            a.engine_warm = false
+            a.active_device = ""
+            a.win_dirty = true
+            a.tell_tray()
+            if a.phase is .Idle {
+                a.notice("The model did not load")
+            } else if a.phase is .Transcribing {
+                a.settle()
+                a.notice("The model did not load")
+            }
+        },
+        .RunFailed { job, .. } => {
+            if !(a.phase is .Transcribing) || job != a.job { return }
+            a.settle()
+            a.notice("Transcription failed")
+        },
+        .Text { job, text: raw_text, .. } => {
+            if !(a.phase is .Transcribing) || job != a.job { return }
+            let text = finish_text(raw_text, a.settings.clean_up, a.settings.words)
+            if text.is_empty() {
+                a.settle()
+                a.notice("No speech heard")
+                return
+            }
+            if a.settings.keep_history { a.remember(text) }
+            a.said = text.clone()
+            a.phase = .Typing
+            // Pasting lands in one go, and leaves the text on the clipboard to paste again elsewhere.
+            a.pasting = a.copy_text("$text ") && a.way.type_paste()
+            if a.pasting { return }
+            let keys: Vec<u32> = []
+            for c: u32 in "$text ".chars() { keys.push(c) }
+            if !a.way.type_start(keys) {
+                log("this desktop has no virtual keyboard")
+                a.offer_copy(text)
+            }
+        },
     }
 }
 
 /// Moves the text along, and finishes the dictation once the app has all of it.
 priv fn App.step_typing(mut a: App) needs { Platform } {
-    if Host.type_step() == 1 { return }
+    if a.way.type_step() { return }
     let how = if a.pasting { "pasted" } else { "typed" }
     log("$how ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
     a.settle()
@@ -561,12 +681,12 @@ priv fn App.show_capsule(mut a: App) needs { Platform } {
     if a.rec_open && a.rec_leaving.is_some() { a.rec_shown = now }
     a.rec_leaving = .None
     if a.rec_open { return }
-    if Host.rec_open(REC_W, REC_H) != 1 {
+    if !a.way.rec_open(REC_W, REC_H) {
         log("cannot show the recorder")
         return
     }
     let p = pill_rect()
-    Host.rec_input(p.x.to_i64().to_i32(), p.y.to_i64().to_i32(), p.w.to_i64().to_i32(), p.h.to_i64().to_i32())
+    a.way.rec_input(p.x.to_i64().to_i32(), p.y.to_i64().to_i32(), p.w.to_i64().to_i32(), p.h.to_i64().to_i32())
     a.rec_open = true
     a.rec_ready = false
     a.rec_shown = now
@@ -585,7 +705,7 @@ priv fn App.leave_capsule(mut a: App) needs { Platform } {
 }
 
 priv fn App.close_capsule(mut a: App) needs { Platform } {
-    Host.rec_close()
+    a.way.rec_close()
     a.rec_open = false
     a.rec_leaving = .None
     a.notice_until = 0.0
@@ -613,7 +733,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
     let risen = if a.still { 1.0 } else if leaving { 1.0 - rise } else { rise }
     draw_recorder(mut a.kit, mut a.rec_canvas, a.capsule, a.rec_scale, shown, risen)
     let c = a.rec_canvas.w.to_i32()
-    if Host.present(SURF_RECORDER, a.rec_canvas.px, c, a.rec_canvas.h.to_i32(), REC_W, REC_H) == 1 {
+    if a.way.present(SURF_RECORDER, a.rec_canvas.px, c, a.rec_canvas.h.to_i32(), REC_W, REC_H) {
         a.rec_ready = false
         a.rec_drawn = now
     }
@@ -631,7 +751,7 @@ pub fn App.show_window(mut a: App) needs { Platform } {
     a.win.menu = .None
     a.win.hover = .None
     a.win.focus = .None
-    if Host.win_open(a.win.w.to_i64().to_i32(), a.win.h.to_i64().to_i32()) != 1 {
+    if !a.way.win_open(a.win.w.to_i64().to_i32(), a.win.h.to_i64().to_i32()) {
         log("cannot open the window")
         return
     }
@@ -651,7 +771,7 @@ pub fn App.hide_window(mut a: App) needs { Platform } {
 }
 
 priv fn App.drop_window(mut a: App) needs { Platform } {
-    Host.win_close()
+    a.way.win_close()
     debug("window closed")
     a.win_open = false
     a.win_focused = false
@@ -731,8 +851,8 @@ priv fn App.draw_window(mut a: App, now: f64) needs { Platform } {
     }
     let lw = a.win.w.to_i64().to_i32()
     let lh = a.win.h.to_i64().to_i32()
-    let ok = if moved { Host.present(SURF_WINDOW, a.win_moved.px, w.to_i32(), h.to_i32(), lw, lh) } else { Host.present(SURF_WINDOW, a.win_canvas.px, w.to_i32(), h.to_i32(), lw, lh) }
-    if ok == 1 { a.win_ready = false } else { a.win_dirty = true }
+    let ok = if moved { a.way.present(SURF_WINDOW, a.win_moved.px, w.to_i32(), h.to_i32(), lw, lh) } else { a.way.present(SURF_WINDOW, a.win_canvas.px, w.to_i32(), h.to_i32(), lw, lh) }
+    if ok { a.win_ready = false } else { a.win_dirty = true }
 }
 
 /// Runs a control in the window.
@@ -810,7 +930,7 @@ priv fn App.reload_engine(mut a: App) needs { Platform } {
     a.engine_warm = false
     a.active_device = ""
     a.load_request = 0
-    if a.need_model() { a.load_engine() } else { Host.speech_unload() }
+    if a.need_model() { a.load_engine() } else { a.speech.unload() }
 }
 
 priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
@@ -851,7 +971,7 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
     if surface == SURF_RECORDER {
         let t = if a.capsule.notice.is_empty() { rec_target(x, y) } else { RecTarget.None }
         a.capsule.hover = t
-        Host.set_cursor(if t is .None { CUR_DEFAULT } else { CUR_POINTER })
+        a.way.set_cursor(if t is .None { CUR_DEFAULT } else { CUR_POINTER })
         return
     }
     let edge = a.edge_at(x, y)
@@ -861,7 +981,7 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
         a.win.inside = true
         a.win_dirty = true
     }
-    Host.set_cursor(match edge {
+    a.way.set_cursor(match edge {
         1 | 2 => CUR_NS,
         4 | 8 => CUR_EW,
         5 | 10 => CUR_NWSE,
@@ -897,10 +1017,10 @@ pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) ne
         a.win.down = t
         let edge = a.edge_at(x, y)
         if edge != 0 {
-            Host.win_resize(edge)
+            a.way.win_resize(edge)
         } else if t is .Drag {
             a.win.menu = .None
-            Host.win_move()
+            a.way.win_move()
         }
         return
     }
@@ -1054,11 +1174,6 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
             if e[1] == SURF_WINDOW { a.win.scale = s } else { a.rec_scale = s }
             a.win_dirty = true
         },
-        EV_TRAY => match e[1] {
-            TRAY_ACTIVATE => a.toggle_window(),
-            TRAY_OPEN => a.show_window(),
-            _ => a.quit = true,
-        },
         EV_SHORTCUT => {
             if e[1] == 1 {
                 if e[2] == 1 { a.cancel() }
@@ -1069,18 +1184,6 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
                 a.accept()
             }
         },
-        EV_GPUS => {
-            a.gpus = gpu_choices(e[1])
-            a.win_dirty = true
-        },
-        EV_SPEECH => a.on_speech(e[1], e[2], e[3], e[4]),
-        EV_AUDIO_ERROR => {
-            if a.phase is .Listening | .Ending {
-                Host.audio_stop()
-                a.settle()
-                a.notice("No microphone")
-            }
-        },
         _ => (),
     }
 }
@@ -1088,15 +1191,15 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
 /// Advances whatever depends on time and draws what changed.
 pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
     if a.phase is .Listening | .Ending {
-        a.hear(dt)
+        a.hear(now, dt)
         let ms = now - a.began
-        if a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty() {
-            Host.audio_stop()
+        if a.mic.take_error() || (a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty()) {
+            a.mic.stop()
             a.settle()
             a.notice("No microphone")
         } else if a.phase is .Listening && ms > LONGEST_MS {
             a.accept()
-        } else if a.phase is .Ending && now - a.ended >= TAIL_MS {
+        } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, now) {
             a.transcribe()
         }
     }
@@ -1107,7 +1210,7 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
         a.engine_warm = false
         a.active_device = ""
         a.load_request = 0
-        Host.speech_unload()
+        a.speech.unload()
         a.tell_tray()
     }
     if a.rec_open { a.draw_capsule(now) }
@@ -1131,6 +1234,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     }
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
+    if a.way.next_repeat_ms(now) is .Some(ms) { sooner = std.f64.min(sooner, ms) }
     if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait

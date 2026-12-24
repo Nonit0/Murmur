@@ -6,19 +6,6 @@ pub const ENGINE_PARAKEET: i32 = 1
 
 pub struct Gpu { pub id: str, pub name: str }
 
-pub fn gpu_choices(count: i32) -> Vec<Gpu> needs { Host } {
-    let cards: Vec<Gpu> = []
-    let raw = Vec.filled<u8>(256, 0u8)
-    for i in 0..count.to_u64() {
-        let n = Host.speech_gpu(i.to_i64().to_i32(), 1, mut raw).to_u64()
-        let id = std.text.from_utf8_slice(raw[..n]) ?? ""
-        let size = Host.speech_gpu(i.to_i64().to_i32(), 0, mut raw).to_u64()
-        let name = std.text.from_utf8_slice(raw[..size]) ?? "GPU $i"
-        cards.push(Gpu { id, name })
-    }
-    device_choices(cards)
-}
-
 pub fn device_choices(cards: [Gpu]) -> Vec<Gpu> {
     let options = [Gpu { id: "auto", name: "Automatic" }]
     for i in 0..cards.len() {

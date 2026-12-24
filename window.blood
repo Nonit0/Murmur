@@ -212,7 +212,7 @@ pub fn Window.target_at(v: Window, x: f64, y: f64) -> Target {
 }
 
 /// Draws the whole window. `bloom` is the splatter's progress from 0 to 1.
-pub fn Window.draw(mut v: Window, mut k: Kit, mut c: Canvas, s: Scene, st: Settings, history: [Entry], bloom: f64) needs { Host } {
+pub fn Window.draw(mut v: Window, mut k: Kit, mut c: Canvas, s: Scene, st: Settings, history: [Entry], bloom: f64) needs { FontHost } {
     let m = metrics(v)
     v.prepare(mut k.art, m)
     v.hits.clear()
@@ -250,7 +250,7 @@ pub fn Window.draw(mut v: Window, mut k: Kit, mut c: Canvas, s: Scene, st: Setti
     }
 }
 
-priv fn Window.draw_hero(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s: Scene) needs { Host } {
+priv fn Window.draw_hero(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s: Scene) needs { FontHost } {
     v.hit(Rect { x: 0.0, y: 0.0, w: m.w, h: m.px + m.hero }, .Drag)
     let title = if m.narrow { std.f64.clamp(v.w * 0.0983, 29.0, 40.0) * v.scale } else { m.e * 4.42 }
     let small = m.e * if m.narrow { 0.9 } else { 0.94 }
@@ -289,7 +289,7 @@ priv fn Window.draw_cap(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, r:
     v.hit(r, what)
 }
 
-priv fn Window.draw_tabs(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics) needs { Host } {
+priv fn Window.draw_tabs(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics) needs { FontHost } {
     let x = m.px + m.gutter
     let y = m.px + m.hero
     let end = m.w - m.px - m.gutter
@@ -318,7 +318,7 @@ priv fn Window.draw_tabs(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics) n
     }
 }
 
-priv fn Window.draw_field(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, box: Rect, field: Field, hint: str, what: Target) needs { Host } {
+priv fn Window.draw_field(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, box: Rect, field: Field, hint: str, what: Target) needs { FontHost } {
     let r = box.snap()
     c.fill(r, m.e * 0.42, 0x190d12ffu32)
     c.border(r, m.e * 0.42, m.px, 0x54313affu32)
@@ -339,7 +339,7 @@ priv fn Window.draw_field(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, 
     v.hit_in(r, view, what)
 }
 
-priv fn Window.layout_rows(mut v: Window, mut k: Kit, m: Metrics, history: [Entry], room: f64) needs { Host } {
+priv fn Window.layout_rows(mut v: Window, mut k: Kit, m: Metrics, history: [Entry], room: f64) needs { FontHost } {
     let key = "${v.revision} $room ${m.e} ${v.search} ${v.filter.text}"
     if key == v.rows_key { return }
     v.rows.clear()
@@ -366,7 +366,7 @@ priv fn body_type(m: Metrics) -> Type {
     Type { face: FACE_SANS, size, spacing: size * 0.003 }
 }
 
-priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, history: [Entry]) -> f64 needs { Host } {
+priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, history: [Entry]) -> f64 needs { FontHost } {
     let x = view.x + m.gutter
     let w = view.w - m.gutter * 2.0
     let top = view.y - v.scroll
@@ -432,7 +432,7 @@ priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics
     total
 }
 
-priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, st: Settings) -> f64 needs { Host } {
+priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, st: Settings) -> f64 needs { FontHost } {
     let x = view.x + m.gutter
     let w = view.w - m.gutter * 2.0
     let y = view.y - v.scroll + m.e * 0.96
@@ -477,7 +477,7 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
     y - view.y + v.scroll
 }
 
-priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { Host } {
+priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
     let x = view.x + m.gutter
     let w = view.w - m.gutter * 2.0
     let labels: [str; 6] = ["Model", "GPU", "Hold to speak", "Clean up speech", "Keep history", "Show recording bar"]
@@ -501,7 +501,7 @@ priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metric
     row * count.to_f64()
 }
 
-priv fn Window.draw_select(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, right: f64, cy: f64, value: str, options: [str], what: Target) needs { Host } {
+priv fn Window.draw_select(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, right: f64, cy: f64, value: str, options: [str], what: Target) needs { FontHost } {
     let t = mono(m.e * 0.94)
     let widest = k.fonts.width(t, value)
     for o in options { widest = std.f64.max(widest, k.fonts.width(t, o)) }
@@ -525,7 +525,7 @@ priv fn Window.draw_switch(mut v: Window, mut c: Canvas, m: Metrics, view: Rect,
 }
 
 /// The open list of a select, below its control or above it when space is short.
-priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s: Scene, st: Settings) needs { Host } {
+priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s: Scene, st: Settings) needs { FontHost } {
     if v.menu is .None { return }
     let at: Option<Rect> = .None
     for h in v.hits { if h.what == v.menu { at = .Some(h.r) } }
@@ -561,7 +561,7 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     c.border(box, t.size * 0.42, m.px, 0x54313affu32)
 }
 
-priv fn Window.draw_foot(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s: Scene) needs { Host } {
+priv fn Window.draw_foot(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s: Scene) needs { FontHost } {
     let top = m.h - m.px - m.foot
     let cy = top + m.px + (m.foot - m.px) * 0.5
     let x0 = m.px + m.gutter

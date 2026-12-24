@@ -3,52 +3,10 @@ Package {
     version: "0.1.1"
     entry: "murmur.main"
     ffi: .Some { value: Ffi {
-        symbols: ["murmur_*", "sendmsg", "recvmsg", "pipe2", "fcntl", "read", "write", "close", "malloc", "free"]
-        linux: Link {
-            c_sources: [
-                "host/events.c",
-                "host/wayland.c",
-                "host/audio.c",
-                "host/speech.c",
-                "host/text.c",
-                "host/tray.c",
-                "host/type.c",
-                "host/protocols/xdg-shell.c",
-                "host/protocols/viewporter.c",
-                "host/protocols/tablet-v2.c",
-                "host/protocols/fractional-scale-v1.c",
-                "host/protocols/cursor-shape-v1.c",
-                "host/protocols/wlr-layer-shell-unstable-v1.c",
-                "host/protocols/virtual-keyboard-unstable-v1.c",
-                "host/protocols/hyprland-global-shortcuts-v1.c",
-            ]
-            include_dirs: ["host"]
-            c_flags: [
-                "-O2",
-                "-Wno-c23-extensions",
-                "-I/usr/include/freetype2",
-                "-I/usr/include/harfbuzz",
-                "-I/usr/include/pipewire-0.3",
-                "-I/usr/include/spa-0.2",
-                "-D_REENTRANT",
-            ]
-            libs: [
-                "wayland-client",
-                "xkbcommon",
-                "pipewire-0.3",
-                "systemd",
-                "freetype",
-                "harfbuzz",
-                "fontconfig",
-                "whisper",
-                "parakeet",
-                "ggml",
-                "ggml-base",
-                "m",
-            ]
-        }
+        symbols: ["sendmsg", "recvmsg", "pipe2", "fcntl", "read", "write", "close", "malloc", "free", "mmap", "munmap", "memfd_create", "ftruncate", "memcpy", "dlopen", "dlsym", "dlclose", "@indirect"]
     } }
     deps: [
+        Dep { name: "brotli", source: .Blood },
         Dep { name: "svg", source: .Blood },
         Dep { name: "image", source: .Blood },
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },

@@ -1,0 +1,393 @@
+/// Values and message frames of PipeWire's native protocol. A value is a POD, SPA's name for plain data with a size and a type.
+namespace murmur
+
+priv const POD_NONE: u32 = 1
+priv const POD_BOOL: u32 = 2
+priv const POD_ID: u32 = 3
+priv const POD_INT: u32 = 4
+priv const POD_LONG: u32 = 5
+priv const POD_FLOAT: u32 = 6
+priv const POD_DOUBLE: u32 = 7
+priv const POD_STRING: u32 = 8
+priv const POD_BYTES: u32 = 9
+priv const POD_RECTANGLE: u32 = 10
+priv const POD_FRACTION: u32 = 11
+priv const POD_ARRAY: u32 = 13
+priv const POD_STRUCT: u32 = 14
+priv const POD_OBJECT: u32 = 15
+priv const POD_FD: u32 = 18
+priv const POD_CHOICE: u32 = 19
+
+priv const POD_MAX_DEPTH: u64 = 16
+priv const PW_HEADER: u64 = 16
+priv const PW_MAX_BODY: u64 = 0xffffff
+
+pub const CHOICE_NONE: u32 = 0
+pub const CHOICE_RANGE: u32 = 1
+pub const CHOICE_STEP: u32 = 2
+pub const CHOICE_ENUM: u32 = 3
+pub const CHOICE_FLAGS: u32 = 4
+
+/// Why the PipeWire connection cannot go on.
+pub struct PwFail { pub why: str }
+
+pub enum Pod {
+    None
+    Bool { v: bool }
+    Id { v: u32 }
+    Int { v: i32 }
+    Long { v: i64 }
+    Float { v: f32 }
+    Double { v: f64 }
+    Text { v: str }
+    Bytes { v: Vec<u8> }
+    Rectangle { width: u32, height: u32 }
+    Fraction { num: u32, denom: u32 }
+    /// `child` is the type of every item, which an empty array still has to name.
+    Array { child: u32, items: Vec<Pod> }
+    Struct { items: Vec<Pod> }
+    Object { kind: u32, id: u32, props: Vec<PodProp> }
+    /// The first item is the default. The rest depend on `kind`.
+    Choice { kind: u32, items: Vec<Pod> }
+    /// Position among the file descriptors that travel with the message, or -1 for none.
+    Fd { index: i64 }
+    /// A type Murmur never reads.
+    Other { kind: u32 }
+}
+
+pub struct PodProp {
+    pub key: u32
+    pub flags: u32 = 0
+    pub value: Pod
+}
+
+priv fn Pod.kind(p: Pod) -> u32 {
+    match p {
+        .None => POD_NONE,
+        .Bool(_) => POD_BOOL,
+        .Id(_) => POD_ID,
+        .Int(_) => POD_INT,
+        .Long(_) => POD_LONG,
+        .Float(_) => POD_FLOAT,
+        .Double(_) => POD_DOUBLE,
+        .Text(_) => POD_STRING,
+        .Bytes(_) => POD_BYTES,
+        .Rectangle { .. } => POD_RECTANGLE,
+        .Fraction { .. } => POD_FRACTION,
+        .Array { .. } => POD_ARRAY,
+        .Struct(_) => POD_STRUCT,
+        .Object { .. } => POD_OBJECT,
+        .Choice { .. } => POD_CHOICE,
+        .Fd(_) => POD_FD,
+        .Other(kind) => kind,
+    }
+}
+
+/// Body size of a type that is always the same size, or 0 for the rest.
+priv fn pod_fixed_size(kind: u32) -> u64 {
+    match kind {
+        POD_BOOL | POD_ID | POD_INT | POD_FLOAT => 4,
+        POD_LONG | POD_DOUBLE | POD_RECTANGLE | POD_FRACTION | POD_FD => 8,
+        _ => 0,
+    }
+}
+
+priv fn pad8(mut out: std.bytes.Bytes) { while out.len() % 8 != 0 { out.push_byte(0u8) } }
+
+priv fn put_u32_at(mut out: std.bytes.Bytes, at: u64, v: u32) {
+    let slot = out.slice_mut(at, at + 4)
+    for i in 0..4 { slot[i] = ((v >> (i * 8).to_u32()) & 255u32).to_u8() }
+}
+
+/// Appends the value with its header, padded to 8 bytes.
+pub fn Pod.encode(p: Pod, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_u32_le(0)
+    out.push_u32_le(p.kind())
+    p.encode_body(mut out)
+    let size = out.len() - start - 8
+    put_u32_at(mut out, start, size.to_u32())
+    pad8(mut out)
+}
+
+priv fn encode_items(items: [Pod], child: u32, mut out: std.bytes.Bytes) {
+    out.push_u32_le(pod_fixed_size(child).to_u32())
+    out.push_u32_le(child)
+    for item in items { item.encode_body(mut out) }
+}
+
+priv fn Pod.encode_body(p: Pod, mut out: std.bytes.Bytes) {
+    match p {
+        .None | .Other(_) => (),
+        .Bool(v) => out.push_u32_le(if v { 1 } else { 0 }),
+        .Id(v) => out.push_u32_le(v),
+        .Int(v) => out.push_u32_le(v.cast_unsigned()),
+        .Long(v) => out.push_u64_le(v.cast_unsigned()),
+        .Float(v) => out.push_u32_le(v.to_bits()),
+        .Double(v) => out.push_u64_le(v.to_bits()),
+        .Text(v) => {
+            out.push_str(v)
+            out.push_byte(0u8)
+        },
+        .Bytes(v) => out.push_bytes(v),
+        .Rectangle { width, height } => {
+            out.push_u32_le(width)
+            out.push_u32_le(height)
+        },
+        .Fraction { num, denom } => {
+            out.push_u32_le(num)
+            out.push_u32_le(denom)
+        },
+        .Array { child, items } => encode_items(items, child, mut out),
+        .Struct(items) => for item in items { item.encode(mut out) },
+        .Object { kind, id, props } => {
+            out.push_u32_le(kind)
+            out.push_u32_le(id)
+            for prop in props {
+                out.push_u32_le(prop.key)
+                out.push_u32_le(prop.flags)
+                prop.value.encode(mut out)
+            }
+        },
+        .Choice { kind, items } => {
+            out.push_u32_le(kind)
+            out.push_u32_le(0)
+            encode_items(items, if items.is_empty() { POD_NONE } else { items[0].kind() }, mut out)
+        },
+        .Fd(index) => out.push_u64_le(index.cast_unsigned()),
+    }
+}
+
+priv fn le_u32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)).to_u32()
+}
+
+priv fn le_u64(data: [u8], at: u64) -> u64 { le_u32(data, at).to_u64() | (le_u32(data, at + 4).to_u64() << 32) }
+
+/// Reads the value at `at` and moves `at` past its padding.
+pub fn Pod.decode(data: [u8], mut at: u64) -> Pod fails { PwFail } { decode_pod(data, mut at, 0)? }
+
+priv fn decode_pod(data: [u8], mut at: u64, depth: u64) -> Pod fails { PwFail } {
+    if data.len() < 8 || at > data.len() - 8 { fail PwFail { why: "a value ends early" } }
+    let size = le_u32(data, at).to_u64()
+    let kind = le_u32(data, at + 4)
+    let body = at + 8
+    if size > data.len() - body { fail PwFail { why: "a value claims $size bytes but ${data.len() - body} are left" } }
+    let p = decode_body(kind, data[body..body + size], depth)?
+    at = std.num.min(body + (size + 7) / 8 * 8, data.len())
+    p
+}
+
+priv fn decode_body(kind: u32, body: [u8], depth: u64) -> Pod fails { PwFail } {
+    if depth > POD_MAX_DEPTH { fail PwFail { why: "values nest too deeply" } }
+    if body.len() < pod_fixed_size(kind) { fail PwFail { why: "a value of type $kind has only ${body.len()} bytes" } }
+    match kind {
+        POD_NONE => .None,
+        POD_BOOL => .Bool(le_u32(body, 0) != 0),
+        POD_ID => .Id(le_u32(body, 0)),
+        POD_INT => .Int(le_u32(body, 0).cast_signed()),
+        POD_LONG => .Long(le_u64(body, 0).cast_signed()),
+        POD_FLOAT => .Float(std.f32.from_bits(le_u32(body, 0))),
+        POD_DOUBLE => .Double(std.f64.from_bits(le_u64(body, 0))),
+        POD_STRING => decode_text(body)?,
+        POD_BYTES => .Bytes(body.to_vec()),
+        POD_RECTANGLE => .Rectangle { width: le_u32(body, 0), height: le_u32(body, 4) },
+        POD_FRACTION => .Fraction { num: le_u32(body, 0), denom: le_u32(body, 4) },
+        POD_ARRAY => {
+            let (child, items) = decode_items(body, depth)?
+            .Array { child, items: move items }
+        },
+        POD_STRUCT => {
+            let items: Vec<Pod> = []
+            let at: u64 = 0
+            while at < body.len() { items.push(decode_pod(body, mut at, depth + 1)?) }
+            .Struct(move items)
+        },
+        POD_OBJECT => decode_object(body, depth)?,
+        POD_CHOICE => {
+            if body.len() < 16 { fail PwFail { why: "a choice has no header" } }
+            let (_, items) = decode_items(body[8..], depth)?
+            .Choice { kind: le_u32(body, 0), items: move items }
+        },
+        POD_FD => .Fd(le_u64(body, 0).cast_signed()),
+        _ => .Other(kind),
+    }
+}
+
+priv fn decode_text(body: [u8]) -> Pod fails { PwFail } {
+    let end: u64 = 0
+    while end < body.len() && body[end] != 0u8 { end += 1 }
+    if end == body.len() { fail PwFail { why: "a string has no end" } }
+    let text = try std.text.from_utf8_slice(body[0..end])
+    match move text {
+        .Ok(v) => .Text(move v),
+        .Err(_) => fail PwFail { why: "a string is not UTF-8" },
+    }
+}
+
+/// Reads values that share one size and type, which arrays and choices pack without padding.
+priv fn decode_items(body: [u8], depth: u64) -> (u32, Vec<Pod>) fails { PwFail } {
+    if body.len() < 8 { fail PwFail { why: "a list has no header" } }
+    let size = le_u32(body, 0).to_u64()
+    let child = le_u32(body, 4)
+    let items: Vec<Pod> = []
+    let at: u64 = 8
+    while size > 0 && size <= body.len() - at {
+        items.push(decode_body(child, body[at..at + size], depth + 1)?)
+        at += size
+    }
+    (child, move items)
+}
+
+priv fn decode_object(body: [u8], depth: u64) -> Pod fails { PwFail } {
+    if body.len() < 8 { fail PwFail { why: "an object has no header" } }
+    let props: Vec<PodProp> = []
+    let at: u64 = 8
+    while at < body.len() {
+        if body.len() - at < 8 { fail PwFail { why: "an object property ends early" } }
+        let key = le_u32(body, at)
+        let flags = le_u32(body, at + 4)
+        at += 8
+        props.push(PodProp { key, flags, value: decode_pod(body, mut at, depth + 1)? })
+    }
+    .Object { kind: le_u32(body, 0), id: le_u32(body, 4), props: move props }
+}
+
+pub fn pod_prop(key: u32, move value: Pod) -> PodProp { PodProp { key, value: move value } }
+
+/// A dictionary, which travels as a count and then each key and value.
+pub fn pod_dict(entries: [(str, str)]) -> Pod {
+    let items: Vec<Pod> = [.Int(entries.len().to_i32())]
+    for e in entries {
+        items.push(.Text(e.0.clone()))
+        items.push(.Text(e.1.clone()))
+    }
+    .Struct(move items)
+}
+
+/// The value an object holds under `key`. A choice answers with its default.
+pub fn Pod.prop(p: Pod, key: u32) -> Option<Pod> {
+    let .Object { props, .. } = p else { return .None }
+    for prop in props { if prop.key == key { return .Some(prop.value.settled()) } }
+    .None
+}
+
+priv fn Pod.settled(p: Pod) -> Pod {
+    match p {
+        .Choice { items, .. } if !items.is_empty() => items[0].clone(),
+        _ => p.clone(),
+    }
+}
+
+/// Takes the arguments of a message in order.
+pub struct PodArgs {
+    priv items: Vec<Pod>
+    priv at: u64
+}
+
+pub fn PodArgs.new(move items: Vec<Pod>) -> PodArgs { PodArgs { items: move items, at: 0 } }
+
+pub fn PodArgs.next(mut r: PodArgs) -> Pod fails { PwFail } {
+    let taken = try std.Vec.replace(mut r.items, r.at, .None)
+    r.at += 1
+    match move taken {
+        .Ok(item) => move item,
+        .Err(_) => fail PwFail { why: "a message has only ${r.items.len()} arguments" },
+    }
+}
+
+pub fn PodArgs.int(mut r: PodArgs) -> i32 fails { PwFail } {
+    match r.next()? {
+        .Int(v) => v,
+        other => fail PwFail { why: "expected an integer, got type ${other.kind()}" },
+    }
+}
+
+/// An integer that counts something, or a memory ID, where -1 means none.
+pub fn PodArgs.size(mut r: PodArgs) -> u64 fails { PwFail } {
+    let v = r.int()?
+    if v < 0 { fail PwFail { why: "expected a size, got $v" } }
+    v.to_u64()
+}
+
+pub fn PodArgs.id(mut r: PodArgs) -> u32 fails { PwFail } {
+    match r.next()? {
+        .Id(v) => v,
+        other => fail PwFail { why: "expected an ID, got type ${other.kind()}" },
+    }
+}
+
+pub fn PodArgs.fd(mut r: PodArgs) -> i64 fails { PwFail } {
+    match r.next()? {
+        .Fd(index) => index,
+        other => fail PwFail { why: "expected a file descriptor, got type ${other.kind()}" },
+    }
+}
+
+pub fn PodArgs.text(mut r: PodArgs) -> str fails { PwFail } {
+    match r.next()? {
+        .Text(v) => move v,
+        .None => "",
+        other => fail PwFail { why: "expected a string, got type ${other.kind()}" },
+    }
+}
+
+pub struct PwMessage {
+    pub id: u32
+    pub opcode: u32
+    pub seq: u32
+    pub n_fds: u64
+    pub args: Vec<Pod>
+    /// The registry generation PipeWire reports in a footer. The next message to it has to repeat the number.
+    pub generation: Option<i64>
+}
+
+pub fn PwMessage.encode(m: PwMessage) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_u32_le(m.id)
+    out.push_u32_le(0)
+    out.push_u32_le(m.seq)
+    out.push_u32_le(m.n_fds.to_u32())
+    Pod.Struct(m.args.clone()).encode(mut out)
+    if m.generation is .Some(n) { Pod.Struct([.Id(0), .Struct([.Long(n)])]).encode(mut out) }
+    let size = (out.len() - PW_HEADER).to_u32()
+    put_u32_at(mut out, 4, (m.opcode << 24) | size)
+    move out
+}
+
+/// Takes the first message off `rx` once all of it has arrived.
+pub fn take_pw_message(mut rx: std.bytes.Bytes) -> Option<PwMessage> fails { PwFail } {
+    if rx.len() < PW_HEADER { return .None }
+    let word = le_u32(rx, 4).to_u64()
+    let end = PW_HEADER + (word & PW_MAX_BODY)
+    if rx.len() < end { return .None }
+    let at = PW_HEADER
+    let raw = rx.view_of()[0..end]
+    let body = Pod.decode(raw, mut at)?
+    let generation: Option<i64> = .None
+    if at < end { generation = footer_generation(Pod.decode(raw, mut at)?) }
+    let .Struct(args) = move body else { fail PwFail { why: "a message body is not a struct" } }
+    let m = PwMessage {
+        id: le_u32(raw, 0),
+        opcode: (word >> 24).to_u32(),
+        seq: le_u32(raw, 8),
+        n_fds: le_u32(raw, 12).to_u64(),
+        args: move args,
+        generation,
+    }
+    rx.consume(end)
+    .Some(move m)
+}
+
+priv fn footer_generation(footer: Pod) -> Option<i64> {
+    let .Struct(items) = footer else { return .None }
+    let i: u64 = 0
+    while i + 1 < items.len() {
+        match (items[i], items[i + 1]) {
+            (.Id(0), .Struct(inner)) if inner.len() > 0 => if inner[0] is .Long(n) { return .Some(n) },
+            _ => (),
+        }
+        i += 2
+    }
+    .None
+}

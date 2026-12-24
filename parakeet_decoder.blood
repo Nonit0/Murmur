@@ -1,0 +1,134 @@
+/// The transducer half of Parakeet: a small LSTM that knows the text so far, and a joint network
+/// that scores the next token and how many frames to skip. Both run on the processor, because
+/// every step is tiny and depends on the one before it.
+namespace murmur
+
+/// Matrix rows one task multiplies.
+priv const PK_DOT_ROWS: u64 = 512
+
+/// One Q8_0 row times `x`.
+@inline
+priv fn pk_dot_blocks(row: [u8], x: [f32]) -> f32 {
+    let sum = std.simd.f32x8.splat(0.0f32)
+    for b in 0..x.len() / PK_BLOCK {
+        let at = b * PK_BLOCK_BYTES
+        let from = b * PK_BLOCK
+        let (q0, q1) = pk_widen(row, at + 2)
+        let (q2, q3) = pk_widen(row, at + 18)
+        let s0 = std.simd.f32x8.fma(q1, std.simd.f32x8.load_slice(x, from + 8), q0 * std.simd.f32x8.load_slice(x, from))
+        let s1 = std.simd.f32x8.fma(q3, std.simd.f32x8.load_slice(x, from + 24), q2 * std.simd.f32x8.load_slice(x, from + 16))
+        sum = std.simd.f32x8.fma(s0 + s1, std.simd.f32x8.splat(pk_f16(row, at)), sum)
+    }
+    std.simd.f32x8.reduce_add(sum)
+}
+
+/// A weight matrix times one vector, plus `bias` when there is one.
+pub fn pk_project(file: [u8], t: ParakeetTensor, x: [f32], bias: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(t.rows, 0.0f32)
+    let size = t.row_bytes()
+    let src = t.bytes(file)
+    std.tasks.par_for_chunks_mut(mut out, PK_DOT_ROWS) { (c: u64, mut part: [f32]) -> () =>
+        let row = Vec.filled<f32>(t.cols, 0.0f32)
+        for i in 0..part.len() {
+            let at = c * PK_DOT_ROWS + i
+            let raw = src[at * size..(at + 1) * size]
+            let sum = 0.0f32
+            if t.kind == .Q8_0 {
+                sum = pk_dot_blocks(raw, x)
+            } else {
+                pk_dequantize(t.kind, raw, mut row)
+                for j in 0..row.len() { sum += row[j] * x[j] }
+            }
+            part[i] = if bias.is_empty() { sum } else { sum + bias[at] }
+        }
+    }
+    out
+}
+
+/// Moves one LSTM layer a step ahead. `gates` holds the input, forget, output and cell sums, in
+/// that order.
+pub fn pk_lstm_step(gates: [f32], mut hidden: [f32], mut cell: [f32]) {
+    let n = hidden.len()
+    for i in 0..n {
+        let input = pk_logistic(gates[i])
+        let forget = pk_logistic(gates[n + i])
+        let output = pk_logistic(gates[n * 2 + i])
+        cell[i] = forget * cell[i] + input * std.f32.tanh(gates[n * 3 + i])
+        hidden[i] = output * std.f32.tanh(cell[i])
+    }
+}
+
+priv fn pk_logistic(x: f32) -> f32 { 1.0f32 / (1.0f32 + std.f32.exp(0.0f32 - x)) }
+
+/// What the prediction network remembers about the text so far.
+priv struct ParakeetMemory { hidden: Vec<Vec<f32>>, cell: Vec<Vec<f32>> }
+
+/// Biases, expanded once per transcription.
+priv struct ParakeetBiases { lstm: Vec<Vec<f32>>, joint: Vec<f32>, logits: Vec<f32> }
+
+/// Feeds one token to the prediction network and returns its half of the joint network's input.
+priv fn pk_predict(file: [u8], d: ParakeetDecoder, b: ParakeetBiases, token: u64, mut memory: ParakeetMemory) -> Vec<f32> needs { std.tasks.Tasks } {
+    let size = d.embedding.row_bytes()
+    let x = Vec.filled<f32>(d.embedding.cols, 0.0f32)
+    pk_dequantize(d.embedding.kind, d.embedding.bytes(file)[token * size..(token + 1) * size], mut x)
+    for i in 0..d.lstm.len() {
+        let gates = pk_project(file, d.lstm[i].input, x, b.lstm[i])
+        let carried = pk_project(file, d.lstm[i].hidden, memory.hidden[i], [])
+        for j in 0..gates.len() { gates[j] += carried[j] }
+        pk_lstm_step(gates, mut memory.hidden[i], mut memory.cell[i])
+        x = memory.hidden[i].clone()
+    }
+    pk_project(file, d.joint.weight, x, b.joint)
+}
+
+/// The position of the largest value. The first one wins a tie.
+pub fn pk_largest(values: [f32]) -> u64 {
+    let best: u64 = 0
+    for i in 1..values.len() { if values[i] > values[best] { best = i } }
+    best
+}
+
+/// Where the decoder stands: the encoder frame, and how many tokens that frame gave so far.
+@derive(Copy, Eq)
+pub struct ParakeetCursor { pub frame: u64, pub emitted: u64 }
+
+/// Applies one decision. A blank always moves on. A token moves by its duration, and a run of
+/// `burst` tokens on one frame ends there.
+pub fn ParakeetCursor.advance(c: ParakeetCursor, blank: bool, duration: u64, burst: u64) -> ParakeetCursor {
+    if blank { return ParakeetCursor { frame: c.frame + std.num.max(duration, 1), emitted: 0 } }
+    if duration > 0 { return ParakeetCursor { frame: c.frame + duration, emitted: 0 } }
+    if c.emitted + 1 >= burst { return ParakeetCursor { frame: c.frame + 1, emitted: 0 } }
+    ParakeetCursor { emitted: c.emitted + 1, ..c }
+}
+
+/// Picks the most likely token at every step. `frames` holds encoder frames already projected
+/// for the joint network.
+pub fn pk_decode(file: [u8], d: ParakeetDecoder, durations: [u64], burst: u64, frames: [f32], abort: std.sync.Atomic<bool>) -> Vec<u64> needs { std.tasks.Tasks } fails { ParakeetError } {
+    let width = d.logits.weight.cols
+    let count = frames.len() / width
+    let blank = d.embedding.rows - 1
+    let zeros = [Vec.filled<f32>(width, 0.0f32) for _ in d.lstm]
+    let memory = ParakeetMemory { hidden: zeros.clone(), cell: move zeros }
+    let biases = ParakeetBiases {
+        lstm: [layer.bias.floats(file) for layer in d.lstm],
+        joint: d.joint.bias.floats(file),
+        logits: d.logits.bias.floats(file),
+    }
+    let said = pk_predict(file, d, biases, blank, mut memory)
+    let tokens: Vec<u64> = []
+    let at = ParakeetCursor { frame: 0, emitted: 0 }
+    let mixed = Vec.filled<f32>(width, 0.0f32)
+    while at.frame < count {
+        if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+        for i in 0..width { mixed[i] = std.num.max(frames[at.frame * width + i] + said[i], 0.0f32) }
+        let scores = pk_project(file, d.logits.weight, mixed, biases.logits)
+        let token = pk_largest(scores[..blank + 1])
+        let duration = durations[pk_largest(scores[blank + 1..])]
+        if token != blank {
+            tokens.push(token)
+            said = pk_predict(file, d, biases, token, mut memory)
+        }
+        at = at.advance(token == blank, duration, burst)
+    }
+    tokens
+}

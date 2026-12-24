@@ -1,0 +1,553 @@
+/// Runs the Parakeet encoder on the processor. Weights stay quantized in the mapped file, and
+/// each panel of a matrix is expanded just before it is used.
+namespace murmur
+
+/// Rows of a weight matrix that one panel interleaves, which is two vector registers.
+priv const PK_PANEL: u64 = 16
+/// Rows of input the micro kernel handles at once.
+priv const PK_STRIP: u64 = 6
+/// Input columns per cache block.
+priv const PK_DEPTH: u64 = 512
+/// Encoder frames one convolution task produces.
+priv const PK_STEM_FRAMES: u64 = 16
+pub const PK_NORM_EPSILON: f32 = 0.00001f32
+/// Clips longer than this many encoder frames, about 11 minutes, only attend to near frames.
+pub const PK_FULL_ATTENTION: u64 = 8192
+pub const PK_NEAR: u64 = 128
+
+@derive(Copy, Eq)
+pub enum ParakeetActivation { None, Relu, Silu }
+
+/// 2 to the power of each lane, built by placing the exponent bits.
+@inline(always)
+priv fn pk_power_of_two(n: simd<i32, 8>) -> simd<f32, 8> {
+    let raw: [u8; 32] = [0u8; 32]
+    std.simd.i32x8.store((n + std.simd.i32x8.splat(127)) << std.simd.i32x8.splat(23), mut raw, 0)
+    std.simd.f32x8.load(raw, 0)
+}
+
+/// e to the power of each lane. Inputs clamp to [-87, 88].
+@inline
+pub fn pk_exp(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.clamp(x, -87.0f32, 88.0f32)
+    let turns = v * std.simd.f32x8.splat(1.442695f32)
+    let half = std.simd.f32x8.splat(0.5f32)
+    let away = std.simd.f32x8.select(turns < std.simd.f32x8.splat(0.0f32), std.simd.f32x8.splat(-0.5f32), half)
+    let n = std.simd.f32x8.to_i32(turns + away)
+    let whole = std.simd.i32x8.to_f32(n)
+    let r = std.simd.f32x8.fma(whole, std.simd.f32x8.splat(-0.693359375f32), v)
+    r = std.simd.f32x8.fma(whole, std.simd.f32x8.splat(0.00021219444f32), r)
+    let p = std.simd.f32x8.splat(0.0013888889f32)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.008333334f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.041666668f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(0.16666667f32))
+    p = std.simd.f32x8.fma(p, r, half)
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
+    p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
+    p * pk_power_of_two(n)
+}
+
+@inline
+pub fn pk_sigmoid(x: simd<f32, 8>) -> simd<f32, 8> {
+    let one = std.simd.f32x8.splat(1.0f32)
+    one / (one + pk_exp(std.simd.f32x8.splat(0.0f32) - x))
+}
+
+@inline
+priv fn pk_activate(x: simd<f32, 8>, kind: ParakeetActivation) -> simd<f32, 8> {
+    match kind {
+        .None => x,
+        .Relu => std.simd.f32x8.max(x, std.simd.f32x8.splat(0.0f32)),
+        .Silu => x * pk_sigmoid(x),
+    }
+}
+
+/// Multiplies up to 6 rows of `x` by one panel and adds the result to `out`.
+priv fn pk_strip_times_panel(x: [f32], stride: u64, rows: u64, panel: [f32], depth: u64, mut out: [f32]) {
+    let zero = std.simd.f32x8.splat(0.0f32)
+    if rows == PK_STRIP {
+        let x0 = x[0..depth]
+        let x1 = x[stride..stride + depth]
+        let x2 = x[stride * 2..stride * 2 + depth]
+        let x3 = x[stride * 3..stride * 3 + depth]
+        let x4 = x[stride * 4..stride * 4 + depth]
+        let x5 = x[stride * 5..stride * 5 + depth]
+        let a0 = zero
+        let b0 = zero
+        let a1 = zero
+        let b1 = zero
+        let a2 = zero
+        let b2 = zero
+        let a3 = zero
+        let b3 = zero
+        let a4 = zero
+        let b4 = zero
+        let a5 = zero
+        let b5 = zero
+        for k in 0..depth {
+            let l = std.simd.f32x8.load_slice(panel, k * PK_PANEL)
+            let h = std.simd.f32x8.load_slice(panel, k * PK_PANEL + 8)
+            let v0 = std.simd.f32x8.splat(x0[k])
+            a0 = std.simd.f32x8.fma(v0, l, a0)
+            b0 = std.simd.f32x8.fma(v0, h, b0)
+            let v1 = std.simd.f32x8.splat(x1[k])
+            a1 = std.simd.f32x8.fma(v1, l, a1)
+            b1 = std.simd.f32x8.fma(v1, h, b1)
+            let v2 = std.simd.f32x8.splat(x2[k])
+            a2 = std.simd.f32x8.fma(v2, l, a2)
+            b2 = std.simd.f32x8.fma(v2, h, b2)
+            let v3 = std.simd.f32x8.splat(x3[k])
+            a3 = std.simd.f32x8.fma(v3, l, a3)
+            b3 = std.simd.f32x8.fma(v3, h, b3)
+            let v4 = std.simd.f32x8.splat(x4[k])
+            a4 = std.simd.f32x8.fma(v4, l, a4)
+            b4 = std.simd.f32x8.fma(v4, h, b4)
+            let v5 = std.simd.f32x8.splat(x5[k])
+            a5 = std.simd.f32x8.fma(v5, l, a5)
+            b5 = std.simd.f32x8.fma(v5, h, b5)
+        }
+        pk_add_pair(a0, b0, mut out, 0)
+        pk_add_pair(a1, b1, mut out, 1)
+        pk_add_pair(a2, b2, mut out, 2)
+        pk_add_pair(a3, b3, mut out, 3)
+        pk_add_pair(a4, b4, mut out, 4)
+        pk_add_pair(a5, b5, mut out, 5)
+        return
+    }
+    for r in 0..rows {
+        let row = x[stride * r..stride * r + depth]
+        let a = zero
+        let b = zero
+        for k in 0..depth {
+            let v = std.simd.f32x8.splat(row[k])
+            a = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(panel, k * PK_PANEL), a)
+            b = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(panel, k * PK_PANEL + 8), b)
+        }
+        pk_add_pair(a, b, mut out, r)
+    }
+}
+
+@inline(always)
+priv fn pk_add_pair(a: simd<f32, 8>, b: simd<f32, 8>, mut out: [f32], row: u64) {
+    let at = row * PK_PANEL
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, at) + a, mut out, at)
+    std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(out, at + 8) + b, mut out, at + 8)
+}
+
+/// Adds `x` times one panel of `k` columns to `out`, which has 16 values per row of `x`.
+priv fn pk_times_panel(x: [f32], k: u64, panel: [f32], mut out: [f32]) {
+    let rows = x.len() / k
+    let from: u64 = 0
+    while from < k {
+        let depth = std.num.min(PK_DEPTH, k - from)
+        let r: u64 = 0
+        while r < rows {
+            let count = std.num.min(PK_STRIP, rows - r)
+            pk_strip_times_panel(x[r * k + from..], k, count, panel[from * PK_PANEL..], depth, mut out[r * PK_PANEL..])
+            r += count
+        }
+        from += depth
+    }
+}
+
+/// Expands rows `first` to `first + 16` of a weight matrix, side by side.
+priv fn pk_load_panel(file: [u8], t: ParakeetTensor, first: u64, mut row: [f32], mut panel: [f32]) {
+    let size = t.row_bytes()
+    let src = t.bytes(file)
+    for j in 0..PK_PANEL {
+        if first + j < t.rows {
+            pk_dequantize(t.kind, src[(first + j) * size..(first + j + 1) * size], mut row)
+            for i in 0..t.cols { panel[i * PK_PANEL + j] = row[i] }
+        } else {
+            for i in 0..t.cols { panel[i * PK_PANEL + j] = 0.0f32 }
+        }
+    }
+}
+
+/// Rows of `x` through a weight matrix.
+priv fn pk_multiply(file: [u8], t: ParakeetTensor, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let k = t.cols
+    let m = t.rows
+    let n = x.len() / k
+    let panels = (m + PK_PANEL - 1) / PK_PANEL
+    let turned = Vec.filled<f32>(panels * n * PK_PANEL, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut turned, n * PK_PANEL) { (p: u64, mut part: [f32]) -> () =>
+        let row = Vec.filled<f32>(k, 0.0f32)
+        let panel = Vec.filled<f32>(k * PK_PANEL, 0.0f32)
+        pk_load_panel(file, t, p * PK_PANEL, mut row, mut panel)
+        pk_times_panel(x, k, panel, mut part)
+    }
+    let out = Vec.filled<f32>(n * m, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, m) { (r: u64, mut row: [f32]) -> () =>
+        for p in 0..panels {
+            let from = (p * n + r) * PK_PANEL
+            for j in 0..std.num.min(PK_PANEL, m - p * PK_PANEL) { row[p * PK_PANEL + j] = turned[from + j] }
+        }
+    }
+    out
+}
+
+priv fn pk_add_bias(mut x: [f32], bias: [f32], kind: ParakeetActivation) {
+    let width = bias.len()
+    for r in 0..x.len() / width {
+        let i: u64 = 0
+        while i < width {
+            let v = std.simd.f32x8.load_slice(x, r * width + i) + std.simd.f32x8.load_slice(bias, i)
+            std.simd.f32x8.store_slice(pk_activate(v, kind), mut x, r * width + i)
+            i += 8
+        }
+    }
+}
+
+/// Adds `more` times `scale` to `to`.
+priv fn pk_add_scaled(mut to: Vec<f32>, more: [f32], scale: f32, width: u64) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut to, width) { (r: u64, mut row: [f32]) -> () =>
+        for i in 0..width { row[i] += more[r * width + i] * scale }
+    }
+}
+
+pub fn pk_normalize_row(x: [f32], scale: [f32], bias: [f32], mut out: [f32]) {
+    let width = x.len()
+    let sum = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i < width {
+        sum = sum + std.simd.f32x8.load_slice(x, i)
+        i += 8
+    }
+    let mean = std.simd.f32x8.splat(std.simd.f32x8.reduce_add(sum) / width.to_f32())
+    let spread = std.simd.f32x8.splat(0.0f32)
+    i = 0
+    while i < width {
+        let v = std.simd.f32x8.load_slice(x, i) - mean
+        spread = std.simd.f32x8.fma(v, v, spread)
+        i += 8
+    }
+    let shrink = std.simd.f32x8.splat(1.0f32 / (std.simd.f32x8.reduce_add(spread) / width.to_f32() + PK_NORM_EPSILON).sqrt())
+    i = 0
+    while i < width {
+        let v = (std.simd.f32x8.load_slice(x, i) - mean) * shrink
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(scale, i), std.simd.f32x8.load_slice(bias, i)), mut out, i)
+        i += 8
+    }
+}
+
+priv fn pk_layer_norm(file: [u8], norm: ParakeetNorm<ParakeetTensor>, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let scale = norm.scale.floats(file)
+    let bias = norm.bias.floats(file)
+    let width = scale.len()
+    let out = Vec.filled<f32>(x.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut out, width) { (r: u64, mut row: [f32]) -> () =>
+        pk_normalize_row(x[r * width..(r + 1) * width], scale, bias, mut row)
+    }
+    out
+}
+
+/// The sines and cosines for positions `reach` down to `-reach`, which `ParakeetSpan` indexes.
+pub fn pk_positions(reach: u64, state: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>((reach * 2 + 1) * state, 0.0f32)
+    for k in 0..state / 2 {
+        let rate = std.f64.exp(-9.210340371976184 * (k * 2).to_f64() / state.to_f64())
+        for t in 0..reach * 2 + 1 {
+            let (s, c) = std.f64.sin_cos((reach.to_f64() - t.to_f64()) * rate)
+            out[t * state + k * 2] = s.to_f32()
+            out[t * state + k * 2 + 1] = c.to_f32()
+        }
+    }
+    out
+}
+
+/// How far each frame looks in both directions.
+pub fn pk_reach(frames: u64) -> u64 { if frames > PK_FULL_ATTENTION { PK_NEAR } else { frames - 1 } }
+
+/// Two dot products over the same span, added up.
+@inline
+priv fn pk_paired_dot(a: [f32], x: [f32], b: [f32], y: [f32]) -> f32 {
+    let s0 = std.simd.f32x8.splat(0.0f32)
+    let s1 = s0
+    let s2 = s0
+    let s3 = s0
+    let i: u64 = 0
+    while i < a.len() {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i), std.simd.f32x8.load_slice(x, i), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(b, i), std.simd.f32x8.load_slice(y, i), s1)
+        s2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + 8), std.simd.f32x8.load_slice(x, i + 8), s2)
+        s3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(b, i + 8), std.simd.f32x8.load_slice(y, i + 8), s3)
+        i += 16
+    }
+    std.simd.f32x8.reduce_add(s0 + s1 + s2 + s3)
+}
+
+pub fn pk_softmax(mut row: [f32]) {
+    let top = std.f32.NEG_INFINITY
+    for v in row { top = std.num.max(top, v) }
+    let whole = row.len() / 8 * 8
+    let shift = std.simd.f32x8.splat(top)
+    let sum = std.simd.f32x8.splat(0.0f32)
+    let i: u64 = 0
+    while i < whole {
+        let v = pk_exp(std.simd.f32x8.load_slice(row, i) - shift)
+        std.simd.f32x8.store_slice(v, mut row, i)
+        sum = sum + v
+        i += 8
+    }
+    let total = std.simd.f32x8.reduce_add(sum)
+    while i < row.len() {
+        row[i] = std.f32.exp(row[i] - top)
+        total += row[i]
+        i += 1
+    }
+    for v in mut row { v /= total }
+}
+
+/// Queries, keys, values and projected positions, one row of `heads` pieces per frame.
+priv struct ParakeetViews { query: Vec<f32>, key: Vec<f32>, value: Vec<f32>, position: Vec<f32>, content: Vec<f32>, place: Vec<f32> }
+
+/// What frame `q` hears from the frames within `reach`.
+priv fn pk_attend_frame(v: ParakeetViews, q: u64, heads: u64, reach: u64, mut out: [f32]) {
+    let state = out.len()
+    let width = state / heads
+    let frames = v.key.len() / state
+    let first = q - std.num.min(q, reach)
+    let count = std.num.min(frames, q + reach + 1) - first
+    let shrink = 1.0f32 / width.to_f32().sqrt()
+    let scores = Vec.filled<f32>(count, 0.0f32)
+    let content = Vec.filled<f32>(width, 0.0f32)
+    let place = Vec.filled<f32>(width, 0.0f32)
+    for h in 0..heads {
+        let at = h * width
+        for i in 0..width {
+            let asked = v.query[q * state + at + i]
+            content[i] = (asked + v.content[at + i]) * shrink
+            place[i] = (asked + v.place[at + i]) * shrink
+        }
+        for i in 0..count {
+            let key = (first + i) * state + at
+            let position = (reach + first + i - q) * state + at
+            scores[i] = pk_paired_dot(content, v.key[key..key + width], place, v.position[position..position + width])
+        }
+        pk_softmax(mut scores)
+        for i in 0..width { out[at + i] = 0.0f32 }
+        for i in 0..count {
+            let weight = std.simd.f32x8.splat(scores[i])
+            let from = (first + i) * state + at
+            let j: u64 = 0
+            while j < width {
+                let sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(v.value, from + j), weight, std.simd.f32x8.load_slice(out, at + j))
+                std.simd.f32x8.store_slice(sum, mut out, at + j)
+                j += 8
+            }
+        }
+    }
+}
+
+priv fn pk_attend(file: [u8], a: ParakeetAttention<ParakeetTensor>, positions: [f32], heads: u64, mut hidden: Vec<f32>) needs { std.tasks.Tasks } {
+    let state = a.query.cols
+    let x = pk_layer_norm(file, a.norm, hidden)
+    let views = ParakeetViews {
+        query: pk_multiply(file, a.query, x),
+        key: pk_multiply(file, a.key, x),
+        value: pk_multiply(file, a.value, x),
+        position: pk_multiply(file, a.position, positions),
+        content: a.content.floats(file),
+        place: a.place.floats(file),
+    }
+    let reach = positions.len() / state / 2
+    let heard = Vec.filled<f32>(x.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut heard, state) { (q: u64, mut row: [f32]) -> () => pk_attend_frame(views, q, heads, reach, mut row) }
+    pk_add_scaled(mut hidden, pk_multiply(file, a.out, heard), 1.0f32, state)
+}
+
+priv fn pk_feed_forward(file: [u8], f: ParakeetFeed<ParakeetTensor>, mut hidden: Vec<f32>) needs { std.tasks.Tasks } {
+    let x = pk_layer_norm(file, f.norm, hidden)
+    let wide = pk_multiply(file, f.up, x)
+    std.tasks.par_for_chunks_mut(mut wide, f.up.rows) { (_: u64, mut row: [f32]) -> () => pk_activate_all(mut row, .Silu) }
+    pk_add_scaled(mut hidden, pk_multiply(file, f.down, wide), 0.5f32, f.down.rows)
+}
+
+priv fn pk_activate_all(mut x: [f32], kind: ParakeetActivation) {
+    let i: u64 = 0
+    while i < x.len() {
+        std.simd.f32x8.store_slice(pk_activate(std.simd.f32x8.load_slice(x, i), kind), mut x, i)
+        i += 8
+    }
+}
+
+/// Depthwise taps with batch norm folded in, as `kernel` rows of `state` weights, then the shift.
+pub fn pk_fold_batch_norm(file: [u8], m: ParakeetMixer) -> Vec<f32> {
+    let kernel = m.depthwise.cols
+    let state = m.depthwise.rows
+    let taps = m.depthwise.floats(file)
+    let gain = m.batch.scale.floats(file)
+    let shift = m.batch.bias.floats(file)
+    let mean = m.mean.floats(file)
+    let variance = m.variance.floats(file)
+    let out = Vec.filled<f32>((kernel + 1) * state, 0.0f32)
+    for c in 0..state {
+        let g = gain[c] / (variance[c] + PK_NORM_EPSILON).sqrt()
+        for k in 0..kernel { out[k * state + c] = taps[c * kernel + k] * g }
+        out[kernel * state + c] = shift[c] - mean[c] * g
+    }
+    out
+}
+
+priv fn pk_mix_frames(file: [u8], m: ParakeetMixer, mut hidden: Vec<f32>) needs { std.tasks.Tasks } {
+    let state = m.down.cols
+    let kernel = m.depthwise.cols
+    let wide = pk_multiply(file, m.up, pk_layer_norm(file, m.norm, hidden))
+    let frames = hidden.len() / state
+    let gated = Vec.filled<f32>(hidden.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut gated, state) { (r: u64, mut row: [f32]) -> () =>
+        let i: u64 = 0
+        while i < state {
+            let signal = std.simd.f32x8.load_slice(wide, r * state * 2 + i)
+            std.simd.f32x8.store_slice(signal * pk_sigmoid(std.simd.f32x8.load_slice(wide, r * state * 2 + state + i)), mut row, i)
+            i += 8
+        }
+    }
+    let taps = pk_fold_batch_norm(file, m)
+    let mixed = Vec.filled<f32>(hidden.len(), 0.0f32)
+    std.tasks.par_for_chunks_mut(mut mixed, state) { (r: u64, mut row: [f32]) -> () =>
+        for i in 0..state { row[i] = taps[kernel * state + i] }
+        for k in 0..kernel {
+            if r + k < kernel / 2 || r + k - kernel / 2 >= frames { continue }
+            let from = (r + k - kernel / 2) * state
+            let i: u64 = 0
+            while i < state {
+                let sum = std.simd.f32x8.fma(std.simd.f32x8.load_slice(taps, k * state + i), std.simd.f32x8.load_slice(gated, from + i), std.simd.f32x8.load_slice(row, i))
+                std.simd.f32x8.store_slice(sum, mut row, i)
+                i += 8
+            }
+        }
+        pk_activate_all(mut row, .Silu)
+    }
+    pk_add_scaled(mut hidden, pk_multiply(file, m.down, mixed), 1.0f32, state)
+}
+
+/// Turns channel-first 3 by 3 kernels into 9 rows with one weight per channel.
+pub fn pk_turn_taps(taps: [f32]) -> Vec<f32> {
+    let channels = taps.len() / PK_TAPS
+    let out = Vec.filled<f32>(taps.len(), 0.0f32)
+    for c in 0..channels { for k in 0..PK_TAPS { out[k * channels + c] = taps[c * PK_TAPS + k] } }
+    out
+}
+
+/// The model flattens each frame channel by channel, but both backends keep a frame's channels
+/// together. This reorders the flattened weights to match.
+pub fn pk_turn_flat(weights: [f32], channels: u64, bands: u64) -> Vec<f32> {
+    let width = channels * bands
+    let out = Vec.filled<f32>(weights.len(), 0.0f32)
+    for r in 0..weights.len() / width {
+        for c in 0..channels { for b in 0..bands { out[r * width + b * channels + c] = weights[r * width + c * bands + b] } }
+    }
+    out
+}
+
+/// A 3 by 3 convolution with stride 2 over `[time][band][channel]` values, one kernel per output
+/// channel. Input with a single channel feeds every output channel.
+priv fn pk_halve(x: [f32], bands: u64, inputs: u64, taps: [f32], bias: [f32]) -> Vec<f32> {
+    let channels = bias.len()
+    let frames = x.len() / (bands * inputs)
+    let half = bands / 2
+    let out = Vec.filled<f32>((frames + 1) / 2 * half * channels, 0.0f32)
+    for t in 0..(frames + 1) / 2 {
+        for b in 0..half {
+            let to = (t * half + b) * channels
+            for c in 0..channels { out[to + c] = bias[c] }
+            for k in 0..PK_TAPS {
+                let time = t * 2 + k / 3
+                let band = b * 2 + k % 3
+                if time == 0 || time > frames || band == 0 || band > bands { continue }
+                let from = ((time - 1) * bands + band - 1) * inputs
+                let c: u64 = 0
+                while c < channels {
+                    let v = if inputs == 1 { std.simd.f32x8.splat(x[from]) } else { std.simd.f32x8.load_slice(x, from + c) }
+                    let sum = std.simd.f32x8.fma(v, std.simd.f32x8.load_slice(taps, k * channels + c), std.simd.f32x8.load_slice(out, to + c))
+                    std.simd.f32x8.store_slice(sum, mut out, to + c)
+                    c += 8
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Every weight of a small matrix, as consecutive panels.
+priv fn pk_load_panels(file: [u8], t: ParakeetTensor) -> Vec<f32> {
+    let out = Vec.filled<f32>(t.elements(), 0.0f32)
+    let row = Vec.filled<f32>(t.cols, 0.0f32)
+    let size = t.cols * PK_PANEL
+    for p in 0..t.rows / PK_PANEL { pk_load_panel(file, t, p * PK_PANEL, mut row, mut out.items.slice_mut(p * size, (p + 1) * size)) }
+    out
+}
+
+/// Multiplies on the calling thread, then adds the bias and drops negative values.
+priv fn pk_mix_channels(x: [f32], panels: [f32], bias: [f32]) -> Vec<f32> {
+    let k = bias.len()
+    let n = x.len() / k
+    let out = Vec.filled<f32>(x.len(), 0.0f32)
+    let part = Vec.filled<f32>(n * PK_PANEL, 0.0f32)
+    for p in 0..k / PK_PANEL {
+        for v in mut part { v = 0.0f32 }
+        pk_times_panel(x, k, panels[p * k * PK_PANEL..(p + 1) * k * PK_PANEL], mut part)
+        for r in 0..n { for j in 0..PK_PANEL { out[r * k + p * PK_PANEL + j] = part[r * PK_PANEL + j] } }
+    }
+    pk_add_bias(mut out, bias, .Relu)
+    out
+}
+
+/// The mel rows behind encoder frames `from..to`, plus one frame of lead-in when there is one.
+/// The lead-in's own output is wrong at the cut, so callers drop it.
+@derive(Copy, Eq)
+pub struct ParakeetCut { pub from: u64, pub to: u64, pub dropped: u64 }
+
+pub fn pk_cut(frame: u64, count: u64, mel_rows: u64) -> ParakeetCut {
+    let dropped: u64 = if frame == 0 { 0 } else { 1 }
+    ParakeetCut { from: (frame - dropped) * 8, to: std.num.min(mel_rows, (frame + count) * 8), dropped }
+}
+
+/// Shrinks mel frames 8 times in time and in bands, then projects them to the encoder width.
+priv fn pk_subsample(file: [u8], s: ParakeetStem<ParakeetTensor>, mel: [f32], bands: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let channels = s.first.weight.rows
+    let mel_rows = mel.len() / bands
+    let width = channels * bands / 8
+    let first = pk_turn_taps(s.first.weight.floats(file))
+    let second = pk_turn_taps(s.second.weight.floats(file))
+    let third = pk_turn_taps(s.third.weight.floats(file))
+    let second_mix = pk_load_panels(file, s.second_mix.weight)
+    let third_mix = pk_load_panels(file, s.third_mix.weight)
+    let biases = [s.first.bias.floats(file), s.second.bias.floats(file), s.second_mix.bias.floats(file), s.third.bias.floats(file), s.third_mix.bias.floats(file)]
+    let flat = Vec.filled<f32>((mel_rows + 7) / 8 * width, 0.0f32)
+    std.tasks.par_for_chunks_mut(mut flat, PK_STEM_FRAMES * width) { (task: u64, mut rows: [f32]) -> () =>
+        let cut = pk_cut(task * PK_STEM_FRAMES, PK_STEM_FRAMES, mel_rows)
+        let x = pk_halve(mel[cut.from * bands..cut.to * bands], bands, 1, first, biases[0])
+        pk_activate_all(mut x, .Relu)
+        x = pk_mix_channels(pk_halve(x, bands / 2, channels, second, biases[1]), second_mix, biases[2])
+        x = pk_mix_channels(pk_halve(x, bands / 4, channels, third, biases[3]), third_mix, biases[4])
+        for t in 0..rows.len() / width {
+            for b in 0..bands / 8 {
+                for c in 0..channels { rows[t * width + c * (bands / 8) + b] = x[((t + cut.dropped) * (bands / 8) + b) * channels + c] }
+            }
+        }
+    }
+    let out = pk_multiply(file, s.out.weight, flat)
+    pk_add_bias(mut out, s.out.bias.floats(file), .None)
+    out
+}
+
+/// Encodes mel frames and projects them for the joint network, one row per 80 ms.
+pub fn pk_cpu_encode(file: [u8], net: ParakeetEncoder, h: ParakeetShape, mel: [f32], abort: std.sync.Atomic<bool>) -> Vec<f32> needs { std.tasks.Tasks } fails { ParakeetError } {
+    let hidden = pk_subsample(file, net.stem, mel, h.mels)
+    let positions = pk_positions(pk_reach(hidden.len() / h.state), h.state)
+    for block in net.blocks {
+        if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+        pk_feed_forward(file, block.before, mut hidden)
+        pk_attend(file, block.attention, positions, h.heads, mut hidden)
+        if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+        pk_mix_frames(file, block.mixer, mut hidden)
+        pk_feed_forward(file, block.after, mut hidden)
+        hidden = pk_layer_norm(file, block.norm, hidden)
+    }
+    let out = pk_multiply(file, net.joint.weight, hidden)
+    pk_add_bias(mut out, net.joint.bias.floats(file), .None)
+    out
+}

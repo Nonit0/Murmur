@@ -433,3 +433,12 @@ priv fn run_download(p: Paths, m: Model) -> FetchState needs { http.Client, std.
     std.sync.Shared.release_atomic(move checking)
     state
 }
+
+test "release tail waits for delayed speech and caps on noise" {
+    assert !tail_done(1000.0, 0.0, 1150.0)
+    assert tail_done(1000.0, 0.0, 1220.0)
+    assert !tail_done(1000.0, 1210.0, 1220.0)
+    assert !tail_done(1000.0, 1260.0, 1350.0)
+    assert tail_done(1000.0, 1260.0, 1380.0)
+    assert tail_done(1000.0, 1440.0, 1450.0)
+}
