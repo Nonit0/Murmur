@@ -41,6 +41,8 @@ pub fn render(job: RenderJob) needs { Host, std.sys.Fs } fails { image.Error, st
     let s = Scene {
         status: "Ready",
         model: "Whisper large-v3",
+        gpu: "Automatic",
+        gpus: ["Automatic", "RTX 5070 Ti", "RTX 2080 Ti", "CPU"],
         shortcut: "Right Ctrl",
         now: 1797984000 + 61440,
         offset: 0,

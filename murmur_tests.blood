@@ -40,12 +40,33 @@ test "finished text is one line" {
 }
 
 test "settings survive a round trip and an older file" {
-    let s = Settings { model: "parakeet", words: [Word { hear: "a \"b\"", write: "c" }] }
+    let s = Settings { model: "parakeet", gpu: "0000:04:00.0", show_recording_bar: false, words: [Word { hear: "a \"b\"", write: "c" }] }
     let back = std.json.decode<Settings>(std.json.encode(s))?
     assert back == s
     let old = std.json.decode<Settings>("{\"shortcut\":\"F9\"}")?
     assert old.shortcut == "F9"
     assert old.model == "whisper-large-v3"
+    assert old.gpu == "auto"
+    assert old.show_recording_bar
+}
+
+test "GPU preferences follow the card when the engine changes device order" {
+    let a = Gpu { id: "0000:04:00.0", name: "NVIDIA GeForce RTX 2080 Ti" }
+    let b = Gpu { id: "0000:0e:00.0", name: "NVIDIA GeForce RTX 5070 Ti" }
+    let options = device_choices([a.clone(), b.clone()])
+    let swapped = device_choices([b.clone(), a.clone()])
+    assert gpu_name(options, a.id) == "RTX 2080 Ti"
+    assert gpu_name(swapped, a.id) == "RTX 2080 Ti"
+    assert active_device(swapped, 0) == "RTX 5070 Ti"
+    assert active_device(swapped, 1) == "RTX 2080 Ti"
+    assert active_device(swapped, -1) == "CPU"
+    let same = device_choices([a.clone(), Gpu { id: b.id.clone(), name: a.name.clone() }])
+    assert gpu_name(same, a.id) != gpu_name(same, b.id)
+    let none = device_choices([])
+    assert none.len() == 2
+    assert gpu_name(none, a.id) == "Unavailable (CPU)"
+    assert gpu_name(none, "auto") == "Automatic"
+    assert gpu_name(none, "cpu") == "CPU"
 }
 
 test "history shows a time today and a date before that" {

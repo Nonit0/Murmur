@@ -4,6 +4,47 @@ namespace murmur
 pub const ENGINE_WHISPER: i32 = 0
 pub const ENGINE_PARAKEET: i32 = 1
 
+pub struct Gpu { pub id: str, pub name: str }
+
+pub fn gpu_choices(count: i32) -> Vec<Gpu> needs { Host } {
+    let cards: Vec<Gpu> = []
+    let raw = Vec.filled<u8>(256, 0u8)
+    for i in 0..count.to_u64() {
+        let n = Host.speech_gpu(i.to_i64().to_i32(), 1, mut raw).to_u64()
+        let id = std.text.from_utf8_slice(raw[..n]) ?? ""
+        let size = Host.speech_gpu(i.to_i64().to_i32(), 0, mut raw).to_u64()
+        let name = std.text.from_utf8_slice(raw[..size]) ?? "GPU $i"
+        cards.push(Gpu { id, name })
+    }
+    device_choices(cards)
+}
+
+pub fn device_choices(cards: [Gpu]) -> Vec<Gpu> {
+    let options = [Gpu { id: "auto", name: "Automatic" }]
+    for i in 0..cards.len() {
+        let name = cards[i].name.replace("NVIDIA GeForce ", "")
+        for j in 0..cards.len() {
+            if i != j && cards[i].name == cards[j].name {
+                name = "$i · $name"
+                break
+            }
+        }
+        options.push(Gpu { id: cards[i].id.clone(), name })
+    }
+    options.push(Gpu { id: "cpu", name: "CPU" })
+    options
+}
+
+pub fn gpu_name(options: [Gpu], id: str) -> str {
+    for option in options { if option.id == id { return option.name.clone() } }
+    "Unavailable (CPU)"
+}
+
+pub fn active_device(options: [Gpu], index: i32) -> str {
+    if index < 0 || index.to_u64() + 2 >= options.len() { return "CPU" }
+    options[index.to_u64() + 1].name.clone()
+}
+
 pub struct Model { pub id: str, pub name: str, pub file: str, pub url: str, pub bytes: u64, pub sha256: str, pub engine: i32 }
 
 /// Every download is pinned to one revision and checked against its hash.

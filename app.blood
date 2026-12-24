@@ -26,6 +26,9 @@ pub enum Phase {
     Typing,
 }
 
+@derive(Copy)
+priv enum Trigger { Hold, Command, Button }
+
 pub linear struct App {
     pub paths: Paths
     pub settings: Settings
@@ -46,6 +49,10 @@ pub linear struct App {
     engine_used: f64
     engine_loaded: bool
     engine_warm: bool
+    load_request: i32
+    gpus: Vec<Gpu>
+    reload_pending: bool
+    active_device: str
     fetch: Option<Fetch>
     fetch_seen: u64
     said: str
@@ -109,6 +116,10 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Erro
         engine_used: 0.0,
         engine_loaded: false,
         engine_warm: false,
+        load_request: 0,
+        gpus: [],
+        reload_pending: false,
+        active_device: "",
         fetch: .None,
         fetch_seen: 0,
         said: "",
@@ -176,7 +187,8 @@ priv fn App.status(a: App) -> str needs { Platform } {
 
 /// The tray's hover text.
 pub fn App.tell_tray(a: App) needs { Platform } {
-    Host.tray_tip(std.bytes.of_str("Murmur · ${a.status()} · hold ${shortcut_name(a.settings.shortcut)}"))
+    let device = if a.active_device.is_empty() { "" } else { " · ${a.active_device}" }
+    Host.tray_tip(std.bytes.of_str("Murmur · ${a.status()}$device · hold ${shortcut_name(a.settings.shortcut)}"))
 }
 
 /// Whether the installed library can load this model.
@@ -232,13 +244,13 @@ priv fn App.step_fetch(mut a: App) needs { Platform } {
 /// Loads the selected model ahead of its first use.
 pub fn App.load_engine(mut a: App) needs { Platform } {
     let m = model_by_id(a.settings.model)
-    Host.speech_load(std.bytes.of_str(std.path.join(a.paths.models(), m.file)), m.engine)
+    let path = std.path.join(a.paths.models(), m.file)
+    a.load_request = Host.speech_load(std.bytes.of_str(path), m.engine, std.bytes.of_str(a.settings.gpu))
     a.engine_loaded = true
     a.engine_used = now_ms()
 }
 
-/// Opens the microphone and shows the capsule. `held` means a key release ends it.
-pub fn App.listen(mut a: App, held: bool) needs { Platform } {
+priv fn App.listen(mut a: App, trigger: Trigger) needs { Platform } {
     if !(a.phase is .Idle) { return }
     if !a.need_model() {
         let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
@@ -253,12 +265,16 @@ pub fn App.listen(mut a: App, held: bool) needs { Platform } {
     }
     debug("listening")
     a.phase = .Listening
-    a.held = held
+    a.held = trigger is .Hold
     a.began = now_ms()
     a.level = 0.0
     a.pcm.clear()
-    a.capsule = Capsule { still: a.still }
-    a.show_capsule()
+    if a.settings.show_recording_bar || trigger is .Button {
+        a.capsule = Capsule { still: a.still }
+        a.show_capsule()
+    } else if a.rec_open {
+        a.close_capsule()
+    }
     a.escape(true)
     a.load_engine()
     a.win_dirty = true
@@ -296,6 +312,7 @@ priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
 priv fn App.settle(mut a: App) needs { Platform } {
     a.phase = .Idle
     a.escape(false)
+    if a.reload_pending { a.reload_engine() }
     a.engine_used = now_ms()
     a.win_dirty = true
     a.tell_tray()
@@ -361,13 +378,24 @@ priv fn App.transcribe(mut a: App) needs { Platform } {
 }
 
 /// Handles a report from the speech thread. Reports for older jobs are dropped.
-pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32) needs { Platform } {
+pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32, gpu: i32) needs { Platform } {
+    if (code == SPEECH_LOADED || code == SPEECH_LOAD_FAILED) && job != a.load_request { return }
     if code == SPEECH_LOADED {
         debug("model answered in $ms ms")
+        a.active_device = active_device(a.gpus, gpu)
+        a.engine_loaded = true
         a.engine_warm = true
         a.win_dirty = true
         a.tell_tray()
         return
+    }
+    if code == SPEECH_LOAD_FAILED {
+        a.engine_loaded = false
+        a.engine_warm = false
+        a.active_device = ""
+        a.win_dirty = true
+        a.tell_tray()
+        if a.phase is .Idle { a.notice("The model did not load") }
     }
     if !(a.phase is .Transcribing) || (job != a.job && code != SPEECH_LOAD_FAILED) { return }
     if code == SPEECH_LOAD_FAILED || code == SPEECH_RUN_FAILED {
@@ -460,6 +488,15 @@ priv fn App.leave_capsule(mut a: App) needs { Platform } {
     if a.rec_open && a.rec_leaving.is_none() { a.rec_leaving = .Some(now_ms()) }
 }
 
+priv fn App.close_capsule(mut a: App) needs { Platform } {
+    Host.rec_close()
+    a.rec_open = false
+    a.rec_leaving = .None
+    a.notice_until = 0.0
+    a.rec_drawn = 0.0
+    a.capsule = Capsule {}
+}
+
 priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
     if a.notice_until > 0.0 && now >= a.notice_until {
         a.notice_until = 0.0
@@ -470,11 +507,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
     let fade_in = ease(0.25, 0.1, 0.25, 1.0, since / FADE_MS)
     let rise = ease(0.25, 0.1, 0.25, 1.0, since / RISE_MS)
     if leaving && (since >= RISE_MS || a.still) {
-        Host.rec_close()
-        a.rec_open = false
-        a.rec_leaving = .None
-        a.rec_drawn = 0.0
-        a.capsule = Capsule {}
+        a.close_capsule()
         return
     }
     if !a.rec_ready || now - a.rec_drawn < FRAME_MS { return }
@@ -539,10 +572,22 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     for m in models() { names.push(m.name.clone()) }
     let keys: Vec<str> = []
     for c in shortcut_choices() { keys.push(c.1.clone()) }
+    let devices: Vec<str> = []
+    let selected = if a.gpus.is_empty() { "Detecting" } else { gpu_name(a.gpus, a.settings.gpu) }
+    for gpu in a.gpus {
+        let label = gpu.name.clone()
+        if gpu.id == "auto" && a.settings.gpu == "auto" && !a.active_device.is_empty() && !a.reload_pending {
+            label = "Automatic (${a.active_device})"
+            selected = label.clone()
+        }
+        devices.push(move label)
+    }
     Scene {
         status: a.status(),
         model: model_by_id(a.settings.model).name.clone(),
         shortcut: shortcut_name(a.settings.shortcut),
+        gpu: move selected,
+        gpus: move devices,
         now: wall.ns / 1000000000,
         offset: std.sys.Clock.zone_offset(wall) ?? 0,
         models: move names,
@@ -620,7 +665,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         .Remove(i) => {
             if a.settings.words.try_remove(i).is_some() { save_settings(a.paths, a.settings) }
         },
-        .Model | .Shortcut => { if menu != what { a.win.menu = what } },
+        .Model | .Shortcut | .Gpu => { if menu != what { a.win.menu = what } },
         .Choice(i) => a.choose(menu, i),
         .CleanUp => {
             a.settings.clean_up = !a.settings.clean_up
@@ -630,8 +675,12 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
             a.settings.keep_history = !a.settings.keep_history
             save_settings(a.paths, a.settings)
         },
+        .ShowRecordingBar => {
+            a.settings.show_recording_bar = !a.settings.show_recording_bar
+            save_settings(a.paths, a.settings)
+        },
         .Hint => a.open_tab(TAB_SETTINGS),
-        .Record => a.listen(false),
+        .Record => a.listen(.Button),
         .None | .Drag | .Hear | .Write | .Filter => (),
     }
 }
@@ -658,6 +707,16 @@ priv fn App.add_word(mut a: App) needs { Platform } {
     save_settings(a.paths, a.settings)
 }
 
+priv fn App.reload_engine(mut a: App) needs { Platform } {
+    a.reload_pending = !(a.phase is .Idle)
+    if a.reload_pending { return }
+    a.engine_loaded = false
+    a.engine_warm = false
+    a.active_device = ""
+    a.load_request = 0
+    if a.need_model() { a.load_engine() } else { Host.speech_unload() }
+}
+
 priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
     if menu is .Model {
         let all = models()
@@ -668,11 +727,12 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         }
         a.settings.model = all[i].id.clone()
         log("model set to ${all[i].name}")
-        Host.speech_unload()
-        a.engine_loaded = false
-        a.engine_warm = false
         a.stop_fetch()
-        if a.need_model() { a.load_engine() }
+        a.reload_engine()
+    } else if menu is .Gpu {
+        if i >= a.gpus.len() || a.gpus[i].id == a.settings.gpu { return }
+        a.settings.gpu = a.gpus[i].id.clone()
+        a.reload_engine()
     } else {
         let keys = shortcut_choices()
         if i >= keys.len() { return }
@@ -908,12 +968,16 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
                 if e[2] == 1 { a.cancel() }
             } else if e[2] == 1 {
                 // Pressing the key also ends a dictation that began with a click.
-                if a.phase is .Listening && !a.held { a.accept() } else { a.listen(true) }
+                if a.phase is .Listening && !a.held { a.accept() } else { a.listen(.Hold) }
             } else if a.held {
                 a.accept()
             }
         },
-        EV_SPEECH => a.on_speech(e[1], e[2], e[3]),
+        EV_GPUS => {
+            a.gpus = gpu_choices(e[1])
+            a.win_dirty = true
+        },
+        EV_SPEECH => a.on_speech(e[1], e[2], e[3], e[4]),
         EV_AUDIO_ERROR => {
             if a.phase is .Listening | .Ending {
                 Host.audio_stop()
@@ -945,7 +1009,10 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
     if a.engine_loaded && a.phase is .Idle && now - a.engine_used > UNLOAD_MS {
         a.engine_loaded = false
         a.engine_warm = false
+        a.active_device = ""
+        a.load_request = 0
         Host.speech_unload()
+        a.tell_tray()
     }
     if a.rec_open { a.draw_capsule(now) }
     if a.win_open { a.draw_window(now) }
@@ -975,15 +1042,18 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
 /// Answers one line from the control socket.
 pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
     match line.trim() {
-        "start" => a.listen(false),
+        "start" => a.listen(.Command),
         "stop" => a.accept(),
-        "toggle" => if a.phase is .Listening { a.accept() } else { a.listen(false) },
+        "toggle" => if a.phase is .Listening { a.accept() } else { a.listen(.Command) },
         "cancel" => a.cancel(),
         "show" => a.show_window(),
         "hide" => a.hide_window(),
         "quit" => a.quit = true,
         "clear" => a.forget(),
-        "status" => return "${a.status()}, ${model_by_id(a.settings.model).name}, hold ${shortcut_name(a.settings.shortcut)}\n",
+        "status" => {
+            let device = if a.active_device.is_empty() { "" } else { ", ${a.active_device}" }
+            return "${a.status()}, ${model_by_id(a.settings.model).name}$device, hold ${shortcut_name(a.settings.shortcut)}\n"
+        },
         _ => return "unknown command\n",
     }
     "ok\n"

@@ -15,6 +15,11 @@
 
 enum { ENGINE_WHISPER = 0, ENGINE_PARAKEET = 1 };
 
+struct gpu {
+	ggml_backend_dev_t dev;
+	char id[256], name[256];
+};
+
 static struct {
 	pthread_t thread;
 	bool started;
@@ -23,6 +28,8 @@ static struct {
 	// requests, guarded by lock
 	bool want_load, want_run, want_unload;
 	char path[1024];
+	char preference[256];
+	int32_t request;
 	int engine;
 	float *pcm;
 	int pcm_len, job;
@@ -30,10 +37,15 @@ static struct {
 	// results, guarded by lock
 	char *text;
 	atomic_bool abort;
+	// Immutable after the worker publishes MM_EV_GPUS.
+	struct gpu *gpus;
+	int gpu_count;
 	// owned by the worker
 	struct whisper_context *w;
 	struct parakeet_context *p;
 	char loaded[1024];
+	char loaded_preference[256];
+	int active_gpu;
 } s = {.lock = PTHREAD_MUTEX_INITIALIZER, .cond = PTHREAD_COND_INITIALIZER};
 
 static int64_t now_ms(void) {
@@ -56,17 +68,46 @@ static bool should_abort(void *user) {
 	return atomic_load(&s.abort);
 }
 
-// Picks the GPU with the most free memory. Returns -1 when none can hold the model.
-// The index counts GPUs only, which is how the engines number them.
-static int pick_gpu(const char *path) {
-	struct stat st;
-	size_t need = stat(path, &st) == 0 ? (size_t)st.st_size + ((size_t)st.st_size >> 1) + (256u << 20) : 0;
-	int best = -1, index = 0;
-	size_t best_free = 0;
-	for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+// The engines count only GPUs, in ggml order. CUDA and nvidia-smi can disagree on that order.
+static void discover_gpus(void) {
+	size_t count = ggml_backend_dev_count();
+	s.gpus = calloc(count, sizeof *s.gpus);
+	for (size_t i = 0; s.gpus && i < count; i++) {
 		ggml_backend_dev_t dev = ggml_backend_dev_get(i);
 		enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
 		if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) continue;
+		struct ggml_backend_dev_props props = {0};
+		ggml_backend_dev_get_props(dev, &props);
+		struct gpu *gpu = &s.gpus[s.gpu_count++];
+		gpu->dev = dev;
+		snprintf(gpu->name, sizeof gpu->name, "%s", props.description ? props.description : props.name);
+		if (props.device_id && *props.device_id)
+			snprintf(gpu->id, sizeof gpu->id, "%s", props.device_id);
+		else
+			snprintf(gpu->id, sizeof gpu->id, "%s:%s", props.name, gpu->name);
+	}
+	mm_push(MM_EV_GPUS, s.gpu_count, 0, 0, 0);
+}
+
+int32_t murmur_speech_gpu(int32_t index, int32_t id, uint8_t *out, size_t cap) {
+	if (index < 0 || index >= s.gpu_count) return 0;
+	const char *value = id ? s.gpus[index].id : s.gpus[index].name;
+	size_t n = strlen(value);
+	if (n > cap) return 0;
+	memcpy(out, value, n);
+	return (int32_t)n;
+}
+
+static int pick_gpu(const char *path, const char *preference) {
+	if (!strcmp(preference, "cpu")) return -1;
+	bool automatic = !strcmp(preference, "auto");
+	struct stat st;
+	size_t need = stat(path, &st) == 0 ? (size_t)st.st_size + ((size_t)st.st_size >> 1) + (256u << 20) : 0;
+	int best = -1;
+	size_t best_free = 0;
+	for (int index = 0; index < s.gpu_count; index++) {
+		if (!automatic && strcmp(preference, s.gpus[index].id)) continue;
+		ggml_backend_dev_t dev = s.gpus[index].dev;
 		size_t free_mem = 0, total = 0;
 		ggml_backend_dev_memory(dev, &free_mem, &total);
 		mm_debug("gpu %d %s: %zu of %zu MiB free", index, ggml_backend_dev_description(dev), free_mem >> 20, total >> 20);
@@ -74,8 +115,8 @@ static int pick_gpu(const char *path) {
 			best = index;
 			best_free = free_mem;
 		}
-		index++;
 	}
+	if (best < 0 && !automatic) mm_log("selected GPU unavailable or low on memory, using CPU");
 	return best;
 }
 
@@ -88,12 +129,11 @@ static void unload(void) {
 	s.loaded[0] = 0;
 }
 
-static bool load(const char *path, int engine) {
-	if (!strcmp(path, s.loaded)) return true;
+static bool load(const char *path, int engine, const char *preference) {
 	unload();
 	int64_t t = now_ms();
-	int gpu = pick_gpu(path);
-	mm_log("loading %s on %s", path, gpu >= 0 ? "GPU" : "CPU");
+	int gpu = pick_gpu(path, preference);
+	mm_log("loading %s on %s", path, gpu >= 0 ? s.gpus[gpu].name : "CPU");
 	if (engine == ENGINE_PARAKEET) {
 		struct parakeet_context_params cp = parakeet_context_default_params();
 		cp.use_gpu = gpu >= 0;
@@ -111,6 +151,8 @@ static bool load(const char *path, int engine) {
 		return false;
 	}
 	snprintf(s.loaded, sizeof s.loaded, "%s", path);
+	snprintf(s.loaded_preference, sizeof s.loaded_preference, "%s", preference);
+	s.active_gpu = gpu;
 	mm_log("model ready in %lld ms", (long long)(now_ms() - t));
 	return true;
 }
@@ -192,10 +234,14 @@ static void *worker(void *arg) {
 	parakeet_log_set(lib_log, NULL);
 	ggml_log_set(lib_log, NULL);
 	ggml_backend_load_all();
+	discover_gpus();
 	for (;;) {
 		pthread_mutex_lock(&s.lock);
 		while (!s.want_load && !s.want_run && !s.want_unload) pthread_cond_wait(&s.cond, &s.lock);
 		char path[1024], prompt[2048], lang[16];
+		char preference[sizeof s.preference];
+		memcpy(preference, s.preference, sizeof preference);
+		int32_t request = s.request;
 		memcpy(path, s.path, sizeof path);
 		memcpy(prompt, s.prompt, sizeof prompt);
 		memcpy(lang, s.lang, sizeof lang);
@@ -214,14 +260,14 @@ static void *worker(void *arg) {
 		if (!do_load && !do_run) continue;
 
 		int64_t t = now_ms();
-		bool fresh = strcmp(path, s.loaded) != 0;
-		if (!load(path, engine)) {
-			mm_push(MM_EV_SPEECH, MM_SPEECH_LOAD_FAILED, 0, job, 0);
+		bool fresh = strcmp(path, s.loaded) || strcmp(preference, s.loaded_preference);
+		if (fresh && !load(path, engine, preference)) {
+			mm_push(MM_EV_SPEECH, MM_SPEECH_LOAD_FAILED, 0, request, -1);
 			free(pcm);
 			continue;
 		}
 		if (fresh) warm_up();
-		if (do_load) mm_push(MM_EV_SPEECH, MM_SPEECH_LOADED, (int32_t)(now_ms() - t), job, 0);
+		if (do_load || fresh) mm_push(MM_EV_SPEECH, MM_SPEECH_LOADED, (int32_t)(now_ms() - t), request, s.active_gpu);
 		if (!do_run) continue;
 		t = now_ms();
 		char *text = run(pcm, n, prompt, lang);
@@ -249,20 +295,23 @@ int32_t murmur_speech_parakeet_ok(void) {
 	return a * 10000 + b * 100 + c >= 10906;
 }
 
-static void ensure_worker(void) {
+void murmur_speech_start(void) {
 	if (s.started) return;
 	own_kernel_cache();
 	s.started = pthread_create(&s.thread, NULL, worker, NULL) == 0;
 }
 
-void murmur_speech_load(const uint8_t *path, size_t path_len, int32_t engine) {
-	ensure_worker();
+int32_t murmur_speech_load(const uint8_t *path, size_t path_len, int32_t engine, const uint8_t *gpu, size_t gpu_len) {
+	murmur_speech_start();
 	pthread_mutex_lock(&s.lock);
 	mm_cstr(s.path, sizeof s.path, path, path_len);
+	mm_cstr(s.preference, sizeof s.preference, gpu, gpu_len);
+	int32_t request = s.request = s.request == INT32_MAX ? 1 : s.request + 1;
 	s.engine = engine;
 	s.want_load = true;
 	pthread_cond_signal(&s.cond);
 	pthread_mutex_unlock(&s.lock);
+	return request;
 }
 
 // Transcribes a copy of `pcm` with the model from the last load call.
@@ -271,7 +320,7 @@ int32_t murmur_speech_run(const float *pcm, size_t n, const uint8_t *prompt, siz
 	float *copy = malloc(n * sizeof(float));
 	if (!copy) return 0;
 	memcpy(copy, pcm, n * sizeof(float));
-	ensure_worker();
+	murmur_speech_start();
 	pthread_mutex_lock(&s.lock);
 	free(s.pcm);
 	s.pcm = copy;

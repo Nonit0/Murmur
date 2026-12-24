@@ -20,7 +20,8 @@ enum {
 	MM_EV_FRAME = 10, // surface
 	MM_EV_TRAY = 11,  // 1 activate, 2 menu open, 3 menu quit
 	MM_EV_SHORTCUT = 12, // 0 dictate / 1 cancel, pressed
-	MM_EV_SPEECH = 14, // code, milliseconds, job
+	MM_EV_SPEECH = 14, // code, milliseconds, job or load request, GPU index
+	MM_EV_GPUS = 15, // device count
 	MM_EV_SCALE = 17, // surface, scale*120
 	MM_EV_REC_CONFIGURE = 18,
 	MM_EV_AUDIO_ERROR = 19,

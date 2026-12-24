@@ -57,9 +57,11 @@ A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut st
 
 Click the tray drop to open the window. In Dictionary, pair what Murmur hears with what you want it to write.
 
+Turn off **Show recording bar** in Settings to hide the recorder when you use the shortcut or a command. Escape still cancels dictation. **Try dictation** always shows the bar so you can finish or cancel with a click.
+
 | Dictionary | Settings |
 |---|---|
-| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, shortcut, cleanup, and history](docs/settings.png) |
+| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, shortcut, cleanup, history, and recording bar](docs/settings.png) |
 
 The same binary controls a running Murmur.
 
@@ -80,7 +82,13 @@ Run `murmur help` for the full list. Other compositors have no hold shortcut, so
 | Parakeet | 669 MB | The fastest. Needs whisper.cpp 1.9.6 or newer, because 1.9.5 crashes while loading it. |
 | Whisper small | 190 MB | For modest hardware. |
 
-On an RTX 2080 Ti, a 6 second clip takes about 390 ms in Whisper large-v3 and about 35 ms in Parakeet. The text lands about 0.4 seconds after you release the key. Murmur picks the GPU with the most free memory and uses the CPU when none has room. It frees the model after 10 idle minutes.
+On an RTX 2080 Ti, a 6 second clip takes about 390 ms in Whisper large-v3 and about 35 ms in Parakeet. The text lands about 0.4 seconds after you release the key. Murmur frees the model after 10 idle minutes.
+
+### GPU selection
+
+Choose a graphics card or the CPU under **GPU** in **Settings**. **Automatic** picks the card with the most free memory. If your chosen card is missing or lacks room for the model, Murmur uses the CPU.
+
+Murmur remembers your choice and reloads the model without restarting. If you change devices during dictation, Murmur finishes that dictation first. Hover over the tray drop or run `murmur status` to check which device has the model loaded.
 
 ## Files
 

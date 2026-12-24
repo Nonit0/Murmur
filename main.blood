@@ -196,6 +196,7 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { 
         if Host.tray_start(icon.px, 64) != 1 { log("no tray icon, use `murmur show` to open the window") }
         a.set_still(Host.reduced_motion() == 1)
         if Host.shortcuts_register() == 1 { a.bind() } else { log("no Hyprland here, bind a key to `murmur toggle`") }
+        Host.speech_start()
         if a.need_model() { a.load_engine() }
         a.tell_tray()
         let served = try serve(mut a, watcher)
