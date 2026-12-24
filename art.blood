@@ -1,0 +1,140 @@
+/// The supplied artwork and the design's line icons, rendered once per size.
+namespace murmur
+
+@derive(Copy, Eq)
+pub enum Icon { Drop, Cross, Check, Copy, Mic, Search, Minimize, Wave, Down }
+
+pub struct Art {
+    splatter: Canvas
+    /// The splatter at its current width.
+    pub ink: Canvas
+    drop: Vec<u8>
+    masks: Map<u64, Mask>
+}
+
+priv fn asset(id: i32) -> Vec<u8> needs { Host } {
+    let none: Vec<u8> = []
+    let out = Vec.filled<u8>(Host.asset(id, mut none).to_u64(), 0u8)
+    let _ = Host.asset(id, mut out)
+    out
+}
+
+pub fn Art.load() -> Art needs { Host } fails { image.Error } {
+    let img = image.decode(asset(ASSET_SPLATTER), image.Caps.default())?
+    Art {
+        splatter: Canvas.from_rgba(img.w.to_i64(), img.h.to_i64(), img.pixels),
+        ink: Canvas.new(0, 0),
+        drop: asset(ASSET_DROP),
+        masks: Map.new(),
+    }
+}
+
+/// Resizes the splatter to `w` pixels wide. Averaging premultiplied pixels keeps its fine spray clean.
+pub fn Art.size_ink(mut a: Art, w: i64) {
+    if a.ink.w == w || w <= 0 { return }
+    let h = imax(1, (w * a.splatter.h + a.splatter.w / 2) / a.splatter.w)
+    a.ink = shrink(a.splatter, w, h)
+}
+
+/// Area-weighted resize, first across and then down.
+pub fn shrink(src: Canvas, w: i64, h: i64) -> Canvas {
+    let across = Vec.filled<f32>((w * src.h * 4).to_u64(), 0.0)
+    let sx = src.w.to_f64() / w.to_f64()
+    let x: i64 = 0
+    while x < w {
+        for t in taps(x, sx, src.w) {
+            let y: i64 = 0
+            while y < src.h {
+                let p = src.px[(y * src.w + t.0).to_u64()]
+                if p != 0u32 {
+                    let o = ((y * w + x) * 4).to_u64()
+                    across[o] += (p >> 24u32).to_f32() * t.1
+                    across[o + 1] += ((p >> 16u32) & 255u32).to_f32() * t.1
+                    across[o + 2] += ((p >> 8u32) & 255u32).to_f32() * t.1
+                    across[o + 3] += (p & 255u32).to_f32() * t.1
+                }
+                y += 1
+            }
+        }
+        x += 1
+    }
+    let out = Canvas.new(w, h)
+    let sy = src.h.to_f64() / h.to_f64()
+    let y: i64 = 0
+    while y < h {
+        let rows = taps(y, sy, src.h)
+        let x: i64 = 0
+        while x < w {
+            let v: [f32; 4] = [0.5, 0.5, 0.5, 0.5]
+            for t in rows {
+                let o = ((t.0 * w + x) * 4).to_u64()
+                for k in 0..4 { v[k] += across[o + k] * t.1 }
+            }
+            out.px[(y * w + x).to_u64()] = (byte(v[0]) << 24u32) | (byte(v[1]) << 16u32) | (byte(v[2]) << 8u32) | byte(v[3])
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+@inline
+priv fn byte(v: f32) -> u32 { if v >= 255.0 { 255u32 } else { v.to_u32() } }
+
+/// Source positions and weights behind destination pixel `at`.
+priv fn taps(at: i64, scale: f64, len: i64) -> Vec<(i64, f32)> {
+    let out: Vec<(i64, f32)> = []
+    let reach = std.f64.max(scale, 1.0)
+    let mid = (at.to_f64() + 0.5) * scale
+    let i = std.f64.floor(mid - reach).to_i64()
+    let sum = 0.0
+    while i.to_f64() < mid + reach {
+        let w = 1.0 - std.f64.abs(i.to_f64() + 0.5 - mid) / reach
+        if w > 0.0 && i >= 0 && i < len {
+            out.push((i, w.to_f32()))
+            sum += w
+        }
+        i += 1
+    }
+    for t in mut out { t = (t.0, t.1 / sum.to_f32()) }
+    out
+}
+
+priv fn icon_body(i: Icon) -> str {
+    match i {
+        .Drop => "",
+        .Cross => r#"<path fill="none" stroke="red" stroke-width="1.8" stroke-linecap="round" d="m6 6 12 12m0-12L6 18"/>"#,
+        .Check => r#"<path d="m4.5 12.5 5 5 10-11" fill="none" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" stroke="red"/>"#,
+        .Copy => r#"<g fill="none" stroke="red" stroke-width="1.55"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15.6 5V4c0-1-.75-1.5-1.6-1.5H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h.7"/></g>"#,
+        .Mic => r#"<g fill="none" stroke="red" stroke-width="1.8" stroke-linecap="round"><rect x="8.5" y="2" width="7" height="13" rx="3.5"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/></g>"#,
+        .Search => r#"<g stroke="red" stroke-width="1.8" fill="none"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></g>"#,
+        .Minimize => r#"<path d="M5 12h14" stroke="red" stroke-width="2"/>"#,
+        .Wave => r#"<path fill="none" stroke="red" stroke-width="2.3" stroke-linecap="round" d="M3 10v4M7.5 6v12M12 3v18m4.5-14v10m4.5-7v4"/>"#,
+        .Down => r#"<path fill="none" stroke="red" stroke-width="3.2" d="m5 9 7 7 7-7"/>"#,
+    }
+}
+
+priv fn icon_index(i: Icon) -> u64 {
+    match i { .Drop => 0, .Cross => 1, .Check => 2, .Copy => 3, .Mic => 4, .Search => 5, .Minimize => 6, .Wave => 7, .Down => 8 }
+}
+
+priv fn render_icon(a: Art, i: Icon, w: i64, h: i64) -> Mask {
+    let body = icon_body(i)
+    let src = if i is .Drop { a.drop.clone() } else { std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\">$body</svg>") }
+    let m = Mask { w, h, a: Vec.filled<u8>((w * h).to_u64(), 0u8) }
+    if (try svg.render(src, w.to_u64(), h.to_u64())).ok() is .Some(s) {
+        for k in 0..std.num.min(m.a.len(), s.pixels.len() / 4) { m.a[k] = s.pixels[k * 4 + 3] }
+    }
+    m
+}
+
+/// Draws an icon centered on (cx, cy) in a box of `w` by `h`.
+pub fn Art.icon(mut a: Art, mut c: Canvas, i: Icon, cx: f64, cy: f64, w: f64, h: f64, color: u32) {
+    let iw = imax(1, std.f64.round(w).to_i64())
+    let ih = imax(1, std.f64.round(h).to_i64())
+    let key = (icon_index(i) << 32) | (iw.to_u64() << 16) | ih.to_u64()
+    if !a.masks.contains(key) { a.masks.insert(key, render_icon(a, i, iw, ih)) }
+    if a.masks.get_view(key) is .Some(m) {
+        c.mask(m, std.f64.round(cx - iw.to_f64() * 0.5).to_i64(), std.f64.round(cy - ih.to_f64() * 0.5).to_i64(), color)
+    }
+}

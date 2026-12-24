@@ -1,0 +1,156 @@
+/// Speech models: which ones exist, where they live and how they get here.
+namespace murmur
+
+pub const ENGINE_WHISPER: i32 = 0
+pub const ENGINE_PARAKEET: i32 = 1
+
+pub struct Model { pub id: str, pub name: str, pub file: str, pub url: str, pub bytes: u64, pub sha256: str, pub engine: i32 }
+
+/// Every download is pinned to one revision and checked against its hash.
+pub fn models() -> Vec<Model> {
+    let ggml = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1"
+    [
+        Model {
+            id: "whisper-large-v3",
+            name: "Whisper large-v3",
+            file: "ggml-large-v3-q5_0.bin",
+            url: "$ggml/ggml-large-v3-q5_0.bin",
+            bytes: 1081140203,
+            sha256: "d75795ecff3f83b5faa89d1900604ad8c780abd5739fae406de19f23ecd98ad1",
+            engine: ENGINE_WHISPER,
+        },
+        Model {
+            id: "parakeet",
+            name: "Parakeet",
+            file: "ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
+            url: "https://huggingface.co/ggml-org/parakeet-GGUF/resolve/35156454d1a39de06863303dd209fd2bed6ee079/ggml-parakeet-tdt-0.6b-v3-q8_0.bin",
+            bytes: 668757119,
+            sha256: "4d64e9e96c2792186d072fde0034df0ad670cf680a2f53069052ead827fd600e",
+            engine: ENGINE_PARAKEET,
+        },
+        Model {
+            id: "whisper-small",
+            name: "Whisper small",
+            file: "ggml-small-q5_1.bin",
+            url: "$ggml/ggml-small-q5_1.bin",
+            bytes: 190085487,
+            sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+            engine: ENGINE_WHISPER,
+        },
+    ]
+}
+
+/// The configured model, or the first one when the settings name something unknown.
+pub fn model_by_id(id: str) -> Model {
+    let all = models()
+    for m in all { if m.id == id { return m.clone() } }
+    all[0].clone()
+}
+
+pub fn has_model(p: Paths, m: Model) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(std.path.join(p.models(), m.file))).ok() is .Some(s) { s.len == m.bytes } else { false }
+}
+
+@derive(Copy, Eq)
+pub enum FetchState { Working, Done, Failed }
+
+/// One model on its way in: curl writes a .part file, sha256sum checks it, a rename publishes it.
+pub linear struct Fetch {
+    pub model: Model
+    child: std.sys.IoChild
+    checking: bool
+    said: std.bytes.Bytes
+}
+
+pub fn quiet(cmd: std.sys.Command, stdin: bool, capture: bool) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: if stdin { .Pipe } else { .Null },
+        stdout: if capture { .Capture } else { .Null },
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+}
+
+pub fn command(program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.timeout_ns = 10000000000
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+priv fn Fetch.part(p: Paths, m: Model) -> str { std.path.join(p.models(), "${m.file}.part") }
+
+/// Hashes a finished download. A slow disk needs longer than the usual helper.
+priv fn hash(part: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command("sha256sum", [])
+    std.sys.arg(mut cmd, part)
+    cmd.timeout_ns = 600 * 1000000000
+    quiet(cmd, false, true)?
+}
+
+/// Starts a download, resuming an earlier partial file.
+pub fn Fetch.start(p: Paths, m: Model) -> Fetch needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.models())?
+    let part = Fetch.part(p, m)
+    if (try std.sys.Fs.stat(part)).ok() is .Some(s) && s.len == m.bytes {
+        log("checking ${m.name}")
+        return Fetch { model: m.clone(), child: hash(part)?, checking: true, said: std.bytes.Bytes.new() }
+    }
+    log("downloading ${m.name}, ${m.bytes / 1000000} MB")
+    let args: [str; 9] = ["-fsL", "--retry", "5", "--retry-delay", "2", "-C", "-", "-o", ""]
+    let cmd = command("curl", args[..8])
+    std.sys.arg(mut cmd, part)
+    std.sys.arg(mut cmd, m.url)
+    cmd.timeout_ns = 6 * 3600 * 1000000000
+    Fetch { model: m.clone(), child: quiet(cmd, false, false)?, checking: false, said: std.bytes.Bytes.new() }
+}
+
+/// How much has arrived, from 0 to 100.
+pub fn Fetch.percent(f: Fetch, p: Paths) -> u64 needs { std.sys.Fs } {
+    if f.checking { return 100 }
+    if (try std.sys.Fs.stat(Fetch.part(p, f.model))).ok() is .Some(s) { std.num.min(100, s.len * 100 / f.model.bytes) } else { 0 }
+}
+
+/// Moves the download along. Call it now and then while it works.
+pub fn Fetch.step(mut f: Fetch, p: Paths) -> FetchState needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let .Some(exit) = f.child.try_wait()? else { return .Working }
+        let ok = exit is .Code { code: 0 }
+        let part = Fetch.part(p, f.model)
+        if !f.checking {
+            let size = std.sys.Fs.stat(part)?.len
+            if !ok || size != f.model.bytes {
+                log("download of ${f.model.name} failed: $exit with $size of ${f.model.bytes} bytes")
+                // An oversized file can never resume into the right one.
+                if size > f.model.bytes { std.sys.Fs.remove(part)? }
+                return .Failed
+            }
+            let next = hash(part)?
+            let done = std.mem.replace(mut f.child, move next)
+            f.checking = true
+            let _ = done.close_exit()?
+            return .Working
+        }
+        let _ = f.child.read_stdout_within(mut f.said, 1000000000)?
+        let text = f.said.to_str() ?? ""
+        if !ok || !text.starts_with(f.model.sha256) {
+            log("download of ${f.model.name} does not match its hash, deleting it")
+            std.sys.Fs.remove(part)?
+            return .Failed
+        }
+        std.sys.Fs.rename(part, std.path.join(p.models(), f.model.file))?
+        log("${f.model.name} is ready")
+        .Done
+    } catch {
+        std.sys.IoError { kind, path } => {
+            log("download of ${f.model.name} failed: ${kind.message()} $path")
+            .Failed
+        },
+    }
+}
+
+pub fn Fetch.stop(move f: Fetch) needs { std.sys.Process } {
+    let Fetch { child, .. } = move f
+    child.abort()
+}

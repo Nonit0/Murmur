@@ -1,0 +1,68 @@
+/// Headless frames with the design's sample copy, for comparison with visual-direction.
+namespace murmur
+
+priv fn sample_history() -> Vec<Entry> {
+    // Times of day on 2026-12-23, in UTC.
+    let day: i64 = 1797984000
+    [
+        Entry { at: day + 61080, text: "I’ll push the changes tonight and leave the release notes in the repo." },
+        Entry { at: day + 56520, text: "Can you check the payments pod? It’s been restarting since the last deploy." },
+        Entry { at: day + 50820, text: "Let’s call it Murmur." },
+        Entry { at: day + 47760, text: "I’ll test the new build on Hyprland after lunch." },
+        Entry { at: day + 40980, text: "Pin the two busiest nodes so they stay in place when the cluster scales." },
+    ]
+}
+
+priv fn sample_settings() -> Settings {
+    Settings { words: [
+        Word { hear: "cube control", write: "kubectl" },
+        Word { hear: "hyper land", write: "Hyprland" },
+        Word { hear: "blood line", write: "Bloodline" },
+        Word { hear: "whisper flow", write: "Wispr Flow" },
+    ] }
+}
+
+pub struct RenderJob {
+    pub view: str = "history"
+    pub path: str = ""
+    pub w: f64 = 829.0
+    pub h: f64 = 629.0
+    pub scale: f64 = 2.0
+    pub at: f64 = 1.0
+}
+
+pub fn write_png(path: str, c: Canvas) needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let img = image.Image { w: c.w.to_u64().to_u32(), h: c.h.to_u64().to_u32(), pixels: c.to_rgba() }
+    std.sys.Fs.write(path, image.png_encode(img)?)?
+}
+
+pub fn render(job: RenderJob) needs { Host, std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let k = Kit { fonts: Fonts.new(), art: Art.load()? }
+    let s = Scene {
+        status: "Ready",
+        model: "Whisper large-v3",
+        shortcut: "Right Ctrl",
+        now: 1797984000 + 61440,
+        offset: 0,
+        models: ["Whisper large-v3", "Parakeet", "Whisper small"],
+        shortcuts: ["Right Ctrl", "Shift"],
+    }
+    let c = Canvas.new(0, 0)
+    if job.view == "recorder" || job.view == "thinking" || job.view == "notice" {
+        let q = Capsule { ms: job.at * 1000.0, level: 1.0, thinking: job.view == "thinking" }
+        if job.view == "notice" { q.notice = "No speech heard" }
+        draw_recorder(mut k, mut c, q, job.scale, 1.0, 1.0)
+        write_png(job.path, c)?
+        return
+    }
+    let v = Window { w: job.w, h: job.h, scale: job.scale }
+    if job.view == "dictionary" { v.tab = TAB_DICTIONARY }
+    if job.view == "settings" || job.view == "menu" { v.tab = TAB_SETTINGS }
+    if job.view == "menu" { v.menu = .Model }
+    if job.view == "search" {
+        v.search = true
+        v.focus = .Filter
+    }
+    v.draw(mut k, mut c, s, sample_settings(), sample_history(), job.at)
+    write_png(job.path, c)?
+}

@@ -1,0 +1,447 @@
+/// Software drawing on premultiplied ARGB pixels, the format Wayland shares with the compositor.
+/// Colors are written as in the design's CSS: 0xRRGGBBAA. Coordinates are device pixels.
+namespace murmur
+
+pub struct Canvas {
+    pub w: i64
+    pub h: i64
+    pub px: Vec<u32>
+    pub clip: Clip
+}
+
+@derive(Copy, Eq)
+pub struct Clip { pub x0: i64, pub y0: i64, pub x1: i64, pub y1: i64 }
+
+@derive(Copy, Eq)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// Coverage for one shape: glyphs and icons.
+pub struct Mask { pub w: i64, pub h: i64, pub a: Vec<u8> }
+
+/// `f` in 0..1 runs along (x0, y0) to (x1, y1). Colors interpolate premultiplied, as in CSS.
+@derive(Copy)
+pub struct Gradient { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64, pub from: u32, pub to: u32, pub stop: f64 }
+
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.h }
+pub fn Rect.cx(r: Rect) -> f64 { r.x + r.w * 0.5 }
+pub fn Rect.cy(r: Rect) -> f64 { r.y + r.h * 0.5 }
+pub fn Rect.has(r: Rect, x: f64, y: f64) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+pub fn Rect.grow(r: Rect, by: f64) -> Rect { Rect { x: r.x - by, y: r.y - by, w: r.w + by * 2.0, h: r.h + by * 2.0 } }
+
+/// Both edges land on device pixels, so hairlines and fills stay crisp.
+pub fn Rect.snap(r: Rect) -> Rect {
+    let x = std.f64.round(r.x)
+    let y = std.f64.round(r.y)
+    Rect { x, y, w: std.f64.round(r.x + r.w) - x, h: std.f64.round(r.y + r.h) - y }
+}
+
+pub fn Canvas.new(w: i64, h: i64) -> Canvas {
+    Canvas { w, h, px: Vec.filled<u32>((w * h).to_u64(), 0u32), clip: Clip { x0: 0, y0: 0, x1: w, y1: h } }
+}
+
+pub fn Canvas.clear(mut c: Canvas) {
+    for p in mut c.px { p = 0u32 }
+}
+
+pub fn Canvas.unclip(mut c: Canvas) { c.clip = Clip { x0: 0, y0: 0, x1: c.w, y1: c.h } }
+
+pub fn Canvas.clip_to(mut c: Canvas, r: Rect) {
+    let s = r.snap()
+    c.clip = Clip {
+        x0: imax(0, s.x.to_i64()),
+        y0: imax(0, s.y.to_i64()),
+        x1: imin(c.w, s.right().to_i64()),
+        y1: imin(c.h, s.bottom().to_i64()),
+    }
+}
+
+@inline
+pub fn imin(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+@inline
+pub fn imax(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+@inline
+pub fn clamp01(x: f64) -> f64 { if x <= 0.0 { 0.0 } else if x >= 1.0 { 1.0 } else { x } }
+
+/// 0xRRGGBBAA to premultiplied 0xAARRGGBB.
+@inline
+@overflow(wrap)
+pub fn premul(c: u32) -> u32 {
+    let a = c & 255u32
+    let r = ((c >> 24u32) * a + 127u32) / 255u32
+    let g = (((c >> 16u32) & 255u32) * a + 127u32) / 255u32
+    let b = (((c >> 8u32) & 255u32) * a + 127u32) / 255u32
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+/// The same color with its alpha multiplied by `f`.
+pub fn fade(c: u32, f: f64) -> u32 {
+    (c & 0xffffff00u32) | std.f64.round((c & 255u32).to_f64() * clamp01(f)).to_u64().to_u32()
+}
+
+@inline
+@overflow(wrap)
+priv fn scale_px(s: u32, cov: u32) -> u32 {
+    let rb = (s & 0xff00ffu32) * cov + 0x800080u32
+    let ag = ((s >> 8u32) & 0xff00ffu32) * cov + 0x800080u32
+    (((rb + ((rb >> 8u32) & 0xff00ffu32)) >> 8u32) & 0xff00ffu32) | ((ag + ((ag >> 8u32) & 0xff00ffu32)) & 0xff00ff00u32)
+}
+
+@inline
+@overflow(wrap)
+priv fn over(d: u32, s: u32) -> u32 { s + scale_px(d, 255u32 - (s >> 24u32)) }
+
+@inline
+pub fn Canvas.blend(mut c: Canvas, x: i64, y: i64, s: u32, cov: u32) {
+    if cov == 0u32 { return }
+    let i = (y * c.w + x).to_u64()
+    let q = if cov >= 255u32 { s } else { scale_px(s, cov) }
+    c.px[i] = if (q >> 24u32) == 255u32 { q } else { over(c.px[i], q) }
+}
+
+/// Signed distance from a pixel center to a rounded rectangle, negative inside.
+@inline
+priv fn rr_dist(px: f64, py: f64, cx: f64, cy: f64, hw: f64, hh: f64, r: f64) -> f64 {
+    let qx = std.f64.abs(px - cx) - hw + r
+    let qy = std.f64.abs(py - cy) - hh + r
+    if qx > 0.0 && qy > 0.0 { return std.f64.sqrt(qx * qx + qy * qy) - r }
+    (if qx > qy { qx } else { qy }) - r
+}
+
+@inline
+priv fn cov8(x: f64) -> u32 { (clamp01(x) * 255.0 + 0.5).to_u64().to_u32() }
+
+priv fn Canvas.span(c: Canvas, r: Rect) -> Clip {
+    Clip {
+        x0: imax(c.clip.x0, std.f64.floor(r.x).to_i64()),
+        y0: imax(c.clip.y0, std.f64.floor(r.y).to_i64()),
+        x1: imin(c.clip.x1, std.f64.ceil(r.right()).to_i64()),
+        y1: imin(c.clip.y1, std.f64.ceil(r.bottom()).to_i64()),
+    }
+}
+
+pub fn Canvas.fill(mut c: Canvas, r: Rect, radius: f64, color: u32) {
+    let s = premul(color)
+    let b = c.span(r)
+    let hw = r.w * 0.5
+    let hh = r.h * 0.5
+    let rad = std.f64.min(radius, std.f64.min(hw, hh))
+    let y = b.y0
+    while y < b.y1 {
+        let x = b.x0
+        while x < b.x1 {
+            let d = rr_dist(x.to_f64() + 0.5, y.to_f64() + 0.5, r.cx(), r.cy(), hw, hh, rad)
+            if d < 0.5 { c.blend(x, y, s, cov8(0.5 - d)) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// A border drawn inside `r`, as CSS draws it.
+pub fn Canvas.border(mut c: Canvas, r: Rect, radius: f64, width: f64, color: u32) {
+    let s = premul(color)
+    let b = c.span(r)
+    let hw = r.w * 0.5
+    let hh = r.h * 0.5
+    let rad = std.f64.min(radius, std.f64.min(hw, hh))
+    let y = b.y0
+    while y < b.y1 {
+        let x = b.x0
+        while x < b.x1 {
+            let d = rr_dist(x.to_f64() + 0.5, y.to_f64() + 0.5, r.cx(), r.cy(), hw, hh, rad)
+            if d < 0.5 && d > -width - 0.5 {
+                c.blend(x, y, s, cov8(clamp01(0.5 - d) - clamp01(0.5 - d - width)))
+            } else if d <= -width - 0.5 && x < std.f64.floor(r.right() - rad - width).to_i64() && x > std.f64.ceil(r.x + rad + width).to_i64() {
+                // Inside the border, away from the corners: jump to the far side.
+                if y.to_f64() > r.y + width + 1.0 && y.to_f64() < r.bottom() - width - 1.0 {
+                    x = std.f64.floor(r.right() - rad - width).to_i64()
+                    continue
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+@inline
+priv fn lerp_px(a: u32, b: u32, t: f64) -> (f64, f64, f64, f64) {
+    let u = 1.0 - t
+    (
+        (a >> 24u32).to_f64() * u + (b >> 24u32).to_f64() * t,
+        ((a >> 16u32) & 255u32).to_f64() * u + ((b >> 16u32) & 255u32).to_f64() * t,
+        ((a >> 8u32) & 255u32).to_f64() * u + ((b >> 8u32) & 255u32).to_f64() * t,
+        (a & 255u32).to_f64() * u + (b & 255u32).to_f64() * t,
+    )
+}
+
+@inline
+priv fn pack4(p: (f64, f64, f64, f64)) -> u32 {
+    let a = (p.0 + 0.5).to_u64().to_u32()
+    let r = (p.1 + 0.5).to_u64().to_u32()
+    let g = (p.2 + 0.5).to_u64().to_u32()
+    let b = (p.3 + 0.5).to_u64().to_u32()
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+/// CSS `linear-gradient(angle, from, to stop)` over a box.
+pub fn css_gradient(r: Rect, degrees: f64, from: u32, to: u32, stop: f64) -> Gradient {
+    let (s, k) = std.f64.sin_cos(degrees * 3.141592653589793 / 180.0)
+    let half = (std.f64.abs(r.w * s) + std.f64.abs(r.h * k)) * 0.5
+    Gradient {
+        x0: r.cx() - s * half,
+        y0: r.cy() + k * half,
+        x1: r.cx() + s * half,
+        y1: r.cy() - k * half,
+        from,
+        to,
+        stop,
+    }
+}
+
+pub fn Canvas.fill_gradient(mut c: Canvas, r: Rect, radius: f64, g: Gradient) {
+    let from = premul(g.from)
+    let to = premul(g.to)
+    let b = c.span(r)
+    let hw = r.w * 0.5
+    let hh = r.h * 0.5
+    let rad = std.f64.min(radius, std.f64.min(hw, hh))
+    let dx = g.x1 - g.x0
+    let dy = g.y1 - g.y0
+    let len2 = (dx * dx + dy * dy) * g.stop
+    let y = b.y0
+    while y < b.y1 {
+        let x = b.x0
+        while x < b.x1 {
+            let fx = x.to_f64() + 0.5
+            let fy = y.to_f64() + 0.5
+            let d = rr_dist(fx, fy, r.cx(), r.cy(), hw, hh, rad)
+            if d < 0.5 {
+                let t = clamp01(((fx - g.x0) * dx + (fy - g.y0) * dy) / len2)
+                c.blend(x, y, pack4(lerp_px(from, to, t)), cov8(0.5 - d))
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// A radial wash from `color` at the center to nothing at the ellipse's edge.
+pub fn Canvas.wash(mut c: Canvas, cx: f64, cy: f64, rx: f64, ry: f64, color: u32) {
+    let s = premul(color)
+    let b = c.span(Rect { x: cx - rx, y: cy - ry, w: rx * 2.0, h: ry * 2.0 })
+    let y = b.y0
+    while y < b.y1 {
+        let ny = (y.to_f64() + 0.5 - cy) / ry
+        let x = b.x0
+        while x < b.x1 {
+            let nx = (x.to_f64() + 0.5 - cx) / rx
+            let t = std.f64.sqrt(nx * nx + ny * ny)
+            if t < 1.0 { c.blend(x, y, pack4(lerp_px(s, 0u32, t)), 255u32) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// CSS `box-shadow` with the given blur. Drawn everywhere, so draw the box afterwards.
+pub fn Canvas.shadow(mut c: Canvas, r: Rect, radius: f64, blur: f64, color: u32) {
+    let sigma = std.f64.max(blur * 0.5, 0.01)
+    let s = premul(color)
+    let b = c.span(r.grow(blur * 1.5 + 1.0))
+    let hw = r.w * 0.5
+    let hh = r.h * 0.5
+    let rad = std.f64.min(radius, std.f64.min(hw, hh))
+    let y = b.y0
+    while y < b.y1 {
+        let x = b.x0
+        while x < b.x1 {
+            let d = rr_dist(x.to_f64() + 0.5, y.to_f64() + 0.5, r.cx(), r.cy(), hw, hh, rad)
+            // A logistic curve follows the Gaussian edge to within one percent. A box thinner than
+            // the blur never reaches full strength, hence the second edge.
+            let near = 1.0 / (1.0 + std.f64.exp(d * 1.702 / sigma))
+            let far = 1.0 / (1.0 + std.f64.exp((d + 2.0 * std.f64.min(hw, hh)) * 1.702 / sigma))
+            c.blend(x, y, s, cov8(near - far))
+            x += 1
+        }
+        y += 1
+    }
+}
+
+pub fn Canvas.disk(mut c: Canvas, cx: f64, cy: f64, r: f64, color: u32) {
+    c.fill(Rect { x: cx - r, y: cy - r, w: r * 2.0, h: r * 2.0 }, r, color)
+}
+
+/// Tints a mask. `x` and `y` are its top left corner.
+pub fn Canvas.mask(mut c: Canvas, m: Mask, x: i64, y: i64, color: u32) {
+    c.mask_from(m.a.view_of(), 0, m.w, m.h, x, y, color)
+}
+
+/// A mask of `w` by `h` that starts at `at` in shared storage.
+pub fn Canvas.mask_from(mut c: Canvas, a: [u8], at: u64, w: i64, h: i64, x: i64, y: i64, color: u32) {
+    let s = premul(color)
+    let y0 = imax(0, c.clip.y0 - y)
+    let y1 = imin(h, c.clip.y1 - y)
+    let x0 = imax(0, c.clip.x0 - x)
+    let x1 = imin(w, c.clip.x1 - x)
+    let j = y0
+    while j < y1 {
+        let i = x0
+        while i < x1 {
+            let v = a[at + (j * w + i).to_u64()]
+            if v != 0u8 { c.blend(x + i, y + j, s, v.to_u32()) }
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Copies a canvas over this one at whole pixels.
+pub fn Canvas.draw(mut c: Canvas, src: Canvas, x: i64, y: i64) {
+    let y0 = imax(0, c.clip.y0 - y)
+    let y1 = imin(src.h, c.clip.y1 - y)
+    let x0 = imax(0, c.clip.x0 - x)
+    let x1 = imin(src.w, c.clip.x1 - x)
+    let j = y0
+    while j < y1 {
+        let i = x0
+        while i < x1 {
+            let p = src.px[(j * src.w + i).to_u64()]
+            if p != 0u32 { c.blend(x + i, y + j, p, 255u32) }
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Draws a canvas centered on (cx, cy), scaled, turned by `angle` radians and faded.
+pub fn Canvas.draw_turned(mut c: Canvas, src: Canvas, cx: f64, cy: f64, scale: f64, angle: f64, alpha: f64) {
+    if scale <= 0.0 || alpha <= 0.0 { return }
+    let (sn, cs) = std.f64.sin_cos(angle)
+    let hw = src.w.to_f64() * 0.5
+    let hh = src.h.to_f64() * 0.5
+    let ex = (hw * std.f64.abs(cs) + hh * std.f64.abs(sn)) * scale + 1.0
+    let ey = (hw * std.f64.abs(sn) + hh * std.f64.abs(cs)) * scale + 1.0
+    let b = c.span(Rect { x: cx - ex, y: cy - ey, w: ex * 2.0, h: ey * 2.0 })
+    let cov = cov8(alpha)
+    let inv = 1.0 / scale
+    let y = b.y0
+    while y < b.y1 {
+        let dy = (y.to_f64() + 0.5 - cy) * inv
+        let x = b.x0
+        while x < b.x1 {
+            let dx = (x.to_f64() + 0.5 - cx) * inv
+            let p = src.sample(dx * cs + dy * sn + hw - 0.5, dy * cs - dx * sn + hh - 0.5)
+            if p != 0u32 { c.blend(x, y, p, cov) }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+@inline
+priv fn Canvas.at(c: Canvas, x: i64, y: i64) -> u32 {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h { 0u32 } else { c.px[(y * c.w + x).to_u64()] }
+}
+
+/// Bilinear lookup, transparent outside.
+@inline
+@overflow(wrap)
+priv fn Canvas.sample(c: Canvas, fx: f64, fy: f64) -> u32 {
+    if fx <= -1.0 || fy <= -1.0 || fx >= c.w.to_f64() || fy >= c.h.to_f64() { return 0u32 }
+    let x = std.f64.floor(fx)
+    let y = std.f64.floor(fy)
+    let tx = ((fx - x) * 256.0).to_u64().to_u32()
+    let ty = ((fy - y) * 256.0).to_u64().to_u32()
+    let ix = x.to_i64()
+    let iy = y.to_i64()
+    let top = mix_px(c.at(ix, iy), c.at(ix + 1, iy), tx)
+    let bottom = mix_px(c.at(ix, iy + 1), c.at(ix + 1, iy + 1), tx)
+    mix_px(top, bottom, ty)
+}
+
+/// `t` runs from 0 to 256.
+@inline
+@overflow(wrap)
+priv fn mix_px(a: u32, b: u32, t: u32) -> u32 {
+    let u = 256u32 - t
+    let rb = ((a & 0xff00ffu32) * u + (b & 0xff00ffu32) * t) >> 8u32
+    let ag = ((a >> 8u32) & 0xff00ffu32) * u + ((b >> 8u32) & 0xff00ffu32) * t
+    (rb & 0xff00ffu32) | (ag & 0xff00ff00u32)
+}
+
+/// Keeps only what lies inside a rounded rectangle.
+pub fn Canvas.round_off(mut c: Canvas, r: Rect, radius: f64) {
+    let y: i64 = 0
+    while y < c.h {
+        let corner = y.to_f64() < r.y + radius + 1.0 || y.to_f64() > r.bottom() - radius - 2.0
+        let x: i64 = 0
+        while x < c.w {
+            if !corner && x.to_f64() > r.x + 1.0 && x.to_f64() < r.right() - 2.0 {
+                x = std.f64.floor(r.right() - 1.0).to_i64()
+                continue
+            }
+            let d = rr_dist(x.to_f64() + 0.5, y.to_f64() + 0.5, r.cx(), r.cy(), r.w * 0.5, r.h * 0.5, radius)
+            if d > -0.5 {
+                let i = (y * c.w + x).to_u64()
+                c.px[i] = scale_px(c.px[i], cov8(0.5 - d))
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Straight RGBA bytes for a PNG file.
+pub fn Canvas.to_rgba(c: Canvas) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(c.px.len() * 4)
+    for p in c.px {
+        let a = p >> 24u32
+        for s in [16u32, 8u32, 0u32] {
+            let v = (p >> s) & 255u32
+            out.push(if a == 0u32 { 0u8 } else { imin(255, ((v * 255u32 + a / 2u32) / a).to_i64()).to_u8() })
+        }
+        out.push(a.to_u8())
+    }
+    out
+}
+
+/// Takes straight RGBA bytes, as image decoders produce them.
+pub fn Canvas.from_rgba(w: i64, h: i64, rgba: [u8]) -> Canvas {
+    let c = Canvas.new(w, h)
+    for i in 0..c.px.len() {
+        let o = i * 4
+        c.px[i] = premul((rgba[o].to_u32() << 24u32) | (rgba[o + 1].to_u32() << 16u32) | (rgba[o + 2].to_u32() << 8u32) | rgba[o + 3].to_u32())
+    }
+    c
+}
+
+/// CSS `inset 0 depth 0`: a lit upper edge that follows the corners.
+pub fn Canvas.inset_top(mut c: Canvas, r: Rect, radius: f64, depth: f64, color: u32) {
+    let s = premul(color)
+    let b = c.span(r)
+    let hw = r.w * 0.5
+    let hh = r.h * 0.5
+    let rad = std.f64.min(radius, std.f64.min(hw, hh))
+    let y = b.y0
+    while y < b.y1 && y.to_f64() < r.cy() {
+        let x = b.x0
+        while x < b.x1 {
+            let fx = x.to_f64() + 0.5
+            let fy = y.to_f64() + 0.5
+            let full = clamp01(0.5 - rr_dist(fx, fy, r.cx(), r.cy(), hw, hh, rad))
+            let below = clamp01(0.5 - rr_dist(fx, fy - depth, r.cx(), r.cy(), hw, hh, rad))
+            c.blend(x, y, s, cov8(full - below))
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Multiplies the whole canvas by an opacity.
+pub fn Canvas.fade_all(mut c: Canvas, alpha: f64) {
+    let cov = cov8(alpha)
+    if cov == 255u32 { return }
+    for p in mut c.px { p = scale_px(p, cov) }
+}

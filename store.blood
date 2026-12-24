@@ -1,0 +1,111 @@
+/// Settings, dictionary and history on disk.
+namespace murmur
+
+pub const HISTORY_MAX: u64 = 500
+
+@derive(std.Json, Eq)
+pub struct Settings {
+    pub model: str = "whisper-large-v3"
+    pub shortcut: str = "Control_R"
+    pub clean_up: bool = true
+    pub keep_history: bool = true
+    pub language: str = "en"
+    pub words: Vec<Word> = []
+}
+
+/// One dictation. `at` is Unix seconds.
+@derive(std.Json, Eq)
+pub struct Entry { pub at: i64, pub text: str }
+
+/// A shortcut choice: the Hyprland key name and what the window calls it.
+@derive(Copy)
+pub struct Shortcut { pub key: view str, pub name: view str }
+
+pub struct Paths { pub config: str, pub data: str, pub runtime: str }
+
+pub fn Paths.find() -> Paths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(home, ".local/share")
+    Paths {
+        config: std.path.join(config, "murmur"),
+        data: std.path.join(data, "murmur"),
+        runtime: std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp",
+    }
+}
+
+pub fn Paths.settings(p: Paths) -> str { std.path.join(p.config, "settings.json") }
+pub fn Paths.history(p: Paths) -> str { std.path.join(p.data, "history.jsonl") }
+pub fn Paths.models(p: Paths) -> str { std.path.join(p.data, "models") }
+pub fn Paths.socket(p: Paths) -> str { std.path.join(p.runtime, "murmur.sock") }
+
+/// Writes a private file through a temporary one, so a crash never leaves half a file.
+priv fn save(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    let wrote = try f.write_all(std.bytes.of_str(text))
+    match move wrote {
+        .Ok(_) => f.commit()?,
+        .Err(e) => {
+            f.abort()
+            fail e
+        },
+    }
+}
+
+/// Reads settings. A file that does not parse is reported and left alone until the next change.
+pub fn load_settings(p: Paths) -> Settings needs { std.sys.Fs, std.sys.Stdio } {
+    let path = p.settings()
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return Settings {},
+        std.Malformed { .. } => {
+            log("settings are not text, using defaults: $path")
+            return Settings {}
+        },
+    }
+    try { std.json.decode<Settings>(text)? } catch {
+        std.json.Bad { .. } => {
+            log("settings do not parse, using defaults: $path")
+            Settings {}
+        },
+    }
+}
+
+pub fn save_settings(p: Paths, s: Settings) needs { std.sys.Fs, std.sys.Stdio } {
+    try { save(p.config, p.settings(), std.json.format_pretty(std.json.encode(s))?)? } catch {
+        std.sys.IoError { path, .. } => log("cannot save settings: $path"),
+        std.json.Bad { .. } => log("cannot format settings"),
+    }
+}
+
+/// Newest first. Lines that do not parse are skipped.
+pub fn load_history(p: Paths) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    let text = std.sys.Fs.read_text(p.history()) ?? ""
+    for line in text.lines() {
+        if (try std.json.decode<Entry>(line)).ok() is .Some(e) { out.push(e.clone()) }
+    }
+    out
+}
+
+pub fn save_history(p: Paths, entries: [Entry]) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = ""
+    for e in entries {
+        text.push(std.json.encode(e))
+        text.push("\n")
+    }
+    try { save(p.data, p.history(), text)? } catch {
+        std.sys.IoError { path, .. } => log("cannot save history: $path"),
+    }
+}
+
+/// "16:58" today and "12/22" on other days, both five characters wide.
+pub fn when_text(at: i64, now: i64, offset: i64) -> str {
+    let t = std.time.at_offset(std.time.Timestamp { ns: at * 1000000000 }, offset)
+    let n = std.time.at_offset(std.time.Timestamp { ns: now * 1000000000 }, offset)
+    std.time.format_civil(t, if std.time.days_from_civil(t.date) == std.time.days_from_civil(n.date) { "%H:%M" } else { "%m/%d" })
+}
+
+pub fn log(msg: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("murmur: $msg") }

@@ -1,0 +1,90 @@
+/// The C host: Wayland, PipeWire, speech engines, font files and the tray. Everything it reports
+/// arrives as five-integer events. Every decision about them is made in Blood.
+namespace murmur
+
+pub const EV_QUIT: i32 = 1
+pub const EV_WIN_CONFIGURE: i32 = 2
+pub const EV_WIN_CLOSE: i32 = 3
+pub const EV_MOTION: i32 = 4
+pub const EV_BUTTON: i32 = 5
+pub const EV_LEAVE: i32 = 6
+pub const EV_AXIS: i32 = 7
+pub const EV_KEY: i32 = 8
+pub const EV_TEXT: i32 = 9
+pub const EV_FRAME: i32 = 10
+pub const EV_TRAY: i32 = 11
+pub const EV_SHORTCUT: i32 = 12
+pub const EV_SPEECH: i32 = 14
+pub const EV_SCALE: i32 = 17
+pub const EV_REC_CONFIGURE: i32 = 18
+pub const EV_AUDIO_ERROR: i32 = 19
+
+pub const TRAY_ACTIVATE: i32 = 1
+pub const TRAY_OPEN: i32 = 2
+pub const TRAY_QUIT: i32 = 3
+
+pub const SPEECH_LOADED: i32 = 1
+pub const SPEECH_TEXT: i32 = 2
+pub const SPEECH_LOAD_FAILED: i32 = 3
+pub const SPEECH_RUN_FAILED: i32 = 4
+
+pub const SURF_WINDOW: i32 = 0
+pub const SURF_RECORDER: i32 = 1
+
+pub const CUR_DEFAULT: i32 = 0
+pub const CUR_POINTER: i32 = 1
+pub const CUR_TEXT: i32 = 2
+pub const CUR_NS: i32 = 3
+pub const CUR_EW: i32 = 4
+pub const CUR_NWSE: i32 = 5
+pub const CUR_NESW: i32 = 6
+
+pub const FACE_TITLE: i32 = 0
+pub const FACE_MONO: i32 = 1
+pub const FACE_MONO_BOLD: i32 = 2
+pub const FACE_SANS: i32 = 3
+
+pub const ASSET_DROP: i32 = 0
+pub const ASSET_SPLATTER: i32 = 1
+
+pub extern service Host {
+    fn events_init() -> i32 = "murmur_events_init"
+    fn fd(which: i32) -> i32 = "murmur_fd"
+    fn pump_begin() -> i32 = "murmur_pump_begin"
+    fn pump_end() = "murmur_pump_end"
+    fn poll(mut out: [i32]) -> i32 = "murmur_poll"
+
+    fn way_open() -> i32 = "murmur_way_open"
+    fn way_close() = "murmur_way_close"
+    fn shortcuts_register() -> i32 = "murmur_shortcuts_register"
+    fn present(surface: i32, px: [u32], pw: i32, ph: i32, lw: i32, lh: i32) -> i32 = "murmur_present"
+    fn win_open(w: i32, h: i32) -> i32 = "murmur_win_open"
+    fn win_close() = "murmur_win_close"
+    fn win_move() = "murmur_win_move"
+    fn win_resize(edges: i32) = "murmur_win_resize"
+    fn rec_open(w: i32, h: i32) -> i32 = "murmur_rec_open"
+    fn rec_input(x: i32, y: i32, w: i32, h: i32) = "murmur_rec_input"
+    fn rec_close() = "murmur_rec_close"
+    fn set_cursor(kind: i32) = "murmur_set_cursor"
+
+    fn audio_start() -> i32 = "murmur_audio_start"
+    fn audio_stop() = "murmur_audio_stop"
+    fn audio_take(mut out: [f32]) -> i32 = "murmur_audio_take"
+
+    fn speech_parakeet_ok() -> i32 = "murmur_speech_parakeet_ok"
+    fn speech_load(path: [u8], engine: i32) = "murmur_speech_load"
+    fn speech_run(pcm: [f32], prompt: [u8], lang: [u8], job: i32) -> i32 = "murmur_speech_run"
+    fn speech_cancel() = "murmur_speech_cancel"
+    fn speech_unload() = "murmur_speech_unload"
+    fn speech_text(mut out: [u8]) -> i32 = "murmur_speech_text"
+
+    fn font_init() -> i32 = "murmur_font_init"
+    fn text_shape(face: i32, size: i32, text: [u8], mut out: [i32]) -> i32 = "murmur_text_shape"
+    fn glyph(face: i32, size: i32, gid: i32, sub: i32, mut out: [u8], mut metrics: [i32]) -> i32 = "murmur_glyph"
+    fn font_metrics(face: i32, size: i32, mut out: [i32]) = "murmur_font_metrics"
+    fn asset(id: i32, mut out: [u8]) -> i32 = "murmur_asset"
+
+    fn tray_start(argb: [u32], size: i32) -> i32 = "murmur_tray_start"
+    fn tray_tip(text: [u8]) = "murmur_tray_tip"
+    fn reduced_motion() -> i32 = "murmur_reduced_motion"
+}

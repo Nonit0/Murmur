@@ -1,0 +1,1025 @@
+/// Murmur's state: what the microphone, the capsule, the window and the engine are doing.
+namespace murmur
+
+priv const RATE: u64 = 16000
+priv const TAP_MS: f64 = 300.0
+priv const TAIL_MS: f64 = 120.0
+priv const DEAF_MS: f64 = 1500.0
+priv const NOTICE_MS: f64 = 2100.0
+priv const OPEN_MS: f64 = 350.0
+priv const CLOSE_MS: f64 = 200.0
+priv const BLOOM_MS: f64 = 600.0
+priv const COPIED_MS: f64 = 1350.0
+priv const FRAME_MS: f64 = 15.0
+priv const UNLOAD_MS: f64 = 600000.0
+priv const LONGEST_MS: f64 = 600000.0
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Idle,
+    /// The microphone is on.
+    Listening,
+    /// The key is up, and the last syllable is still arriving.
+    Ending,
+    Transcribing,
+    /// The text is on its way into the focused app.
+    Typing,
+}
+
+pub linear struct App {
+    pub paths: Paths
+    pub settings: Settings
+    pub history: Vec<Entry>
+    pub quit: bool
+    hypr: Option<str>
+    kit: Kit
+    still: bool
+
+    phase: Phase
+    held: bool
+    began: f64
+    ended: f64
+    level: f64
+    pcm: Vec<f32>
+    chunk: Vec<f32>
+    job: i32
+    engine_used: f64
+    engine_loaded: bool
+    engine_warm: bool
+    fetch: Option<Fetch>
+    fetch_seen: u64
+    typing: Option<std.sys.IoChild>
+    said: str
+
+    capsule: Capsule
+    rec_open: bool
+    rec_ready: bool
+    rec_scale: f64
+    rec_drawn: f64
+    rec_shown: f64
+    rec_leaving: Option<f64>
+    notice_until: f64
+    rec_canvas: Canvas
+
+    win: Window
+    win_open: bool
+    win_ready: bool
+    win_dirty: bool
+    win_focused: bool
+    win_shown: f64
+    win_closing: Option<f64>
+    win_canvas: Canvas
+    win_moved: Canvas
+    copied_until: f64
+}
+
+pub bundle Platform = { std.sys.Host, Host }
+
+pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
+
+priv fn debug(msg: str) needs { std.sys.Env, std.sys.Stdio } {
+    if std.sys.Env.var("MURMUR_DEBUG").is_some() { log(msg) }
+}
+
+pub fn App.start(move paths: Paths) -> App needs { Platform } fails { image.Error } {
+    let art = Art.load()?
+    let settings = load_settings(paths)
+    if !can_run(model_by_id(settings.model)) {
+        log("${settings.model} needs whisper.cpp 1.9.6, using ${models()[0].name}")
+        settings.model = models()[0].id.clone()
+    }
+    let history = load_history(paths)
+    log("${history.len()} dictations in history, model ${settings.model}, hold ${shortcut_name(settings.shortcut)}")
+    App {
+        hypr: hypr_dir(paths),
+        paths,
+        settings: move settings,
+        history: move history,
+        quit: false,
+        kit: Kit { fonts: Fonts.new(), art: move art },
+        still: false,
+        phase: .Idle,
+        held: false,
+        began: 0.0,
+        ended: 0.0,
+        level: 0.0,
+        pcm: [],
+        chunk: Vec.filled<f32>(65536, 0.0),
+        job: 0,
+        engine_used: 0.0,
+        engine_loaded: false,
+        engine_warm: false,
+        fetch: .None,
+        fetch_seen: 0,
+        typing: .None,
+        said: "",
+        capsule: Capsule {},
+        rec_open: false,
+        rec_ready: false,
+        rec_scale: 1.0,
+        rec_drawn: 0.0,
+        rec_shown: 0.0,
+        rec_leaving: .None,
+        notice_until: 0.0,
+        rec_canvas: Canvas.new(0, 0),
+        win: Window {},
+        win_open: false,
+        win_ready: false,
+        win_dirty: false,
+        win_focused: false,
+        win_shown: 0.0,
+        win_closing: .None,
+        win_canvas: Canvas.new(0, 0),
+        win_moved: Canvas.new(0, 0),
+        copied_until: 0.0,
+    }
+}
+
+/// Releases everything and puts Hyprland back as it was.
+pub fn App.finish(move a: App) needs { Platform } {
+    if a.phase is .Listening | .Ending { Host.audio_stop() }
+    Host.speech_cancel()
+    if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
+    let App { fetch, typing, .. } = move a
+    if move typing is .Some(child) { child.abort() }
+    if move fetch is .Some(f) { f.stop() }
+}
+
+// ---- desktop integration ----
+
+/// Applies window rules and the shortcut. Hyprland forgets both when its configuration reloads.
+pub fn App.bind(a: App) needs { Platform } {
+    let .Some(dir) = a.hypr else { return }
+    if hypr_eval(dir, rules_lua(19)) && hypr_eval(dir, bind_lua(a.settings.shortcut)) {
+        log("hold ${shortcut_name(a.settings.shortcut)} to dictate")
+    }
+}
+
+priv fn App.escape(a: App, on: bool) needs { Platform } {
+    if a.hypr is .Some(dir) { let _ = hypr_eval(dir, escape_lua(on)) }
+}
+
+pub fn App.set_still(mut a: App, still: bool) {
+    a.still = still
+    a.capsule.still = still
+}
+
+priv fn App.status(a: App) -> str needs { Platform } {
+    if a.fetch is .Some(f) {
+        return if f.checking { "Checking" } else { "Downloading ${a.fetch_seen}%" }
+    }
+    match a.phase {
+        .Listening | .Ending => "Listening",
+        .Transcribing | .Typing => "Transcribing",
+        .Idle => if !has_model(a.paths, model_by_id(a.settings.model)) { "Model missing" }
+            else if a.engine_loaded && !a.engine_warm { "Warming up" } else { "Ready" },
+    }
+}
+
+/// The tray's hover text.
+pub fn App.tell_tray(a: App) needs { Platform } {
+    Host.tray_tip(std.bytes.of_str("Murmur · ${a.status()} · hold ${shortcut_name(a.settings.shortcut)}"))
+}
+
+// ---- models ----
+
+/// Whether the installed library can load this model.
+priv fn can_run(m: Model) -> bool needs { Host } { m.engine != ENGINE_PARAKEET || Host.speech_parakeet_ok() == 1 }
+
+/// Starts fetching the selected model when it is not on disk yet.
+pub fn App.need_model(mut a: App) -> bool needs { Platform } {
+    let m = model_by_id(a.settings.model)
+    if has_model(a.paths, m) { return true }
+    let same = if a.fetch is .Some(f) { f.model.id == m.id } else { false }
+    if same { return false }
+    a.stop_fetch()
+    a.fetch_seen = 0
+    try { a.set_fetch(.Some(Fetch.start(a.paths, m)?)) } catch {
+        std.sys.IoError { kind, path } => log("cannot download ${m.name}: ${kind.message()} $path"),
+    }
+    a.win_dirty = true
+    a.tell_tray()
+    false
+}
+
+priv fn App.stop_fetch(mut a: App) needs { Platform } { a.set_fetch(.None) }
+
+/// Swaps the download, stopping the one it replaces.
+priv fn App.set_fetch(mut a: App, move next: Option<Fetch>) needs { Platform } {
+    let old = std.mem.replace(mut a.fetch, move next)
+    match move old {
+        .Some(f) => f.stop(),
+        .None => (),
+    }
+}
+
+priv fn App.step_fetch(mut a: App) needs { Platform } {
+    let taken = std.mem.replace(mut a.fetch, .None)
+    let .Some(f) = move taken else { return }
+    let state = f.step(a.paths)
+    let seen = f.percent(a.paths)
+    a.set_fetch(.Some(move f))
+    if state is .Working {
+        if seen != a.fetch_seen {
+            a.fetch_seen = seen
+            a.win_dirty = true
+            a.tell_tray()
+        }
+        return
+    }
+    a.stop_fetch()
+    if state is .Done { a.load_engine() }
+    a.win_dirty = true
+    a.tell_tray()
+}
+
+/// Loads the selected model ahead of its first use.
+pub fn App.load_engine(mut a: App) needs { Platform } {
+    let m = model_by_id(a.settings.model)
+    Host.speech_load(std.bytes.of_str(std.path.join(a.paths.models(), m.file)), m.engine)
+    a.engine_loaded = true
+    a.engine_used = now_ms()
+}
+
+// ---- dictation ----
+
+/// Opens the microphone and shows the capsule. `held` means a key release ends it.
+pub fn App.listen(mut a: App, held: bool) needs { Platform } {
+    if !(a.phase is .Idle) { return }
+    if !a.need_model() {
+        let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
+        a.notice(text)
+        return
+    }
+    // Focus has to be back in the app that receives the text.
+    if a.win_open && a.win_focused { a.hide_window() }
+    if Host.audio_start() != 1 {
+        a.notice("No microphone")
+        return
+    }
+    debug("listening")
+    a.phase = .Listening
+    a.held = held
+    a.began = now_ms()
+    a.level = 0.0
+    a.pcm.clear()
+    a.capsule = Capsule { still: a.still }
+    a.show_capsule()
+    a.escape(true)
+    a.load_engine()
+    a.win_dirty = true
+    a.tell_tray()
+}
+
+/// Ends capture. The text follows once the engine is done.
+pub fn App.accept(mut a: App) needs { Platform } {
+    if !(a.phase is .Listening) { return }
+    let now = now_ms()
+    if now - a.began < TAP_MS {
+        debug("tap ignored")
+        a.cancel()
+        return
+    }
+    a.phase = .Ending
+    a.ended = now
+    a.capsule.thinking = true
+}
+
+pub fn App.cancel(mut a: App) needs { Platform } {
+    if a.phase is .Idle { return }
+    debug("cancelled")
+    if a.phase is .Listening | .Ending { Host.audio_stop() }
+    Host.speech_cancel()
+    a.set_typing(.None)
+    a.job = next_job(a.job)
+    a.settle()
+    a.leave_capsule()
+}
+
+priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
+
+/// Back to idle, with Escape returned to the user.
+priv fn App.settle(mut a: App) needs { Platform } {
+    a.phase = .Idle
+    a.escape(false)
+    a.engine_used = now_ms()
+    a.win_dirty = true
+    a.tell_tray()
+}
+
+/// Takes new samples and measures how loud they are.
+priv fn App.hear(mut a: App, dt: f64) needs { Platform } {
+    let n = Host.audio_take(mut a.chunk).to_u64()
+    if n > 0 {
+        let sum = 0.0
+        for i in 0..n {
+            let s = a.chunk[i]
+            sum += s.to_f64() * s.to_f64()
+            a.pcm.push(s)
+        }
+        let db = 10.0 * std.f64.log10(sum / n.to_f64() + 0.0000000001)
+        // -52 dB is a quiet room and -20 dB is close speech.
+        let goal = clamp01((db + 52.0) / 32.0)
+        let tau = if goal > a.level { 45.0 } else { 170.0 }
+        a.level += (goal - a.level) * (1.0 - std.f64.exp(-dt / tau))
+    }
+    a.capsule.level = a.level
+}
+
+/// The loudest 30 ms, which tells speech from an empty room.
+pub fn loudest(pcm: [f32]) -> f64 {
+    let step: u64 = 480
+    let best = 0.0
+    let i: u64 = 0
+    while i + step <= pcm.len() {
+        let sum = 0.0
+        for j in i..i + step { sum += pcm[j].to_f64() * pcm[j].to_f64() }
+        best = std.f64.max(best, sum / step.to_f64())
+        i += step
+    }
+    std.f64.sqrt(best)
+}
+
+priv fn App.transcribe(mut a: App) needs { Platform } {
+    Host.audio_stop()
+    let peak = loudest(a.pcm)
+    debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4")
+    if peak < 0.003 {
+        a.settle()
+        a.notice(if a.pcm.is_empty() { "No microphone" } else { "No speech heard" })
+        return
+    }
+    // Whisper rejects clips under one second.
+    while a.pcm.len() < RATE * 11 / 10 { a.pcm.push(0.0) }
+    a.phase = .Transcribing
+    a.job = next_job(a.job)
+    let prompt = prompt_for(a.settings.words)
+    let ok = Host.speech_run(a.pcm, std.bytes.of_str(prompt), std.bytes.of_str(a.settings.language), a.job)
+    if ok != 1 {
+        a.settle()
+        a.notice("Out of memory")
+    }
+    a.win_dirty = true
+}
+
+/// Handles a report from the speech thread. Reports for older jobs are dropped.
+pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32) needs { Platform } {
+    if code == SPEECH_LOADED {
+        debug("model answered in $ms ms")
+        a.engine_warm = true
+        a.win_dirty = true
+        a.tell_tray()
+        return
+    }
+    if !(a.phase is .Transcribing) || (job != a.job && code != SPEECH_LOAD_FAILED) { return }
+    if code == SPEECH_LOAD_FAILED || code == SPEECH_RUN_FAILED {
+        a.settle()
+        a.notice(if code == SPEECH_LOAD_FAILED { "The model did not load" } else { "Transcription failed" })
+        return
+    }
+    let raw = Vec.filled<u8>(65536, 0u8)
+    let n = Host.speech_text(mut raw).to_u64()
+    let text = finish_text(std.text.from_utf8_slice(raw[..n]) ?? "", a.settings.clean_up, a.settings.words)
+    if text.is_empty() {
+        a.settle()
+        a.notice("No speech heard")
+        return
+    }
+    if a.settings.keep_history { a.remember(text) }
+    // wtype numbers its keys from 1, which Hyprland reads as Escape while that is bound.
+    a.escape(false)
+    a.phase = .Typing
+    a.said = text.clone()
+    try { a.set_typing(.Some(start_typing("$text ")?)) } catch {
+        std.sys.IoError { kind, path } => {
+            log("cannot start wtype: ${kind.message()} $path")
+            a.offer_copy(text)
+        },
+    }
+}
+
+/// Swaps the typing helper, stopping the one it replaces.
+priv fn App.set_typing(mut a: App, move next: Option<std.sys.IoChild>) needs { Platform } {
+    let old = std.mem.replace(mut a.typing, move next)
+    match move old {
+        .Some(child) => child.abort(),
+        .None => (),
+    }
+}
+
+/// Finishes a dictation once wtype has typed all of it.
+priv fn App.step_typing(mut a: App) needs { Platform } {
+    let taken = std.mem.replace(mut a.typing, .None)
+    let .Some(child) = move taken else { return }
+    let state = try child.try_wait()
+    if state is .Ok(.None) {
+        a.set_typing(.Some(move child))
+        return
+    }
+    let _ = try child.close_exit()
+    if state is .Ok(.Some(.Code { code: 0 })) {
+        log("typed ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
+        a.settle()
+        a.leave_capsule()
+    } else {
+        log("wtype could not type")
+        let text = a.said.clone()
+        a.offer_copy(text)
+    }
+}
+
+/// The way out when typing fails: the text waits on the clipboard.
+priv fn App.offer_copy(mut a: App, text: str) needs { Platform } {
+    let copied = (try copy_text(text)).is_ok()
+    a.settle()
+    a.notice(if copied { "Copied. Press Ctrl+V to paste" } else { "Could not type the text" })
+}
+
+priv fn App.remember(mut a: App, text: str) needs { Platform } {
+    let at = std.sys.Clock.wall().ns / 1000000000
+    a.history.insert(0, Entry { at, text: text.clone() }) ?? ()
+    a.history.truncate(HISTORY_MAX)
+    save_history(a.paths, a.history)
+    a.win.revision += 1
+    a.win.copied = .None
+    a.win_dirty = true
+}
+
+pub fn App.forget(mut a: App) needs { Platform } {
+    a.history.clear()
+    save_history(a.paths, a.history)
+    a.win.revision += 1
+    a.win_dirty = true
+    log("history cleared")
+}
+
+// ---- the capsule ----
+
+priv fn App.show_capsule(mut a: App) needs { Platform } {
+    let now = now_ms()
+    a.notice_until = 0.0
+    if a.rec_open && a.rec_leaving.is_some() { a.rec_shown = now }
+    a.rec_leaving = .None
+    if a.rec_open { return }
+    if Host.rec_open(REC_W, REC_H) != 1 {
+        log("cannot show the recorder")
+        return
+    }
+    let p = pill_rect()
+    Host.rec_input(p.x.to_i64().to_i32(), p.y.to_i64().to_i32(), p.w.to_i64().to_i32(), p.h.to_i64().to_i32())
+    a.rec_open = true
+    a.rec_ready = false
+    a.rec_shown = now
+}
+
+/// Shows one line where the capsule sits, then leaves.
+pub fn App.notice(mut a: App, text: str) needs { Platform } {
+    log("notice: $text")
+    a.show_capsule()
+    a.capsule = Capsule { notice: text.clone(), still: a.still }
+    a.notice_until = now_ms() + NOTICE_MS
+}
+
+priv fn App.leave_capsule(mut a: App) needs { Platform } {
+    if a.rec_open && a.rec_leaving.is_none() { a.rec_leaving = .Some(now_ms()) }
+}
+
+priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
+    if a.notice_until > 0.0 && now >= a.notice_until {
+        a.notice_until = 0.0
+        a.leave_capsule()
+    }
+    let since = if a.rec_leaving is .Some(at) { now - at } else { now - a.rec_shown }
+    let leaving = a.rec_leaving.is_some()
+    let fade_in = ease(0.25, 0.1, 0.25, 1.0, since / FADE_MS)
+    let rise = ease(0.25, 0.1, 0.25, 1.0, since / RISE_MS)
+    if leaving && (since >= RISE_MS || a.still) {
+        Host.rec_close()
+        a.rec_open = false
+        a.rec_leaving = .None
+        a.rec_drawn = 0.0
+        a.capsule = Capsule {}
+        return
+    }
+    if !a.rec_ready || now - a.rec_drawn < FRAME_MS { return }
+    if a.phase is .Listening { a.capsule.ms = now - a.began }
+    if a.capsule.thinking { a.capsule.ripple = now - a.ended }
+    let shown = if a.still { 1.0 } else if leaving { 1.0 - fade_in } else { fade_in }
+    let risen = if a.still { 1.0 } else if leaving { 1.0 - rise } else { rise }
+    draw_recorder(mut a.kit, mut a.rec_canvas, a.capsule, a.rec_scale, shown, risen)
+    let c = a.rec_canvas.w.to_i32()
+    if Host.present(SURF_RECORDER, a.rec_canvas.px, c, a.rec_canvas.h.to_i32(), REC_W, REC_H) == 1 {
+        a.rec_ready = false
+        a.rec_drawn = now
+    }
+}
+
+// ---- the window ----
+
+pub fn App.show_window(mut a: App) needs { Platform } {
+    if a.win_open {
+        a.win_closing = .None
+        if a.hypr is .Some(dir) { let _ = hypr_eval(dir, "hl.dispatch(hl.dsp.focus({ window = \"class:^murmur$$\" }))") }
+        return
+    }
+    a.win.search = false
+    a.win.filter.clear()
+    a.win.scroll = 0.0
+    a.win.menu = .None
+    a.win.hover = .None
+    a.win.focus = .None
+    if Host.win_open(a.win.w.to_i64().to_i32(), a.win.h.to_i64().to_i32()) != 1 {
+        log("cannot open the window")
+        return
+    }
+    debug("window opens")
+    a.win_open = true
+    a.win_ready = false
+    a.win_dirty = true
+    a.win_focused = false
+    a.win_shown = 0.0
+    a.win_closing = .None
+}
+
+/// Closes to the tray. Dictation carries on without a window.
+pub fn App.hide_window(mut a: App) needs { Platform } {
+    if !a.win_open || a.win_closing.is_some() { return }
+    if a.still || a.phase is .Listening { a.drop_window() } else { a.win_closing = .Some(now_ms()) }
+}
+
+priv fn App.drop_window(mut a: App) needs { Platform } {
+    Host.win_close()
+    debug("window closed")
+    a.win_open = false
+    a.win_focused = false
+    a.win_closing = .None
+}
+
+pub fn App.toggle_window(mut a: App) needs { Platform } {
+    if a.win_open && a.win_closing.is_none() { a.hide_window() } else { a.show_window() }
+}
+
+priv fn App.scene(a: App) -> Scene needs { Platform } {
+    let wall = std.sys.Clock.wall()
+    let names: Vec<str> = []
+    for m in models() { names.push(m.name.clone()) }
+    let keys: Vec<str> = []
+    for c in shortcut_choices() { keys.push(c.1.clone()) }
+    Scene {
+        status: a.status(),
+        model: model_by_id(a.settings.model).name.clone(),
+        shortcut: shortcut_name(a.settings.shortcut),
+        now: wall.ns / 1000000000,
+        offset: std.sys.Clock.zone_offset(wall) ?? 0,
+        models: move names,
+        shortcuts: move keys,
+    }
+}
+
+priv fn App.draw_window(mut a: App, now: f64) needs { Platform } {
+    if a.win_closing is .Some(at) && now - at >= CLOSE_MS {
+        a.drop_window()
+        return
+    }
+    if a.win.copied.is_some() && now >= a.copied_until {
+        a.win.copied = .None
+        a.win_dirty = true
+    }
+    if !a.win_ready { return }
+    if a.win_shown == 0.0 { a.win_shown = now }
+    let age = now - a.win_shown
+    let blooming = !a.still && age < BLOOM_MS
+    if !a.win_dirty && !blooming && a.win_closing.is_none() { return }
+    // One more frame after the bloom ends leaves the artwork settled.
+    a.win_dirty = blooming
+    let s = a.scene()
+    let bloom = if a.still { 1.0 } else { age / BLOOM_MS }
+    a.win.draw(mut a.kit, mut a.win_canvas, s, a.settings, a.history, bloom)
+    let scale = 1.0
+    let alpha = 1.0
+    if a.win_closing is .Some(at) {
+        let t = (now - at) / CLOSE_MS
+        scale = 1.0 - 0.21 * ease(0.21, 0.75, 0.36, 1.06, t)
+        alpha = 1.0 - ease(0.25, 0.1, 0.25, 1.0, t)
+    } else if !a.still && age < OPEN_MS {
+        scale = 0.79 + 0.21 * ease(0.21, 0.75, 0.36, 1.06, age / OPEN_MS)
+        alpha = ease(0.25, 0.1, 0.25, 1.0, age / 220.0)
+    }
+    let w = a.win_canvas.w
+    let h = a.win_canvas.h
+    let moved = scale != 1.0 || alpha < 1.0
+    if moved {
+        if a.win_moved.w != w || a.win_moved.h != h { a.win_moved = Canvas.new(w, h) } else { a.win_moved.clear() }
+        // It grows from the tray side: 80% across, at the top.
+        let cx = w.to_f64() * (0.8 - 0.3 * scale)
+        a.win_moved.draw_turned(a.win_canvas, cx, h.to_f64() * 0.5 * scale, scale, 0.0, alpha)
+    }
+    let lw = a.win.w.to_i64().to_i32()
+    let lh = a.win.h.to_i64().to_i32()
+    let ok = if moved { Host.present(SURF_WINDOW, a.win_moved.px, w.to_i32(), h.to_i32(), lw, lh) } else { Host.present(SURF_WINDOW, a.win_canvas.px, w.to_i32(), h.to_i32(), lw, lh) }
+    if ok == 1 { a.win_ready = false } else { a.win_dirty = true }
+}
+
+/// Runs a control in the window.
+priv fn App.press(mut a: App, what: Target) needs { Platform } {
+    let menu = a.win.menu
+    a.win.menu = .None
+    a.win_dirty = true
+    if what is .Hear | .Write | .Filter { a.win.focus = what }
+    match what {
+        .Minimize | .Close => a.hide_window(),
+        .Tab(i) => a.open_tab(i),
+        .Find => {
+            let on = !a.win.search
+            a.open_tab(TAB_HISTORY)
+            a.win.search = on
+            if on { a.win.focus = .Filter }
+        },
+        .CloseFind => a.open_tab(TAB_HISTORY),
+        .Copy(i) => {
+            if i < a.history.len() && (try copy_text(a.history[i].text)).is_ok() {
+                a.win.copied = .Some(i)
+                a.copied_until = now_ms() + COPIED_MS
+            }
+        },
+        .Add => a.add_word(),
+        .Remove(i) => {
+            if a.settings.words.try_remove(i).is_some() { save_settings(a.paths, a.settings) }
+        },
+        .Model | .Shortcut => { if menu != what { a.win.menu = what } },
+        .Choice(i) => a.choose(menu, i),
+        .CleanUp => {
+            a.settings.clean_up = !a.settings.clean_up
+            save_settings(a.paths, a.settings)
+        },
+        .KeepHistory => {
+            a.settings.keep_history = !a.settings.keep_history
+            save_settings(a.paths, a.settings)
+        },
+        .Hint => a.open_tab(TAB_SETTINGS),
+        .Record => a.listen(false),
+        .None | .Drag | .Hear | .Write | .Filter => (),
+    }
+}
+
+priv fn App.open_tab(mut a: App, i: u64) {
+    a.win.tab = i
+    a.win.search = false
+    a.win.filter.clear()
+    a.win.scroll = 0.0
+    if !a.win.outline { a.win.focus = .None }
+}
+
+priv fn App.add_word(mut a: App) needs { Platform } {
+    let hear = a.win.hear.text.trim().clone()
+    let write = a.win.write.text.trim().clone()
+    if hear.is_empty() || write.is_empty() {
+        a.win.focus = if hear.is_empty() { .Hear } else { .Write }
+        return
+    }
+    a.settings.words.insert(0, Word { hear: move hear, write: move write }) ?? ()
+    a.win.hear.clear()
+    a.win.write.clear()
+    a.win.focus = .Hear
+    save_settings(a.paths, a.settings)
+}
+
+priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
+    if menu is .Model {
+        let all = models()
+        if i >= all.len() || all[i].id == a.settings.model { return }
+        if !can_run(all[i]) {
+            a.notice("${all[i].name} needs whisper.cpp 1.9.6")
+            return
+        }
+        a.settings.model = all[i].id.clone()
+        log("model set to ${all[i].name}")
+        Host.speech_unload()
+        a.engine_loaded = false
+        a.engine_warm = false
+        a.stop_fetch()
+        if a.need_model() { a.load_engine() }
+    } else {
+        let keys = shortcut_choices()
+        if i >= keys.len() { return }
+        a.settings.shortcut = keys[i].0.clone()
+        a.bind()
+    }
+    save_settings(a.paths, a.settings)
+    a.tell_tray()
+}
+
+/// A resize edge under the pointer: 1 top, 2 bottom, 4 left, 8 right.
+priv fn App.edge_at(a: App, x: f64, y: f64) -> i32 {
+    let e = 0
+    if y < 6.0 { e += 1 } else if y > a.win.h - 6.0 { e += 2 }
+    if x < 6.0 { e += 4 } else if x > a.win.w - 6.0 { e += 8 }
+    e
+}
+
+pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform } {
+    if surface == SURF_RECORDER {
+        let t = if a.capsule.notice.is_empty() { rec_target(x, y) } else { RecTarget.None }
+        a.capsule.hover = t
+        Host.set_cursor(if t is .None { CUR_DEFAULT } else { CUR_POINTER })
+        return
+    }
+    let edge = a.edge_at(x, y)
+    let t = if edge != 0 { Target.None } else { a.win.target_at(x, y) }
+    if t != a.win.hover || !a.win.inside {
+        a.win.hover = t
+        a.win.inside = true
+        a.win_dirty = true
+    }
+    Host.set_cursor(match edge {
+        1 | 2 => CUR_NS,
+        4 | 8 => CUR_EW,
+        5 | 10 => CUR_NWSE,
+        6 | 9 => CUR_NESW,
+        _ => if t is .None | .Drag { CUR_DEFAULT } else if t is .Filter | .Hear | .Write { CUR_TEXT } else { CUR_POINTER },
+    })
+}
+
+pub fn App.on_leave(mut a: App, surface: i32) {
+    if surface == SURF_RECORDER {
+        a.capsule.hover = .None
+        return
+    }
+    a.win.hover = .None
+    a.win.inside = false
+    a.win_dirty = true
+}
+
+pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) needs { Platform } {
+    if surface == SURF_RECORDER {
+        if pressed || !a.capsule.notice.is_empty() { return }
+        match rec_target(x, y) {
+            .Cancel => a.cancel(),
+            .Accept => a.accept(),
+            .None => (),
+        }
+        return
+    }
+    let t = a.win.target_at(x, y)
+    a.win_dirty = true
+    if pressed {
+        a.win.outline = false
+        a.win.down = t
+        let edge = a.edge_at(x, y)
+        if edge != 0 {
+            Host.win_resize(edge)
+        } else if t is .Drag {
+            a.win.menu = .None
+            Host.win_move()
+        }
+        return
+    }
+    let same = t == a.win.down
+    a.win.down = .None
+    if same { a.press(t) }
+}
+
+pub fn App.on_axis(mut a: App, surface: i32, delta: f64) {
+    if surface != SURF_WINDOW { return }
+    a.win.scroll = std.f64.clamp(a.win.scroll + delta * 3.0 * a.win.scale, 0.0, a.win.scroll_max)
+    a.win.menu = .None
+    a.win_dirty = true
+}
+
+priv const KEY_BACKSPACE: i32 = 0xff08
+priv const KEY_TAB: i32 = 0xff09
+priv const KEY_ENTER: i32 = 0xff0d
+priv const KEY_ESCAPE: i32 = 0xff1b
+priv const KEY_HOME: i32 = 0xff50
+priv const KEY_LEFT: i32 = 0xff51
+priv const KEY_UP: i32 = 0xff52
+priv const KEY_RIGHT: i32 = 0xff53
+priv const KEY_DOWN: i32 = 0xff54
+priv const KEY_PAGE_UP: i32 = 0xff55
+priv const KEY_PAGE_DOWN: i32 = 0xff56
+priv const KEY_END: i32 = 0xff57
+priv const KEY_PAD_ENTER: i32 = 0xff8d
+priv const KEY_DELETE: i32 = 0xffff
+priv const KEY_BACK_TAB: i32 = 0xfe20
+priv const KEY_SPACE: i32 = 0x20
+priv const KEY_V: i32 = 0x76
+
+priv fn App.in_field(a: App) -> bool { a.win.focus is .Filter | .Hear | .Write }
+
+/// Changes the focused field and keeps the search results in step.
+priv fn App.edit(mut a: App, key: i32, text: str) {
+    a.win.outline = false
+    match a.win.focus {
+        .Filter => edit_field(mut a.win.filter, key, text),
+        .Hear => edit_field(mut a.win.hear, key, text),
+        .Write => edit_field(mut a.win.write, key, text),
+        _ => (),
+    }
+    if a.win.focus is .Filter { a.win.scroll = 0.0 }
+}
+
+priv fn edit_field(mut f: Field, key: i32, text: str) {
+    match key {
+        KEY_BACKSPACE => f.backspace(),
+        KEY_DELETE => f.delete(),
+        KEY_LEFT => f.left(),
+        KEY_RIGHT => f.right(),
+        KEY_HOME => f.home(),
+        KEY_END => f.end(),
+        _ => f.insert(text),
+    }
+}
+
+pub fn App.on_text(mut a: App, cp: i32) {
+    if !a.in_field() { return }
+    let s = ""
+    if std.text.Char.check(cp.to_u32()) is .Some(c) { std.text.push_char(mut s, c) }
+    a.edit(0, s)
+    a.win_dirty = true
+}
+
+pub fn App.on_key(mut a: App, key: i32, ctrl: bool) needs { Platform } {
+    a.win_dirty = true
+    match key {
+        KEY_ESCAPE => {
+            if !(a.win.menu is .None) { a.win.menu = .None }
+            else if a.win.search { a.open_tab(TAB_HISTORY) }
+            else { a.hide_window() }
+        },
+        KEY_TAB => a.move_focus(true),
+        KEY_BACK_TAB => a.move_focus(false),
+        KEY_ENTER | KEY_PAD_ENTER => {
+            if a.win.focus is .Hear | .Write { a.add_word() } else if !a.in_field() { a.press_focus() }
+        },
+        KEY_SPACE => { if !a.in_field() { a.press_focus() } },
+        KEY_BACKSPACE if ctrl => match a.win.focus {
+            .Filter => a.win.filter.backspace_word(),
+            .Hear => a.win.hear.backspace_word(),
+            .Write => a.win.write.backspace_word(),
+            _ => (),
+        },
+        KEY_BACKSPACE | KEY_DELETE | KEY_LEFT | KEY_RIGHT | KEY_HOME | KEY_END => a.edit(key, ""),
+        KEY_V if ctrl => { if a.in_field() { a.edit(0, paste_text()) } },
+        KEY_UP => a.on_axis(SURF_WINDOW, -14.0),
+        KEY_DOWN => a.on_axis(SURF_WINDOW, 14.0),
+        KEY_PAGE_UP => a.on_axis(SURF_WINDOW, -80.0),
+        KEY_PAGE_DOWN => a.on_axis(SURF_WINDOW, 80.0),
+        _ => (),
+    }
+}
+
+priv fn App.press_focus(mut a: App) needs { Platform } {
+    let what = a.win.focus
+    a.press(what)
+}
+
+/// Moves keyboard focus through the controls in reading order.
+priv fn App.move_focus(mut a: App, forward: bool) {
+    let stops: Vec<Target> = []
+    let skip = !(a.win.menu is .None)
+    for h in a.win.hits {
+        if h.what is .None | .Drag { continue }
+        if skip && !(h.what is .Choice(_)) { continue }
+        stops.push(h.what)
+    }
+    let n = stops.len()
+    if n == 0 { return }
+    let at: Option<u64> = .None
+    for i in 0..n { if stops[i] == a.win.focus { at = .Some(i) } }
+    let next = match at {
+        .Some(i) => if forward { (i + 1) % n } else { (i + n - 1) % n },
+        .None => if forward { 0 } else { n - 1 },
+    }
+    a.win.focus = stops[next]
+    a.win.outline = true
+}
+
+// ---- events and time ----
+
+pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
+    let x = e[3].to_f64() / 64.0
+    let y = e[4].to_f64() / 64.0
+    match e[0] {
+        EV_QUIT => a.quit = true,
+        EV_WIN_CONFIGURE => {
+            let w = e[1].to_f64()
+            let h = e[2].to_f64()
+            a.win_focused = e[3] == 1
+            if w != a.win.w || h != a.win.h {
+                a.win.w = w
+                a.win.h = h
+            }
+            a.win_ready = true
+            a.win_dirty = true
+        },
+        EV_WIN_CLOSE => a.hide_window(),
+        EV_MOTION => a.on_motion(e[1], e[2].to_f64() / 64.0, x),
+        EV_BUTTON => a.on_button(e[1], e[2] == 1, x, y),
+        EV_LEAVE => a.on_leave(e[1]),
+        EV_AXIS => a.on_axis(e[1], e[2].to_f64() / 64.0),
+        EV_KEY => a.on_key(e[1], e[2] % 2 == 1),
+        EV_TEXT => a.on_text(e[1]),
+        EV_FRAME => if e[1] == SURF_WINDOW { a.win_ready = true } else { a.rec_ready = true },
+        EV_REC_CONFIGURE => a.rec_ready = true,
+        EV_SCALE => {
+            let s = e[2].to_f64() / 120.0
+            if e[1] == SURF_WINDOW { a.win.scale = s } else { a.rec_scale = s }
+            a.win_dirty = true
+        },
+        EV_TRAY => match e[1] {
+            TRAY_ACTIVATE => a.toggle_window(),
+            TRAY_OPEN => a.show_window(),
+            _ => a.quit = true,
+        },
+        EV_SHORTCUT => {
+            if e[1] == 1 {
+                if e[2] == 1 { a.cancel() }
+            } else if e[2] == 1 {
+                // Pressing the key also ends a dictation that began with a click.
+                if a.phase is .Listening && !a.held { a.accept() } else { a.listen(true) }
+            } else if a.held {
+                a.accept()
+            }
+        },
+        EV_SPEECH => a.on_speech(e[1], e[2], e[3]),
+        EV_AUDIO_ERROR => {
+            if a.phase is .Listening | .Ending {
+                Host.audio_stop()
+                a.settle()
+                a.notice("No microphone")
+            }
+        },
+        _ => (),
+    }
+}
+
+/// Advances whatever depends on time and draws what changed.
+pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
+    if a.phase is .Listening | .Ending {
+        a.hear(dt)
+        let ms = now - a.began
+        if a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty() {
+            Host.audio_stop()
+            a.settle()
+            a.notice("No microphone")
+        } else if a.phase is .Listening && ms > LONGEST_MS {
+            a.accept()
+        } else if a.phase is .Ending && now - a.ended >= TAIL_MS {
+            a.transcribe()
+        }
+    }
+    if a.phase is .Typing { a.step_typing() }
+    if a.fetch.is_some() { a.step_fetch() }
+    if a.engine_loaded && a.phase is .Idle && now - a.engine_used > UNLOAD_MS {
+        a.engine_loaded = false
+        a.engine_warm = false
+        Host.speech_unload()
+    }
+    if a.rec_open { a.draw_capsule(now) }
+    if a.win_open { a.draw_window(now) }
+}
+
+/// How long the loop may sleep, or nothing when only an event can change anything.
+pub fn App.patience(a: App, now: f64) -> Option<f64> {
+    let wait: Option<f64> = .None
+    let sooner: f64 = 1.0e12
+    if a.phase is .Listening | .Ending | .Typing { sooner = 16.0 }
+    if a.rec_open {
+        let due = if a.rec_ready { std.f64.max(0.0, a.rec_drawn + FRAME_MS - now) } else { 50.0 }
+        sooner = std.f64.min(sooner, due)
+    }
+    if a.win_open {
+        let moving = a.win_closing.is_some() || a.win_shown == 0.0 || (!a.still && now - a.win_shown < BLOOM_MS)
+        if a.win_ready && (moving || a.win_dirty) { sooner = 0.0 } else if moving { sooner = std.f64.min(sooner, 50.0) }
+        if a.win.copied.is_some() { sooner = std.f64.min(sooner, std.f64.max(1.0, a.copied_until - now)) }
+    }
+    if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
+    if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
+    if sooner < 1.0e12 { wait = .Some(sooner) }
+    wait
+}
+
+/// Answers one line from the control socket.
+pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
+    match line.trim() {
+        "start" => a.listen(false),
+        "stop" => a.accept(),
+        "toggle" => if a.phase is .Listening { a.accept() } else { a.listen(false) },
+        "cancel" => a.cancel(),
+        "show" => a.show_window(),
+        "hide" => a.hide_window(),
+        "quit" => a.quit = true,
+        "clear" => a.forget(),
+        "status" => return "${a.status()}, ${model_by_id(a.settings.model).name}, hold ${shortcut_name(a.settings.shortcut)}\n",
+        _ => return "unknown command\n",
+    }
+    "ok\n"
+}
+
+/// The drop on a transparent square, for the tray.
+pub fn App.tray_icon(mut a: App, size: i64) -> Canvas {
+    let c = Canvas.new(size, size)
+    let mid = size.to_f64() * 0.5
+    a.kit.art.icon(mut c, .Drop, mid, mid, size.to_f64() * 0.75, size.to_f64(), 0xff2946ffu32)
+    c
+}

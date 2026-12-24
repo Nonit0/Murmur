@@ -1,0 +1,242 @@
+/// Murmur: hold a key, speak, and the text appears at the cursor. Written in Blood.
+namespace murmur
+
+priv const T_WAKE: u64 = 0
+priv const T_WAYLAND: u64 = 1
+priv const T_REPEAT: u64 = 2
+priv const T_BUS: u64 = 3
+priv const T_SIGNAL: u64 = 4
+priv const T_CONTROL: u64 = 5
+priv const T_HYPR: u64 = 6
+
+priv fn usage() -> str {
+    """
+    Murmur types what you say into the app you are using.
+
+    Usage:
+      murmur            Start in the tray, or open the window when it already runs
+      murmur start      Begin dictation
+      murmur stop       Finish dictation and type the text
+      murmur toggle     Begin or finish
+      murmur cancel     Drop the current dictation
+      murmur show       Open the window
+      murmur hide       Close the window
+      murmur status     Print what it is doing
+      murmur clear      Delete the history
+      murmur quit       Stop Murmur
+
+    Design check:
+      murmur render VIEW FILE.png [WIDTH HEIGHT SCALE PROGRESS]
+      VIEW is history, dictionary, settings, menu, search, recorder, thinking or notice.
+
+    Environment:
+      MURMUR_SOURCE     PipeWire source to record from, instead of the default microphone
+      MURMUR_DEBUG=1    Log more. Transcripts are never logged.
+
+    """
+}
+
+priv fn number(args: [str], i: u64, otherwise: f64) -> f64 {
+    if i < args.len() { std.num.parse_f64(args[i]) ?? otherwise } else { otherwise }
+}
+
+priv fn render_command(args: [str]) -> u8 needs { Platform } {
+    if Host.font_init() != 1 { return 1u8 }
+    let job = RenderJob {
+        view: args[1].clone(),
+        path: args[2].clone(),
+        w: number(args, 3, 829.0),
+        h: number(args, 4, 629.0),
+        scale: number(args, 5, 2.0),
+        at: number(args, 6, 1.0),
+    }
+    try {
+        render(job)?
+        0u8
+    } catch {
+        std.sys.IoError { path, .. } => {
+            log("cannot write $path")
+            1u8
+        },
+        _ => {
+            log("cannot draw the artwork")
+            1u8
+        },
+    }
+}
+
+/// Passes a command to the Murmur that is already running.
+priv fn send_command(paths: Paths, line: str) -> Option<str> needs { Platform } {
+    (try ask(paths.socket(), line)).ok()
+}
+
+priv fn hypr_stream(paths: Paths) -> Option<std.os.Fd> needs { Platform } {
+    let .Some(dir) = hypr_dir(paths) else { return .None }
+    (try std.sys.Unix.connect(std.path.join(dir, ".socket2.sock"))).ok()
+}
+
+/// A reload of Hyprland's configuration drops our binds.
+priv fn says_reload(text: str) -> bool {
+    for line in text.lines() { if line.starts_with("configreloaded") { return true } }
+    false
+}
+
+/// Reads one short command. A client that connects and says nothing is dropped after 100 ms.
+priv fn answer(mut a: App, listener: std.os.Fd) needs { Platform } {
+    try {
+        let fd = std.sys.Unix.accept(listener)?
+        let got = std.bytes.Bytes.new()
+        let done = try {
+            for _ in 0..50 {
+                if std.sys.Net.readable(fd)? > 0 { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            if std.sys.Net.readable(fd)? > 0 {
+                let _ = std.sys.Net.recv_upto(fd, mut got, 256)?
+                std.sys.Net.send(fd, std.bytes.of_str(a.command(got.to_str() ?? "")))?
+            }
+        }
+        std.sys.Net.close(move fd)?
+        done?
+    } catch {
+        std.sys.IoError { kind, .. } => log("control socket: ${kind.message()}"),
+    }
+}
+
+/// Lets go of a socket the other side closed.
+priv fn drained(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { Platform } {
+    into.clear()
+    (try std.sys.Net.recv_upto(fd, mut into, 65536)).ok() is .Some(n) && n > 0
+}
+
+/// Opens the control socket and closes it again, whatever happens in between.
+priv fn serve(mut a: App, watcher: std.sys.SignalWatcher) needs { Platform } fails { std.sys.IoError } {
+    let path = a.paths.socket()
+    std.sys.Fs.remove(path) ?? ()
+    let control = std.sys.Unix.listen(path, 8)?
+    let hypr = hypr_stream(a.paths)
+    let served = try run_loop(mut a, watcher, control, hypr)
+    if move hypr is .Some(fd) { std.sys.Net.close(move fd) ?? () }
+    std.sys.Net.close(move control) ?? ()
+    std.sys.Fs.remove(path) ?? ()
+    served?
+}
+
+priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd, hypr: Option<std.os.Fd>) needs { Platform } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    let read = std.sys.Interest.of(.Readable)
+    for which in [T_WAKE, T_WAYLAND, T_REPEAT, T_BUS] {
+        let fd = Host.fd(which.to_i64().to_i32())
+        if fd >= 0 { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: which }, read)? }
+    }
+    if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register(mut p, fd.raw_fd(), std.sys.Token { raw: T_SIGNAL }, read)? }
+    std.sys.Poll.register(mut p, control.borrow().raw_fd(), std.sys.Token { raw: T_CONTROL }, read)?
+    if hypr is .Some(fd) { std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: T_HYPR }, read)? }
+
+    let ready: Vec<std.sys.PollEvent> = []
+    let event: Vec<i32> = [0, 0, 0, 0, 0]
+    let text = std.bytes.Bytes.new()
+    let before = now_ms()
+    while !a.quit {
+        let host = Host.pump_begin()
+        let wait = a.patience(now_ms())
+        let ns: Option<u64> = if host >= 0 && (wait is .None || (wait ?? 0.0) > host.to_f64()) {
+            .Some(host.to_u64() * 1000000)
+        } else if wait is .Some(ms) { .Some((ms * 1000000.0).to_u64()) } else { .None }
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut p, mut ready, ns)?
+        Host.pump_end()
+        for r in ready.clone() {
+            match r.token.raw {
+                T_SIGNAL => {
+                    while std.sys.Signals.try_recv(watcher)? is .Some(_) { a.quit = true }
+                },
+                T_CONTROL => answer(mut a, control),
+                T_HYPR => {
+                    let open = if hypr is .Some(fd) { drained(fd, mut text) } else { true }
+                    if !open {
+                        log("Hyprland closed its event stream")
+                        if hypr is .Some(fd) { std.sys.Poll.deregister(mut p, fd.borrow().raw_fd())? }
+                    } else if says_reload(text.to_str() ?? "") {
+                        a.bind()
+                    }
+                },
+                _ => (),
+            }
+        }
+        while Host.poll(mut event) == 1 { a.on_event(event) }
+        let now = now_ms()
+        a.tick(now, now - before)
+        before = now
+    }
+    std.sys.Poll.close(mut p)?
+}
+
+/// Runs until told to quit. The watcher opens before any thread starts, because a signal that
+/// reaches a thread without it ends the process and leaves the shortcut behind in Hyprland.
+priv fn background(move paths: Paths) -> u8 needs { Platform } {
+    try {
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+        let code = daemon(move paths, watcher)
+        watcher.close()?
+        code
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log("cannot watch for signals: ${kind.message()}")
+            1u8
+        },
+    }
+}
+
+priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher) -> u8 needs { Platform } {
+    if Host.events_init() != 1 || Host.way_open() != 1 || Host.font_init() != 1 { return 1u8 }
+    try {
+        let a = App.start(move paths)?
+        let icon = a.tray_icon(64)
+        if Host.tray_start(icon.px, 64) != 1 { log("no tray icon, use `murmur show` to open the window") }
+        a.set_still(Host.reduced_motion() == 1)
+        if Host.shortcuts_register() == 1 { a.bind() } else { log("no Hyprland here, bind a key to `murmur toggle`") }
+        if a.need_model() { a.load_engine() }
+        a.tell_tray()
+        let served = try serve(mut a, watcher)
+        a.finish()
+        Host.way_close()
+        served?
+        log("bye")
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            log("stopped: ${kind.message()} $path")
+            1u8
+        },
+        _ => {
+            log("cannot read the built-in artwork")
+            1u8
+        },
+    }
+}
+
+priv fn run(args: [str]) -> u8 needs { Platform } {
+    let paths = Paths.find()
+    if args.is_empty() {
+        if send_command(paths, "show").is_some() { return 0u8 }
+        return background(move paths)
+    }
+    let verb = args[0]
+    if verb == "render" && args.len() >= 3 { return render_command(args) }
+    let known: Vec<str> = ["start", "stop", "toggle", "cancel", "show", "hide", "status", "clear", "quit"]
+    if args.len() != 1 || !known.contains(verb) {
+        std.sys.Stdio.write_out(usage()) ?? ()
+        return if verb == "help" || verb == "--help" || verb == "-h" { 0u8 } else { 2u8 }
+    }
+    let .Some(reply) = send_command(paths, verb) else {
+        log("not running")
+        return 1u8
+    }
+    if reply != "ok\n" { std.sys.Stdio.write_out(reply) ?? () }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Host } { run(std.os.args()) }
+}

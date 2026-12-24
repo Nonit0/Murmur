@@ -1,0 +1,51 @@
+/// A single-line text field.
+namespace murmur
+
+pub struct Field { pub text: str = "", pub caret: u64 = 0, pub max: u64 = 200 }
+
+pub fn Field.insert(mut f: Field, s: str) {
+    for c in s.chars() {
+        if c < 32u32 || std.text.char_count(f.text) >= f.max { continue }
+        let one = ""
+        std.text.push_char(mut one, c)
+        f.text = "${f.text[..f.caret]}$one${f.text[f.caret..]}"
+        f.caret += one.len()
+    }
+}
+
+pub fn Field.left(mut f: Field) {
+    if f.caret > 0 { f.caret = std.text.char_start_before(f.text, f.caret) }
+}
+
+pub fn Field.right(mut f: Field) {
+    if f.caret < f.text.len() { f.caret += std.text.decode_char(f.text, f.caret).len }
+}
+
+pub fn Field.backspace(mut f: Field) {
+    let end = f.caret
+    f.left()
+    f.text = "${f.text[..f.caret]}${f.text[end..]}"
+}
+
+/// Removes the word before the caret and the spaces after it.
+pub fn Field.backspace_word(mut f: Field) {
+    let end = f.caret
+    while f.caret > 0 && f.text.byte(f.caret - 1) == ' ' { f.caret -= 1 }
+    while f.caret > 0 && f.text.byte(f.caret - 1) != ' ' { f.caret -= 1 }
+    f.text = "${f.text[..f.caret]}${f.text[end..]}"
+}
+
+pub fn Field.delete(mut f: Field) {
+    if f.caret < f.text.len() {
+        f.right()
+        f.backspace()
+    }
+}
+
+pub fn Field.home(mut f: Field) { f.caret = 0 }
+pub fn Field.end(mut f: Field) { f.caret = f.text.len() }
+
+pub fn Field.clear(mut f: Field) {
+    f.text = ""
+    f.caret = 0
+}

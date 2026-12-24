@@ -1,0 +1,108 @@
+/// Tests for the parts that need no desktop.
+namespace murmur
+
+test "tidy drops fillers and keeps sentences whole" {
+    assert tidy("um just finished the first build and uh wrote this") == "Just finished the first build and wrote this"
+    assert tidy("So, um, I think it works.") == "So, I think it works."
+    assert tidy("Um, the pods are fine, uh. next one") == "The pods are fine. Next one"
+    assert tidy("The umbrella is uhm red") == "The umbrella is red"
+    assert tidy("um") == ""
+    assert tidy("iPhone calls drop") == "iPhone calls drop"
+    assert tidy("être ou ne pas être") == "Être ou ne pas être"
+}
+
+test "annotations from the engine never reach the cursor" {
+    assert strip_annotations(" [BLANK_AUDIO]") == ""
+    assert strip_annotations("(wind blowing)") == ""
+    assert strip_annotations("Hello [laughter] there") == "Hello  there"
+    assert strip_annotations("Call it (for now) Murmur.") == "Call it (for now) Murmur."
+    assert strip_annotations("a [b") == "a [b"
+}
+
+test "dictionary replaces whole words in any case" {
+    let words: Vec<Word> = [
+        Word { hear: "hyper land", write: "Hyprland" },
+        Word { hear: "cube control", write: "kubectl" },
+        Word { hear: "pod", write: "Pod" },
+    ]
+    assert replace_words("I run Hyper Land, and hyper land runs me.", words) == "I run Hyprland, and Hyprland runs me."
+    assert replace_words("Cube control get podium pod", words) == "kubectl get podium Pod"
+    assert replace_words("naïve pod é", words) == "naïve Pod é"
+    assert replace_words("", words) == ""
+    assert replace_words("The hyperland build, hyper-land.", words) == "The Hyprland build, Hyprland."
+    assert replace_words("cube controller", words) == "cube controller"
+}
+
+test "finished text is one line" {
+    let words: Vec<Word> = [Word { hear: "blood line", write: "Bloodline" }]
+    assert finish_text(" um open the\nblood line demo \n", true, words) == "Open the Bloodline demo"
+    assert finish_text(" um open the\nblood line demo \n", false, words) == "um open the Bloodline demo"
+}
+
+test "settings survive a round trip and an older file" {
+    let s = Settings { model: "parakeet", words: [Word { hear: "a \"b\"", write: "c" }] }
+    let back = std.json.decode<Settings>(std.json.encode(s))?
+    assert back == s
+    let old = std.json.decode<Settings>("{\"shortcut\":\"F9\"}")?
+    assert old.shortcut == "F9"
+    assert old.model == "whisper-large-v3"
+}
+
+test "history shows a time today and a date before that" {
+    // 2026-12-23 21:38:51 UTC
+    assert when_text(1798061931, 1798061940, 0) == "21:38"
+    assert when_text(1798061931, 1798061940, -21600) == "15:38"
+    assert when_text(1798061931 - 86400, 1798061931, 0) == "12/22"
+}
+
+test "opaque and half-covered pixels blend as CSS does" {
+    let c = Canvas.new(4, 4)
+    c.fill(Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 }, 0.0, 0x000000ffu32)
+    c.fill(Rect { x: 0.0, y: 0.0, w: 1.5, h: 4.0 }, 0.0, 0xff0000ffu32)
+    assert c.px[0] == 0xffff0000u32
+    assert c.px[1] == 0xff800000u32
+    assert c.px[2] == 0xff000000u32
+}
+
+test "a model downloads, passes its hash and is not fetched twice" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/murmur-test-${std.sys.Clock.wall().ns}"
+        let paths = Paths { config: dir.clone(), data: dir.clone(), runtime: dir.clone() }
+        std.sys.Fs.make_dir_all(paths.models())?
+        let source = std.path.join(dir, "source")
+        std.sys.Fs.write(source, std.bytes.of_str("murmur\n"))?
+        let good = Model {
+            id: "t",
+            name: "Test",
+            file: "test.bin",
+            url: "file://$source",
+            bytes: 7,
+            sha256: "3650e1624abbb42244c2a7fa0c85cf76fd7ea31edcfac4d052d605db6219e6d2",
+            engine: ENGINE_WHISPER,
+        }
+        assert fetch_all(paths, good)? == .Done
+        assert has_model(paths, good)
+        // A complete .part file goes straight to the check, with nothing left to download.
+        std.sys.Fs.rename(std.path.join(paths.models(), "test.bin"), std.path.join(paths.models(), "test.bin.part"))?
+        std.sys.Fs.remove(source)?
+        assert fetch_all(paths, good)? == .Done
+        let bad = good.clone()
+        bad.sha256 = "0000"
+        std.sys.Fs.rename(std.path.join(paths.models(), "test.bin"), std.path.join(paths.models(), "test.bin.part"))?
+        assert fetch_all(paths, bad)? == .Failed
+        assert !has_model(paths, bad)
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+priv fn fetch_all(p: Paths, m: Model) -> FetchState needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let f = Fetch.start(p, m)?
+    let state: FetchState = .Working
+    for _ in 0..500 {
+        state = f.step(p)
+        if state != .Working { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    f.stop()
+    state
+}

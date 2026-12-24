@@ -1,0 +1,140 @@
+/// Text layout over the host's shaping, with every rasterized glyph kept for reuse.
+namespace murmur
+
+@derive(Copy)
+pub struct Glyph { pub w: i64, pub h: i64, pub left: i64, pub top: i64, pub at: u64 }
+
+pub struct Fonts {
+    glyphs: Map<u64, Glyph>
+    ink: Vec<u8>
+    scratch: Vec<u8>
+    shaped: Vec<i32>
+}
+
+/// One placed glyph. `x` is relative to the start of the run.
+@derive(Copy)
+pub struct Placed { pub face: i32, pub gid: i32, pub x: f64, pub dy: f64, pub byte: u64 }
+
+pub struct Run { pub size: i32, pub glyphs: Vec<Placed>, pub width: f64 }
+
+/// Font, size in pixels and letter spacing in pixels.
+@derive(Copy)
+pub struct Type { pub face: i32, pub size: f64, pub spacing: f64 = 0.0 }
+
+pub fn Fonts.new() -> Fonts {
+    Fonts { glyphs: Map.new(), ink: [], scratch: Vec.filled<u8>(65536, 0u8), shaped: Vec.filled<i32>(6144, 0) }
+}
+
+priv fn size_26_6(px: f64) -> i32 { std.f64.round(px * 64.0).to_i64().to_i32() }
+
+pub fn Fonts.shape(mut f: Fonts, t: Type, text: str) -> Run needs { Host } {
+    let size = size_26_6(t.size)
+    let run = Run { size, glyphs: [], width: 0.0 }
+    if text.is_empty() { return run }
+    while f.shaped.len() < text.len() * 6 { f.shaped = Vec.filled<i32>(f.shaped.len() * 2, 0) }
+    let n = Host.text_shape(t.face, size, std.bytes.of_str(text), mut f.shaped).to_u64()
+    for i in 0..n {
+        let o = i * 6
+        run.glyphs.push(Placed {
+            face: f.shaped[o],
+            gid: f.shaped[o + 1],
+            x: run.width + f.shaped[o + 3].to_f64() / 64.0,
+            dy: f.shaped[o + 4].to_f64() / 64.0,
+            byte: f.shaped[o + 5].to_u64(),
+        })
+        run.width += f.shaped[o + 2].to_f64() / 64.0 + t.spacing
+    }
+    run
+}
+
+pub fn Fonts.width(mut f: Fonts, t: Type, text: str) -> f64 needs { Host } { f.shape(t, text).width }
+
+priv fn Fonts.glyph(mut f: Fonts, face: i32, size: i32, gid: i32, sub: i32) -> Glyph needs { Host } {
+    let key = (face.to_u64() << 60) | (size.to_u64() << 36) | (gid.to_u64() << 2) | sub.to_u64()
+    if f.glyphs.get_cloned(key) is .Some(g) { return g }
+    let m: Vec<i32> = [0, 0, 0, 0]
+    let n = Host.glyph(face, size, gid, sub, mut f.scratch, mut m)
+    while n < 0 {
+        f.scratch = Vec.filled<u8>(f.scratch.len() * 4, 0u8)
+        n = Host.glyph(face, size, gid, sub, mut f.scratch, mut m)
+    }
+    let g = Glyph { w: m[0].to_i64(), h: m[1].to_i64(), left: m[2].to_i64(), top: m[3].to_i64(), at: f.ink.len() }
+    f.ink.push_bytes(f.scratch[0..n.to_u64()])
+    f.glyphs.insert(key, g.clone())
+    g
+}
+
+/// Draws with the run's origin at `x` on a whole-pixel baseline, as browsers do.
+pub fn Fonts.draw(mut f: Fonts, mut c: Canvas, run: Run, x: f64, baseline: f64, color: u32) needs { Host } {
+    let base = std.f64.round(baseline)
+    for p in run.glyphs {
+        let at = std.f64.floor((x + p.x) * 4.0 + 0.5)
+        let whole = std.f64.floor(at / 4.0)
+        let g = f.glyph(p.face, run.size, p.gid, (at - whole * 4.0).to_i64().to_i32())
+        if g.w == 0 { continue }
+        let y = std.f64.round(base - p.dy).to_i64() - g.top
+        c.mask_from(f.ink, g.at, g.w, g.h, whole.to_i64() + g.left, y, color)
+    }
+}
+
+/// The baseline that centers a CSS line box on `cy`, whatever its line height.
+pub fn baseline(t: Type, cy: f64) -> f64 needs { Host } {
+    let m: Vec<i32> = [0, 0]
+    Host.font_metrics(t.face, size_26_6(t.size), mut m)
+    // The reference sets sentences a little above center.
+    let lift = if t.face == FACE_SANS { t.size * 0.065 } else { 0.0 }
+    cy + (std.f64.round(m[0].to_f64() / 64.0) - std.f64.round(m[1].to_f64() / 64.0)) * 0.5 - lift
+}
+
+/// Draws one line centered vertically on `cy` and returns its width.
+pub fn Fonts.put(mut f: Fonts, mut c: Canvas, t: Type, text: str, x: f64, cy: f64, color: u32) -> f64 needs { Host } {
+    let run = f.shape(t, text)
+    f.draw(mut c, run, x, baseline(t, cy), color)
+    run.width
+}
+
+/// Cuts a line short with an ellipsis when it is wider than `max`.
+pub fn Fonts.fit(mut f: Fonts, t: Type, text: str, max: f64) -> str needs { Host } {
+    let run = f.shape(t, text)
+    if run.width <= max { return text.clone() }
+    let room = max - f.width(t, "…")
+    let end: u64 = 0
+    for p in run.glyphs {
+        if p.x > room { break }
+        end = p.byte
+    }
+    "${text[..end]}…"
+}
+
+/// Breaks text into lines no wider than `max`, at spaces when it can.
+pub fn Fonts.wrap(mut f: Fonts, t: Type, text: str, max: f64) -> Vec<str> needs { Host } {
+    let run = f.shape(t, text)
+    let lines: Vec<str> = []
+    let from: u64 = 0
+    let from_x = 0.0
+    let space: Option<(u64, f64)> = .None
+    let n = run.glyphs.len()
+    let i: u64 = 0
+    while i < n {
+        let p = run.glyphs[i]
+        let end = if i + 1 < n { run.glyphs[i + 1].x } else { run.width }
+        if text.byte(p.byte) == ' ' {
+            space = .Some((p.byte, end))
+        } else if end - from_x > max && p.byte > from {
+            if space is .Some(s) {
+                lines.push(text[from..s.0].clone())
+                from = s.0 + 1
+                from_x = s.1
+            } else {
+                lines.push(text[from..p.byte].clone())
+                from = p.byte
+                from_x = p.x
+            }
+            space = .None
+            continue
+        }
+        i += 1
+    }
+    lines.push(text[from..].clone())
+    lines
+}

@@ -1,0 +1,111 @@
+/// Hyprland, the control socket and the small programs that touch other apps.
+namespace murmur
+
+/// Sends one request to a socket and reads the whole reply.
+pub fn ask(path: str, request: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    let got = std.bytes.Bytes.new()
+    let result = try {
+        std.sys.Net.send(fd, std.bytes.of_str(request))?
+        std.sys.Net.shutdown_write(fd)?
+        while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+    }
+    std.sys.Net.close(move fd) ?? ()
+    result?
+    got.to_str() ?? ""
+}
+
+/// Hyprland's socket directory, when it is the compositor.
+pub fn hypr_dir(p: Paths) -> Option<str> needs { std.sys.Env } {
+    let .Some(id) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
+    .Some(std.path.join(std.path.join(p.runtime, "hypr"), id))
+}
+
+/// Runs Lua inside Hyprland. Nothing is written to the user's configuration.
+pub fn hypr_eval(dir: str, lua: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let reply = ask(std.path.join(dir, ".socket.sock"), "/eval $lua")?
+        if reply.trim() != "ok" { log("Hyprland refused a request: ${reply.trim()}") }
+        reply.trim() == "ok"
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            log("cannot reach Hyprland: ${kind.message()}")
+            false
+        },
+    }
+}
+
+/// The window floats with our own rounded edge. The recorder appears without compositor effects.
+pub fn rules_lua(corner: i64) -> str {
+    let size = "${WIN_W}, $WIN_H"
+    """
+    hl.window_rule({ name = "murmur", match = { class = "^murmur$$" }, float = true, center = true, size = { $size }, border_size = 0, rounding = $corner, no_blur = true, no_anim = true, opacity = "1 override 1 override" })
+    hl.layer_rule({ name = "murmur-recorder", match = { namespace = "^murmur-recorder$$" }, no_anim = true, blur = false })
+    """
+}
+
+/// Binds the hold-to-speak key, replacing an earlier bind of ours.
+pub fn bind_lua(key: str) -> str {
+    """
+    if murmur_bind then pcall(function() murmur_bind:remove() end) end
+    murmur_bind = hl.bind("$key", hl.dsp.global("murmur:dictate"), { ignore_mods = true, description = "Murmur: hold to dictate" })
+    """
+}
+
+/// Escape belongs to Murmur only while it records or transcribes.
+pub fn escape_lua(on: bool) -> str {
+    let off = "if murmur_escape then pcall(function() murmur_escape:remove() end) murmur_escape = nil end"
+    if on { "$off murmur_escape = hl.bind(\"Escape\", hl.dsp.global(\"murmur:cancel\"), { ignore_mods = true, description = \"Murmur: cancel dictation\" })" } else { off }
+}
+
+pub fn unbind_lua() -> str {
+    "if murmur_bind then pcall(function() murmur_bind:remove() end) murmur_bind = nil end ${escape_lua(false)}"
+}
+
+/// Hold-to-speak choices: Hyprland's key name and ours.
+pub fn shortcut_choices() -> Vec<(str, str)> {
+    [("Control_R", "Right Ctrl"), ("Alt_R", "Right Alt"), ("Super_R", "Right Super"), ("F9", "F9"), ("Pause", "Pause")]
+}
+
+pub fn shortcut_name(key: str) -> str {
+    for c in shortcut_choices() { if c.0 == key { return c.1.clone() } }
+    key.clone()
+}
+
+/// Runs a helper that reads `text` and exits at once.
+priv fn feed(program: str, args: [str], text: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = quiet(command(program, args), true, false)?
+    let sent = try child.write_all(std.bytes.of_str(text))
+    child.close_stdin()
+    let exit = child.close_exit()?
+    sent?
+    if exit is .Code { code: 0 } { return }
+    fail std.sys.io(.Invalid, program)
+}
+
+/// Starts typing into whatever has focus. wtype spends about 4 ms on each character.
+pub fn start_typing(text: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: [str; 1] = ["-"]
+    let cmd = command("wtype", args)
+    cmd.timeout_ns += text.len() * 20000000
+    let child = quiet(cmd, true, false)?
+    let sent = try child.write_all(std.bytes.of_str(text))
+    child.close_stdin()
+    if sent is .Err(e) {
+        child.abort()
+        fail e
+    }
+    child
+}
+
+pub fn copy_text(text: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    feed("wl-copy", [], text)?
+}
+
+pub fn paste_text() -> str needs { std.sys.Process } {
+    let args: [str; 2] = ["--no-newline", "--type=text"]
+    let cmd = command("wl-paste", args)
+    cmd.timeout_ns = 500000000
+    let .Some(out) = (try std.sys.Process.run_status(cmd)).ok() else { return "" }
+    if out.status is .Code { code: 0 } { one_line(out.stdout) } else { "" }
+}

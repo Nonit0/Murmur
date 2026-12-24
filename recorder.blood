@@ -1,0 +1,160 @@
+/// The floating capsule: cancel, live bars, timer and confirm. It takes clicks but never focus.
+namespace murmur
+
+/// The capsule keeps one size on every display. The surface around it leaves room for its shadow.
+pub const REC_EM: f64 = 17.81
+pub const REC_W: i32 = 541
+pub const REC_H: i32 = 170
+priv const PILL_W: f64 = 401.0
+priv const PILL_H: f64 = 76.0
+priv const BELOW: f64 = 28.0
+pub const FADE_MS: f64 = 250.0
+pub const RISE_MS: f64 = 260.0
+
+@derive(Copy, Eq)
+pub enum RecTarget { None, Cancel, Accept }
+
+pub struct Capsule {
+    /// Milliseconds since dictation began, and where the clock stopped once it ended.
+    pub ms: f64 = 0.0
+    /// Milliseconds since the engine took over.
+    pub ripple: f64 = 0.0
+    /// Loudness from 0 to 1, already smoothed.
+    pub level: f64 = 0.0
+    /// The microphone is off and the engine is working.
+    pub thinking: bool = false
+    pub hover: RecTarget = .None
+    pub still: bool = false
+    /// A message to show in place of the capsule.
+    pub notice: str = ""
+}
+
+/// The capsule in logical pixels, relative to its surface.
+pub fn pill_rect() -> Rect {
+    Rect { x: (REC_W.to_f64() - PILL_W) * 0.5, y: REC_H.to_f64() - BELOW - PILL_H, w: PILL_W, h: PILL_H }
+}
+
+priv fn buttons() -> (Rect, Rect) {
+    let p = pill_rect()
+    let size = REC_EM * 2.18
+    let inset = 1.0 + REC_EM * 1.09
+    let y = p.cy() - size * 0.5
+    (Rect { x: p.x + inset, y, w: size, h: size }, Rect { x: p.right() - inset - size, y, w: size, h: size })
+}
+
+pub fn rec_target(x: f64, y: f64) -> RecTarget {
+    let (cancel, accept) = buttons()
+    if cancel.grow(6.0).has(x, y) { return .Cancel }
+    if accept.grow(6.0).has(x, y) { return .Accept }
+    .None
+}
+
+/// How far each bar reaches from the center, on the design's 136-unit scale.
+priv fn bar_reach(c: Capsule, j: u64) -> f64 {
+    let v = j.to_f64() / 32.0
+    let t = if c.still { 1.0 } else if c.thinking { c.ripple / 1000.0 } else { c.ms / 1000.0 }
+    if c.thinking { return if c.still { 5.0 } else { 5.0 + 7.0 * std.f64.pow(0.5 + 0.5 * std.f64.sin(9.0 * v - 7.0 * t), 3.0) } }
+    let wave = 0.3 + 0.7 * std.f64.abs(std.f64.sin(6.0 * v - 2.6 * t) + 0.5 * std.f64.sin(13.0 * v - 3.0 * t))
+    let shape = std.f64.pow(std.f64.max(0.0, std.f64.sin(3.141592653589793 * v)), 0.55)
+    let grain = 0.25 + 0.75 * std.f64.abs(std.f64.cos(35.0 * v - 5.0 * t) * std.f64.sin(j.to_f64() * 343.0 + t * 2.0))
+    5.0 + std.f64.min(53.0, 55.0 * wave * shape * grain) * c.level
+}
+
+pub fn clock_text(ms: f64) -> str {
+    let s = (ms / 1000.0).to_u64()
+    let r = s % 60
+    if r < 10 { "${s / 60}:0$r" } else { "${s / 60}:$r" }
+}
+
+/// Draws one frame. `shown` runs from 0 to 1 as the capsule fades in, `risen` as it moves up.
+pub fn draw_recorder(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, shown: f64, risen: f64) needs { Host } {
+    let w = std.f64.round(REC_W.to_f64() * scale).to_i64()
+    let h = std.f64.round(REC_H.to_f64() * scale).to_i64()
+    let drop = std.f64.round((1.0 - risen) * PILL_H * 0.3 * scale)
+    if q.notice.is_empty() {
+        if k.plate.w != w || k.plate.h != h { k.plate = draw_plate(w, h, scale) }
+        if drop == 0.0 {
+            c = Canvas { w, h, px: k.plate.px.clone(), clip: k.plate.clip }
+        } else {
+            c = Canvas.new(w, h)
+            c.draw(k.plate, 0, drop.to_i64())
+        }
+        draw_pill(mut k, mut c, q, scale, drop)
+    } else {
+        c = Canvas.new(w, h)
+        draw_notice(mut k, mut c, q.notice, scale, drop)
+    }
+    c.fade_all(shown)
+}
+
+priv fn draw_notice(mut k: Kit, mut c: Canvas, text: str, scale: f64, drop: f64) needs { Host } {
+    let e = REC_EM * scale
+    let t = Type { face: FACE_MONO, size: e }
+    let px = std.f64.max(1.0, std.f64.round(scale))
+    let line = k.fonts.fit(t, text, c.w.to_f64() - e * 2.4)
+    let w = k.fonts.width(t, line) + e * 2.0 + px * 2.0
+    let h = e * 2.8 + px * 2.0
+    let r = Rect { x: (c.w.to_f64() - w) * 0.5, y: c.h.to_f64() - (BELOW * scale) - h + drop, w, h }.snap()
+    c.fill(r, e * 0.45, 0x170c11ffu32)
+    c.border(r, e * 0.45, px, 0x69343affu32)
+    let _ = k.fonts.put(mut c, t, line, r.x + px + e, r.cy(), 0xe9d0d0ffu32)
+}
+
+priv fn scaled(r: Rect, scale: f64, drop: f64) -> Rect {
+    Rect { x: r.x * scale, y: r.y * scale + drop, w: r.w * scale, h: r.h * scale }
+}
+
+/// CSS `brightness(1.3)`.
+priv fn brighter(c: u32) -> u32 {
+    let out = c & 255u32
+    for s in [24u32, 16u32, 8u32] {
+        let v = ((c >> s) & 255u32) * 13u32 / 10u32
+        out |= (if v > 255u32 { 255u32 } else { v }) << s
+    }
+    out
+}
+
+priv fn draw_plate(w: i64, h: i64, scale: f64) -> Canvas {
+    let c = Canvas.new(w, h)
+    let e = REC_EM * scale
+    let px = std.f64.max(1.0, std.f64.round(scale))
+    let p = scaled(pill_rect(), scale, 0.0)
+    let radius = p.h * 0.5
+    c.shadow(Rect { y: p.y + e * 1.2, ..p }, radius, e * 3.3, 0x000000aau32)
+    c.shadow(p, radius, e * 2.4, 0xf6092930u32)
+    c.fill_gradient(p, radius, css_gradient(p.grow(-px), 173.0, 0x200b12ffu32, 0x0f090effu32, 0.55))
+    c.border(p, radius, px, 0xa92c3effu32)
+    c.inset_top(p.grow(-px), radius - px, px, 0xec798025u32)
+    c
+}
+
+priv fn draw_pill(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, drop: f64) needs { Host } {
+    let e = REC_EM * scale
+    let p = scaled(pill_rect(), scale, drop)
+    let (b0, b1) = buttons()
+    let cancel = scaled(b0, scale, drop)
+    let accept = scaled(b1, scale, drop)
+    let off = q.hover is .Cancel
+    let hot = q.hover is .Accept
+    c.disk(cancel.cx(), cancel.cy(), cancel.w * 0.5, if off { brighter(0x3b2027ffu32) } else { 0x3b2027ffu32 })
+    k.art.icon(mut c, .Cross, cancel.cx(), cancel.cy(), e * 1.35, e * 1.35, if off { brighter(0xdbc4cbffu32) } else { 0xdbc4cbffu32 })
+    let go = if q.thinking { 0x8c1a2affu32 } else if hot { brighter(0xff2946ffu32) } else { 0xff2946ffu32 }
+    c.disk(accept.cx(), accept.cy(), accept.w * 0.5, go)
+    k.art.icon(mut c, .Check, accept.cx(), accept.cy(), e * 1.35, e * 1.35, 0x13040affu32)
+
+    let unit = e * 10.0 / 400.0
+    let x0 = cancel.right() + e * 1.12
+    for j in 0..33 {
+        let x = x0 + (8.0 + j.to_f64() * 12.0) * unit
+        let reach = bar_reach(q, j) * unit
+        let half = 3.5 * unit
+        let r = Rect { x: x - half, y: p.cy() - reach - half, w: half * 2.0, h: (reach + half) * 2.0 }
+        c.fill(r, half, if j % 8 == 0 { 0xff8986ffu32 } else { 0xff2946ffu32 })
+    }
+
+    let t = Type { face: FACE_MONO, size: e * 1.04 }
+    let text = clock_text(q.ms)
+    let left = x0 + e * 11.12
+    let room = accept.x - e * 1.12 - left
+    let _ = k.fonts.put(mut c, t, text, left + (room - k.fonts.width(t, text)) * 0.5, p.cy(), 0xffe5e5ffu32)
+}
