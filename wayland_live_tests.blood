@@ -1,0 +1,251 @@
+/// Checks the Wayland client against a real compositor. Run `tools/headless_sway.sh blood test -k live`. Without that
+/// script every test here passes at once, so nothing ever opens on the desktop.
+namespace murmur
+
+priv bundle Live = { std.sys.Host, std.tasks.Tasks, ClipOs, WayOs, std.Unsafe }
+
+priv const POINTER_MANAGER: str = "zwlr_virtual_pointer_manager_v1"
+priv const SCREEN_W: u32 = 1280
+priv const SCREEN_H: u32 = 720
+priv const WINDOW_W: i32 = 1200
+priv const WINDOW_H: i32 = 640
+
+priv fn sway() -> Option<str> needs { std.sys.Env } { std.sys.Env.var("MURMUR_TEST_SWAY") }
+
+priv fn connect() -> Option<Wayland> needs { Live } {
+    let .Some(path) = sway() else { return .None }
+    let opened = Wayland.connect("", path)
+    match move opened {
+        .Some(w) => .Some(move w),
+        .None => {
+            assert false
+            .None
+        },
+    }
+}
+
+/// Collects events until one of `kind` arrives, or `ms` pass.
+priv fn wait_for(mut w: Wayland, kind: i32, ms: f64) -> Vec<[i32; 5]> needs { Live } {
+    let all: Vec<[i32; 5]> = []
+    let end = now_ms() + ms
+    while now_ms() < end {
+        let found = false
+        for e in w.pump(now_ms()) {
+            if e[0] == kind { found = true }
+            all.push(e)
+        }
+        if found { return all }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    all
+}
+
+priv fn listen(mut w: Wayland, ms: f64) -> Vec<[i32; 5]> needs { Live } { wait_for(mut w, -1, ms) }
+
+priv fn first(events: [[i32; 5]], kind: i32) -> Option<[i32; 5]> {
+    for e in events { if e[0] == kind { return .Some(e) } }
+    .None
+}
+
+/// Opens the window over most of the screen, shows one flat color, and waits for the frame callback. Sway floats it at the
+/// size Murmur asked for, because the size is fixed until it appears.
+priv fn show_window(mut w: Wayland, color: u32) needs { Live } {
+    assert w.win_open(WINDOW_W, WINDOW_H)
+    let events = wait_for(mut w, EV_WIN_CONFIGURE, 3000.0)
+    let size = first(events, EV_WIN_CONFIGURE) ?? [0, 0, 0, 0, 0]
+    assert size[1] > 0 && size[2] > 0
+    let px = Vec.filled<u32>(size[1].to_u64() * size[2].to_u64(), color)
+    assert w.present(SURF_WINDOW, px, size[1], size[2], size[1], size[2])
+    let shown = wait_for(mut w, EV_FRAME, 3000.0)
+    assert first(shown, EV_FRAME) == .Some([EV_FRAME, SURF_WINDOW, 0, 0, 0])
+    shown.append_move(listen(mut w, 100.0))
+    assert first(shown, EV_WIN_CONFIGURE) == .Some([EV_WIN_CONFIGURE, WINDOW_W, WINDOW_H, 1, 0])
+    draw_window(mut w, color)
+}
+
+priv fn draw_window(mut w: Wayland, color: u32) needs { Live } {
+    let px = Vec.filled<u32>(WINDOW_W.to_u64() * WINDOW_H.to_u64(), color)
+    assert w.present(SURF_WINDOW, px, WINDOW_W, WINDOW_H, WINDOW_W, WINDOW_H)
+    assert first(wait_for(mut w, EV_FRAME, 3000.0), EV_FRAME).is_some()
+}
+
+/// Reads one pixel off the compositor's own screenshot, as red, green, and blue.
+priv fn pixel(x: u32, y: u32) -> Vec<u8> needs { Live } {
+    let cmd = std.sys.argv_command(["grim", "-t", "ppm", "-g", "$x,$y 1x1", "-"])
+    cmd.stdout = .Capture
+    let shot = (try std.sys.run_bytes(cmd, 65536)).ok()
+    let .Some(got) = shot else { return [] }
+    let n = got.stdout.len()
+    if n < 3 { return [] }
+    got.stdout.view_of()[n - 3..].to_vec()
+}
+
+priv fn typed(events: [[i32; 5]]) -> str {
+    let out = ""
+    for e in events {
+        if e[0] != EV_TEXT { continue }
+        if std.text.Char.check(e[1].to_u32()) is .Some(c) { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// A second client with a virtual mouse, because headless sway has none.
+priv linear struct Mouse { sock: std.os.Fd }
+
+priv fn Mouse.open(path: str) -> Mouse needs { Live } fails { std.sys.IoError } {
+    let sock = std.sys.Unix.connect(path)?
+    let hello = event(1, 1, [2])
+    hello.push_bytes(event(1, 0, [3]))
+    std.sys.Net.send(sock, hello) ?? ()
+    let raw = std.bytes.Bytes.new()
+    let manager: Option<u32> = .None
+    let done = false
+    while !done {
+        if (std.sys.Net.recv_upto(sock, mut raw, 65536) ?? 0) == 0 { break }
+        for q in take_requests(mut raw) {
+            if q.id == 3 { done = true }
+            if q.id == 2 && q.opcode == 0 && bound_name(q) == POINTER_MANAGER { manager = .Some(wl_u32(q.data, 0)) }
+        }
+    }
+    let bind = WlMsg.new(2, 0u16)
+    bind.put_u32(manager ?? 0)
+    bind.put_str(POINTER_MANAGER)
+    bind.put_u32(1)
+    bind.put_u32(4)
+    std.sys.Net.send(sock, bind.finish()) ?? ()
+    send(sock, 4, 0, [0, 5])
+    Mouse { sock: move sock }
+}
+
+priv fn Mouse.move_to(m: Mouse, x: u32, y: u32) needs { Live } {
+    send(m.sock, 5, 1, [1, x, y, SCREEN_W, SCREEN_H])
+    send(m.sock, 5, 4, [])
+}
+
+priv fn Mouse.click(m: Mouse) needs { Live } {
+    for state: u32 in [1u32, 0u32] {
+        send(m.sock, 5, 2, [1, 0x110, state])
+        send(m.sock, 5, 4, [])
+    }
+}
+
+priv fn Mouse.close(move m: Mouse) needs { Live } {
+    let Mouse { sock } = move m
+    std.sys.Net.close(move sock) ?? ()
+}
+
+test "live: a window and the recorder reach the screen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(w) = connect() else { return }
+        show_window(mut w, 0xff2040c0)
+        for _ in 0..60 { draw_window(mut w, 0xff2040c0) }
+        assert pixel(100, 360) == [0x20, 0x40, 0xc0]
+        assert w.rec_open(200, 80)
+        w.rec_input(50, 20, 100, 40)
+        assert first(wait_for(mut w, EV_REC_CONFIGURE, 3000.0), EV_REC_CONFIGURE) == .Some([EV_REC_CONFIGURE, 200, 80, 0, 0])
+        assert w.present(SURF_RECORDER, Vec.filled<u32>(400 * 160, 0xff00ff00u32), 400, 160, 200, 80)
+        assert first(wait_for(mut w, EV_FRAME, 3000.0), EV_FRAME) == .Some([EV_FRAME, SURF_RECORDER, 0, 0, 0])
+        assert pixel(640, 660) == [0, 0xff, 0]
+        assert pixel(520, 660) == [0x20, 0x40, 0xc0]
+        w.rec_close()
+        w.win_close()
+        assert listen(mut w, 100.0).is_empty()
+        assert w.is_open()
+        assert w.rec_open(200, 80)
+        assert first(wait_for(mut w, EV_REC_CONFIGURE, 3000.0), EV_REC_CONFIGURE).is_some()
+        w.close()
+    }
+}
+
+test "live: clicks beside the recorder's input area reach the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(w) = connect() else { return }
+        let opened = (try Mouse.open(sway() ?? "")).ok()
+        if move opened is .Some(m) {
+            show_window(mut w, 0xff000000)
+            assert w.rec_open(200, 80)
+            w.rec_input(50, 20, 100, 40)
+            let _ = wait_for(mut w, EV_REC_CONFIGURE, 3000.0)
+            assert w.present(SURF_RECORDER, Vec.filled<u32>(200 * 80, 0xffffffffu32), 200, 80, 200, 80)
+            let _ = wait_for(mut w, EV_FRAME, 3000.0)
+            m.move_to(640, 665)
+            let over = wait_for(mut w, EV_MOTION, 3000.0)
+            assert first(over, EV_MOTION) == .Some([EV_MOTION, SURF_RECORDER, 100 * 64, 25 * 64, 0])
+            w.set_cursor(CUR_POINTER)
+            m.click()
+            let _ = wait_for(mut w, EV_BUTTON, 3000.0)
+            m.move_to(560, 665)
+            let beside = wait_for(mut w, EV_MOTION, 3000.0)
+            assert first(beside, EV_LEAVE) == .Some([EV_LEAVE, SURF_RECORDER, 0, 0, 0])
+            assert (first(beside, EV_MOTION) ?? [0, -1, 0, 0, 0])[1] == SURF_WINDOW
+            w.set_cursor(CUR_TEXT)
+            m.click()
+            let clicks = listen(mut w, 200.0)
+            assert (first(clicks, EV_BUTTON) ?? [0, -1, 0, 0, 0])[1] == SURF_WINDOW
+            w.win_move()
+            w.win_resize(8)
+            let _ = listen(mut w, 50.0)
+            assert w.is_open()
+            m.close()
+        }
+        w.close()
+    }
+}
+
+/// Types `text` through one connection and returns what another one's window reads.
+priv fn type_across(mut from: Wayland, mut to: Wayland, text: str) -> str needs { Live } {
+    let keys: Vec<u32> = []
+    for c: u32 in text.chars() { keys.push(c) }
+    assert from.type_start(keys)
+    let heard: Vec<[i32; 5]> = []
+    while from.type_step() {
+        let _ = from.pump(now_ms())
+        heard.append_move(listen(mut to, 3.0))
+    }
+    heard.append_move(listen(mut to, 100.0))
+    typed(heard)
+}
+
+test "live: typed text comes back character for character" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(w) = connect() else { return }
+        let .Some(hands) = connect() else {
+            w.close()
+            return
+        }
+        show_window(mut w, 0xff000000)
+        for text in ["The quick brown fox, 'jumps' over 13 lazy dogs! {[<|>]} ~`^", "naïve café Ünïcødé ß œ ñ € ¿qué? 日本語 ελληνικά 🎉"] {
+            assert type_across(mut hands, mut w, text) == text
+        }
+        let wide = ""
+        for cp: u32 in 0x400u32..0x4b0u32 { if std.text.Char.check(cp) is .Some(c) { std.text.push_char(mut wide, c) } }
+        assert type_across(mut hands, mut w, wide) == wide
+
+        assert hands.type_paste()
+        let heard: Vec<[i32; 5]> = []
+        while hands.type_step() { heard.append_move(listen(mut w, 3.0)) }
+        heard.append_move(listen(mut w, 100.0))
+        assert heard.contains([EV_KEY, 0xff63, 2, 0, 0])
+        assert typed(heard) == ""
+        hands.close()
+        w.close()
+    }
+}
+
+test "live: a held key repeats until it is let go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(w) = connect() else { return }
+        show_window(mut w, 0xff000000)
+        let heard = scope {
+            let hand = fork { (try std.sys.Process.run_status(std.sys.argv_command(["wtype", "-s", "200", "-P", "Left", "-s", "700", "-p", "Left"]))).is_ok() }
+            let got = listen(mut w, 1500.0)
+            assert std.tasks.Task.join_ok(move hand)
+            got
+        }
+        let lefts: u64 = 0
+        for e in heard { if e == [EV_KEY, 0xff51, 0, 0, 0] { lefts += 1 } }
+        assert lefts >= 8 && lefts <= 24
+        assert w.next_repeat_ms(now_ms()).is_none()
+        w.close()
+    }
+}

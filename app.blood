@@ -53,6 +53,7 @@ pub linear struct App {
     gpus: Vec<Gpu>
     reload_pending: bool
     active_device: str
+    way: Wayland
     clipboard: Option<Clipboard>
     tray: Option<Tray>
     fetcher: Option<FetchQueue>
@@ -84,7 +85,7 @@ pub linear struct App {
     copied_until: f64
 }
 
-pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, Host, ClipOs, std.Unsafe }
+pub bundle Platform = { std.sys.Host, std.os.Libc, std.tasks.Tasks, http.Client, Host, ClipOs, WayOs, std.Unsafe }
 
 pub fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
 
@@ -92,8 +93,23 @@ priv fn debug(msg: str) needs { std.sys.Env, std.sys.Stdio } {
     if std.sys.Env.var("MURMUR_DEBUG").is_some() { log(msg) }
 }
 
-pub fn App.start(move paths: Paths) -> App needs { Platform } fails { FontError, image.Error } {
-    let art = Art.load()?
+pub fn App.start(move paths: Paths, move way: Wayland) -> App needs { Platform } fails { FontError, image.Error } {
+    let art_res = try Art.load()
+    let art = match move art_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            way.close()
+            fail err
+        },
+    }
+    let fonts_res = try Fonts.new()
+    let fonts = match move fonts_res {
+        .Ok(v) => v,
+        .Err(err) => {
+            way.close()
+            fail err
+        },
+    }
     let settings = load_settings(paths)
     if !can_run(model_by_id(settings.model)) {
         log("${settings.model} needs whisper.cpp 1.9.6, using ${models()[0].name}")
@@ -107,7 +123,7 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { FontError,
         settings: move settings,
         history: move history,
         quit: false,
-        kit: Kit { fonts: Fonts.new()?, art: move art },
+        kit: Kit { fonts: move fonts, art: move art },
         still: false,
         phase: .Idle,
         held: false,
@@ -124,6 +140,7 @@ pub fn App.start(move paths: Paths) -> App needs { Platform } fails { FontError,
         gpus: [],
         reload_pending: false,
         active_device: "",
+        way: move way,
         clipboard: Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? ""),
         tray: .None,
         fetcher: .None,
@@ -268,13 +285,23 @@ pub fn App.set_fetcher(mut a: App, move queue: FetchQueue) {
     if move old is .Some(q) { q.close() }
 }
 
+pub fn App.way_fd(a: App) -> i32 { a.way.fd() }
+pub fn App.way_is_open(a: App) -> bool { a.way.is_open() }
+pub fn App.way_has_writes(a: App) -> bool { a.way.has_pending_writes() }
+pub fn App.register_shortcuts(mut a: App) -> bool needs { Platform } { a.way.shortcuts_register() }
+
+pub fn App.pump_way(mut a: App, now: f64) needs { Platform } {
+    for e in a.way.pump(now) { a.on_event(e) }
+}
+
 /// Releases everything and puts Hyprland back as it was.
 pub fn App.finish(move a: App) needs { Platform } {
     if a.phase is .Listening | .Ending { Host.audio_stop() }
     Host.speech_cancel()
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, unbind_lua()) }
-    Host.type_stop()
-    let App { clipboard, tray, fetch, fetcher, .. } = move a
+    a.way.type_stop()
+    let App { way, clipboard, tray, fetch, fetcher, .. } = move a
+    way.close()
     if move clipboard is .Some(c) { c.close() }
     if move tray is .Some(t) { t.close() }
     if move fetch is .Some(f) { f.stop() }
@@ -445,7 +472,7 @@ pub fn App.cancel(mut a: App) needs { Platform } {
     debug("cancelled")
     if a.phase is .Listening | .Ending { Host.audio_stop() }
     Host.speech_cancel()
-    Host.type_stop()
+    a.way.type_stop()
     a.job = next_job(a.job)
     a.settle()
     a.leave_capsule()
@@ -560,11 +587,11 @@ pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32, gpu: i32) needs {
     a.said = text.clone()
     a.phase = .Typing
     // Pasting lands in one go, and leaves the text on the clipboard to paste again elsewhere.
-    a.pasting = a.copy_text("$text ") && Host.type_paste() == 1
+    a.pasting = a.copy_text("$text ") && a.way.type_paste()
     if a.pasting { return }
     let keys: Vec<u32> = []
     for c: u32 in "$text ".chars() { keys.push(c) }
-    if Host.type_start(keys) != 1 {
+    if !a.way.type_start(keys) {
         log("this desktop has no virtual keyboard")
         a.offer_copy(text)
     }
@@ -572,7 +599,7 @@ pub fn App.on_speech(mut a: App, code: i32, ms: i32, job: i32, gpu: i32) needs {
 
 /// Moves the text along, and finishes the dictation once the app has all of it.
 priv fn App.step_typing(mut a: App) needs { Platform } {
-    if Host.type_step() == 1 { return }
+    if a.way.type_step() { return }
     let how = if a.pasting { "pasted" } else { "typed" }
     log("$how ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
     a.settle()
@@ -610,12 +637,12 @@ priv fn App.show_capsule(mut a: App) needs { Platform } {
     if a.rec_open && a.rec_leaving.is_some() { a.rec_shown = now }
     a.rec_leaving = .None
     if a.rec_open { return }
-    if Host.rec_open(REC_W, REC_H) != 1 {
+    if !a.way.rec_open(REC_W, REC_H) {
         log("cannot show the recorder")
         return
     }
     let p = pill_rect()
-    Host.rec_input(p.x.to_i64().to_i32(), p.y.to_i64().to_i32(), p.w.to_i64().to_i32(), p.h.to_i64().to_i32())
+    a.way.rec_input(p.x.to_i64().to_i32(), p.y.to_i64().to_i32(), p.w.to_i64().to_i32(), p.h.to_i64().to_i32())
     a.rec_open = true
     a.rec_ready = false
     a.rec_shown = now
@@ -634,7 +661,7 @@ priv fn App.leave_capsule(mut a: App) needs { Platform } {
 }
 
 priv fn App.close_capsule(mut a: App) needs { Platform } {
-    Host.rec_close()
+    a.way.rec_close()
     a.rec_open = false
     a.rec_leaving = .None
     a.notice_until = 0.0
@@ -662,7 +689,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
     let risen = if a.still { 1.0 } else if leaving { 1.0 - rise } else { rise }
     draw_recorder(mut a.kit, mut a.rec_canvas, a.capsule, a.rec_scale, shown, risen)
     let c = a.rec_canvas.w.to_i32()
-    if Host.present(SURF_RECORDER, a.rec_canvas.px, c, a.rec_canvas.h.to_i32(), REC_W, REC_H) == 1 {
+    if a.way.present(SURF_RECORDER, a.rec_canvas.px, c, a.rec_canvas.h.to_i32(), REC_W, REC_H) {
         a.rec_ready = false
         a.rec_drawn = now
     }
@@ -680,7 +707,7 @@ pub fn App.show_window(mut a: App) needs { Platform } {
     a.win.menu = .None
     a.win.hover = .None
     a.win.focus = .None
-    if Host.win_open(a.win.w.to_i64().to_i32(), a.win.h.to_i64().to_i32()) != 1 {
+    if !a.way.win_open(a.win.w.to_i64().to_i32(), a.win.h.to_i64().to_i32()) {
         log("cannot open the window")
         return
     }
@@ -700,7 +727,7 @@ pub fn App.hide_window(mut a: App) needs { Platform } {
 }
 
 priv fn App.drop_window(mut a: App) needs { Platform } {
-    Host.win_close()
+    a.way.win_close()
     debug("window closed")
     a.win_open = false
     a.win_focused = false
@@ -780,8 +807,8 @@ priv fn App.draw_window(mut a: App, now: f64) needs { Platform } {
     }
     let lw = a.win.w.to_i64().to_i32()
     let lh = a.win.h.to_i64().to_i32()
-    let ok = if moved { Host.present(SURF_WINDOW, a.win_moved.px, w.to_i32(), h.to_i32(), lw, lh) } else { Host.present(SURF_WINDOW, a.win_canvas.px, w.to_i32(), h.to_i32(), lw, lh) }
-    if ok == 1 { a.win_ready = false } else { a.win_dirty = true }
+    let ok = if moved { a.way.present(SURF_WINDOW, a.win_moved.px, w.to_i32(), h.to_i32(), lw, lh) } else { a.way.present(SURF_WINDOW, a.win_canvas.px, w.to_i32(), h.to_i32(), lw, lh) }
+    if ok { a.win_ready = false } else { a.win_dirty = true }
 }
 
 /// Runs a control in the window.
@@ -900,7 +927,7 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
     if surface == SURF_RECORDER {
         let t = if a.capsule.notice.is_empty() { rec_target(x, y) } else { RecTarget.None }
         a.capsule.hover = t
-        Host.set_cursor(if t is .None { CUR_DEFAULT } else { CUR_POINTER })
+        a.way.set_cursor(if t is .None { CUR_DEFAULT } else { CUR_POINTER })
         return
     }
     let edge = a.edge_at(x, y)
@@ -910,7 +937,7 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
         a.win.inside = true
         a.win_dirty = true
     }
-    Host.set_cursor(match edge {
+    a.way.set_cursor(match edge {
         1 | 2 => CUR_NS,
         4 | 8 => CUR_EW,
         5 | 10 => CUR_NWSE,
@@ -946,10 +973,10 @@ pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) ne
         a.win.down = t
         let edge = a.edge_at(x, y)
         if edge != 0 {
-            Host.win_resize(edge)
+            a.way.win_resize(edge)
         } else if t is .Drag {
             a.win.menu = .None
-            Host.win_move()
+            a.way.win_move()
         }
         return
     }
@@ -1180,6 +1207,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     }
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
+    if a.way.next_repeat_ms(now) is .Some(ms) { sooner = std.f64.min(sooner, ms) }
     if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait

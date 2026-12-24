@@ -33,11 +33,3 @@ void mm_push(int32_t kind, int32_t a, int32_t b, int32_t c, int32_t d);
 void mm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void mm_debug(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void mm_cstr(char *dst, size_t cap, const uint8_t *src, size_t len);
-
-int mm_way_fd(void);
-bool mm_way_prepare(void); // false without a connection
-void mm_way_finish(bool readable);
-int mm_way_repeat_fd(void);
-void mm_way_repeat(void);
-void mm_way_flush(void);
-struct zwp_virtual_keyboard_v1 *mm_way_keyboard(void); // NULL when the compositor has none

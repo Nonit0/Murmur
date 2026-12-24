@@ -1,0 +1,640 @@
+/// Drives the Wayland client against a compositor made of a socket pair.
+namespace murmur
+
+priv bundle WayTest = { std.sys.Host, std.tasks.Tasks, ClipOs, WayOs, std.Unsafe }
+
+priv const KEYMAP: str = """
+xkb_keymap {
+xkb_keycodes "test" {
+    minimum = 8;
+    maximum = 255;
+    <ESC> = 9; <AE01> = 10; <BKSP> = 22; <TAB> = 23; <AD03> = 26; <RTRN> = 36; <AC01> = 38; <LFSH> = 50;
+    <AB04> = 55; <CAPS> = 66; <NMLK> = 77; <KP7> = 79; <RALT> = 108; <LEFT> = 113; <DELE> = 119;
+    alias <DEL2> = <DELE>;
+};
+xkb_types "test" {
+    virtual_modifiers NumLock,LevelThree,Unbound;
+    type "ONE_LEVEL" { modifiers = none; level_name[1] = "Any"; };
+    type "TWO_LEVEL" { modifiers = Shift; map[Shift] = 2; };
+    type "ALPHABETIC" { modifiers = Shift+Lock; map[Shift] = 2; map[Lock] = 2; };
+    type "KEYPAD" { modifiers = Shift+NumLock; map[NumLock] = 2; map[Unbound] = 1; };
+    type "FOUR_LEVEL_SEMIALPHABETIC" {
+        modifiers = Shift+Lock+LevelThree;
+        map[Shift] = 2; map[Lock] = 2; map[LevelThree] = Level3; map[Shift+LevelThree] = Level4;
+        map[Lock+LevelThree] = 3;
+        preserve[Lock+LevelThree] = Lock;
+    };
+};
+xkb_compatibility "test" {
+    virtual_modifiers NumLock,LevelThree,Unbound;
+    interpret.useModMapMods = AnyLevel;
+    interpret.repeat = False;
+    interpret Num_Lock+AnyOf(all) { virtualModifier = NumLock; action = LockMods(modifiers=NumLock); };
+    interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier = LevelThree; useModMapMods = level1; };
+    interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods,clearLocks); };
+};
+xkb_symbols "test" {
+    name[1] = "Test";
+    key <ESC> { [ Escape ] };
+    key <AE01> { [ 1, exclam ] };
+    key <BKSP> { [ BackSpace, BackSpace ] };
+    key <TAB> { [ Tab, ISO_Left_Tab ] };
+    key <AD03> { type = "FOUR_LEVEL_SEMIALPHABETIC", symbols[1] = [ e, E, eacute, U20AC ] };
+    key <RTRN> { [ Return ] };
+    key <AC01> { [ a, A ], [ Cyrillic_ef, Cyrillic_EF ] };
+    key <LFSH> { [ Shift_L ] };
+    key <AB04> { [ v, V ] };
+    key <CAPS> { [ Caps_Lock ] };
+    key <NMLK> { [ Num_Lock ] };
+    key <KP7> { [ KP_Home, KP_7 ] };
+    key <RALT> { [ ISO_Level3_Shift ] };
+    key <LEFT> { repeat = No, [ Left ] };
+    key <DEL2> { [ Delete ] };
+    modifier_map Shift { <LFSH> };
+    modifier_map Lock { <CAPS> };
+    modifier_map Mod2 { <NMLK> };
+    modifier_map Mod5 { <RALT> };
+};
+};
+"""
+
+priv const SHIFT: u32 = 1
+priv const LOCK: u32 = 2
+priv const CTRL: u32 = 4
+priv const MOD2: u32 = 16
+priv const MOD5: u32 = 128
+
+@derive(Eq)
+priv struct Request {
+    id: u32
+    opcode: u32
+    data: Vec<u8>
+}
+
+priv struct Offer {
+    iface: str
+    version: u32
+}
+
+priv const NO_FD: i32 = -1
+
+priv fn offers() -> Vec<Offer> {
+    [
+        Offer { iface: "wl_compositor", version: 6 },
+        Offer { iface: "wl_shm", version: 2 },
+        Offer { iface: "wl_output", version: 4 },
+        Offer { iface: "wl_seat", version: 9 },
+        Offer { iface: "xdg_wm_base", version: 7 },
+        Offer { iface: "zwlr_layer_shell_v1", version: 5 },
+        Offer { iface: "wp_viewporter", version: 1 },
+        Offer { iface: "wp_fractional_scale_manager_v1", version: 1 },
+        Offer { iface: "wp_cursor_shape_manager_v1", version: 2 },
+        Offer { iface: "zwp_virtual_keyboard_manager_v1", version: 1 },
+        Offer { iface: "hyprland_global_shortcuts_manager_v1", version: 1 },
+    ]
+}
+
+/// Splits whole requests off the front of `raw`.
+priv fn take_requests(mut raw: std.bytes.Bytes) -> Vec<Request> {
+    let out: Vec<Request> = []
+    let at: u64 = 0
+    while at + 8 <= raw.len() {
+        let word = wl_u32(raw, at + 4)
+        let size = (word >> 16).to_u64()
+        if at + size > raw.len() { break }
+        out.push(Request { id: wl_u32(raw, at), opcode: word & 0xffff, data: raw.view_range(at + 8, at + size).to_vec() })
+        at += size
+    }
+    raw.consume(at)
+    out
+}
+
+priv fn requests(peer: std.os.Fd) -> Vec<Request> needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.new()
+    while (std.sys.Net.readable(peer) ?? 0) > 0 { if (std.sys.Net.recv_upto(peer, mut raw, 65536) ?? 0) == 0 { break } }
+    take_requests(mut raw)
+}
+
+priv fn event(id: u32, opcode: u32, args: [u32]) -> Vec<u8> {
+    let m = WlMsg.new(id, opcode.to_u16())
+    for a in args { m.put_u32(a) }
+    m.finish()
+}
+
+priv fn send(peer: std.os.Fd, id: u32, opcode: u32, args: [u32]) needs { std.sys.Net } {
+    std.sys.Net.send(peer, event(id, opcode, args)) ?? ()
+}
+
+/// Answers the client's two round trips, and offers the globals and input devices in between.
+priv fn answer_handshake(peer: std.os.Fd) -> Vec<Request> needs { std.sys.Net } {
+    let seen: Vec<Request> = []
+    let raw = std.bytes.Bytes.new()
+    let syncs: u64 = 0
+    while syncs < 2 {
+        if (std.sys.Net.recv_upto(peer, mut raw, 65536) ?? 0) == 0 { break }
+        for q in move take_requests(mut raw) {
+            if q.id == 1 && q.opcode == 1 {
+                let all = offers()
+                for i in 0..all.len() {
+                    let m = WlMsg.new(2, 0u16)
+                    m.put_u32(i.to_u32() + 40)
+                    m.put_str(all[i].iface)
+                    m.put_u32(all[i].version)
+                    std.sys.Net.send(peer, m.finish()) ?? ()
+                }
+            } else if q.id == 1 && q.opcode == 0 {
+                let id = wl_u32(q.data, 0)
+                syncs += 1
+                send(peer, id, 0, [7])
+                send(peer, 1, 1, [id])
+            } else if q.id == 2 && bound_name(q) == "wl_seat" {
+                send(peer, wl_u32(q.data, q.data.len() - 4), 0, [3])
+            }
+            seen.push(move q)
+        }
+    }
+    seen
+}
+
+priv fn bound_name(q: Request) -> str {
+    let at: u64 = 4
+    wl_str(q.data, mut at) ?? ""
+}
+
+/// The ID and version the client bound for `iface`.
+priv fn bound(seen: [Request], iface: str) -> (u32, u32) {
+    for q in seen {
+        if q.id == 2 && bound_name(q) == iface { return (wl_u32(q.data, q.data.len() - 4), wl_u32(q.data, q.data.len() - 8)) }
+    }
+    (0, 0)
+}
+
+/// The ID an earlier request created, from the argument at `index`.
+priv fn made_by(seen: [Request], id: u32, opcode: u32, index: u64) -> u32 {
+    for q in seen { if q.id == id && q.opcode == opcode { return wl_u32(q.data, index * 4) } }
+    0
+}
+
+priv fn count(seen: [Request], id: u32, opcode: u32) -> u64 {
+    let n: u64 = 0
+    for q in seen { if q.id == id && q.opcode == opcode { n += 1 } }
+    n
+}
+
+priv fn has(seen: [Request], id: u32, opcode: u32, args: [u32]) -> bool {
+    let want = std.bytes.Bytes.new()
+    for a in args { want.push_u32_le(a) }
+    for q in seen { if q.id == id && q.opcode == opcode && std.bytes.cmp(q.data, want) == .Equal { return true } }
+    false
+}
+
+/// Hands the client a file descriptor along with an event.
+priv fn send_fd(peer: std.os.Fd, data: [u8], fd: i32) needs { ClipOs, std.Unsafe } {
+    let io = ClipOs.malloc(16384)
+    let cmsg = ClipOs.malloc(256)
+    let iov = ClipOs.malloc(16)
+    let _ = wl_send_raw(peer.borrow().raw_fd(), io, cmsg, iov, data, fd)
+    ClipOs.free(io)
+    ClipOs.free(cmsg)
+    ClipOs.free(iov)
+}
+
+priv fn send_keymap(peer: std.os.Fd, keyboard: u32, text: str) needs { ClipOs, WayOs, std.Unsafe } {
+    let fd = WayOs.memfd_create(c"murmur-test", 1) ?? NO_FD
+    let raw = std.bytes.of_str(text)
+    raw.push(0u8)
+    let _ = ClipOs.write_fd(fd, raw) ?? 0
+    send_fd(peer, event(keyboard, 0, [1, raw.len().to_u32()]), fd)
+    let _ = ClipOs.close_fd(fd)
+}
+
+priv linear struct Stage {
+    w: Wayland
+    peer: std.os.Fd
+    seen: Vec<Request>
+}
+
+priv fn Stage.open() -> Option<Stage> needs { WayTest } fails { std.sys.IoError } {
+    let (ours, peer) = std.sys.Unix.pair()?
+    let seen: Vec<Request> = []
+    let opened = scope {
+        let server = fork { answer_handshake(peer) }
+        let w = Wayland.connect_fd(move ours)
+        seen = std.tasks.Task.join_ok(move server)
+        w
+    }
+    match move opened {
+        .Some(w) => {
+            let s = Stage { w: move w, peer: move peer, seen: move seen }
+            s.watch()
+            .Some(move s)
+        },
+        .None => {
+            std.sys.Net.close(move peer)?
+            .None
+        },
+    }
+}
+
+priv fn Stage.close(move s: Stage) needs { WayTest } {
+    let Stage { w, peer, .. } = move s
+    w.close()
+    std.sys.Net.close(move peer) ?? ()
+}
+
+/// Adds what the client has sent since to the record.
+priv fn Stage.watch(mut s: Stage) needs { WayTest } { for q in move requests(s.peer) { s.seen.push(move q) } }
+
+priv fn Stage.id_of(s: Stage, iface: str) -> u32 { bound(s.seen, iface).0 }
+
+priv fn Stage.keyboard(s: Stage) -> u32 { made_by(s.seen, s.id_of("wl_seat"), 1, 0) }
+priv fn Stage.pointer(s: Stage) -> u32 { made_by(s.seen, s.id_of("wl_seat"), 0, 0) }
+
+/// Opens the window and configures it. Returns its wl_surface.
+priv fn Stage.window(mut s: Stage) -> u32 needs { WayTest } {
+    assert s.w.win_open(4, 2)
+    s.watch()
+    let surface = made_by(s.seen, s.id_of("wl_compositor"), 0, 0)
+    let xdg = made_by(s.seen, s.id_of("xdg_wm_base"), 2, 0)
+    let toplevel = made_by(s.seen, xdg, 1, 0)
+    send(s.peer, toplevel, 0, [4, 2, 4, 4])
+    send(s.peer, xdg, 0, [77])
+    assert s.w.pump(0.0) == [[EV_WIN_CONFIGURE, 4, 2, 1, 0]]
+    s.watch()
+    assert has(s.seen, xdg, 4, [77])
+    surface
+}
+
+test "the handshake binds each global at a version Murmur speaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let opened = Stage.open()?
+        assert opened.is_some()
+        let .Some(s) = move opened else { return }
+        s.watch()
+        assert bound(s.seen, "wl_compositor").1 == 4
+        assert bound(s.seen, "wl_shm").1 == 1
+        assert bound(s.seen, "wl_seat").1 == 7
+        assert bound(s.seen, "xdg_wm_base").1 == 5
+        assert bound(s.seen, "zwlr_layer_shell_v1").1 == 4
+        assert bound(s.seen, "wp_cursor_shape_manager_v1").1 == 1
+        assert bound(s.seen, "wl_output").0 == 0
+        assert s.keyboard() != 0
+        assert s.pointer() != 0
+        assert has(s.seen, s.id_of("wp_cursor_shape_manager_v1"), 1, [made_by(s.seen, s.id_of("wp_cursor_shape_manager_v1"), 1, 0), s.pointer()])
+        send(s.peer, s.id_of("xdg_wm_base"), 0, [31])
+        assert s.w.pump(0.0).is_empty()
+        s.watch()
+        assert has(s.seen, s.id_of("xdg_wm_base"), 3, [31])
+        s.close()
+    }
+}
+
+test "a window draws into three buffers and waits for one to come back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        let px: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8]
+        assert !s.w.present(SURF_WINDOW, px, 4, 2, 4, 2)
+        let surface = s.window()
+        assert !s.w.present(SURF_WINDOW, px, 4, 3, 4, 3)
+        assert s.w.present(SURF_WINDOW, px, 4, 2, 4, 2)
+        assert s.w.present(SURF_WINDOW, px, 4, 2, 4, 2)
+        assert s.w.present(SURF_WINDOW, px, 4, 2, 4, 2)
+        assert !s.w.present(SURF_WINDOW, px, 4, 2, 4, 2)
+        s.watch()
+        assert count(s.seen, surface, 6) == 4
+        assert count(s.seen, surface, 3) == 1
+        assert count(s.seen, s.id_of("wl_shm"), 0) == 3
+        let frame = made_by(s.seen, surface, 3, 0)
+        send(s.peer, frame, 0, [1000])
+        send(s.peer, 1, 1, [frame])
+        send(s.peer, made_by(s.seen, surface, 1, 0), 0, [])
+        assert s.w.pump(0.0) == [[EV_FRAME, SURF_WINDOW, 0, 0, 0]]
+        assert s.w.present(SURF_WINDOW, px, 4, 2, 4, 2)
+        s.watch()
+        assert count(s.seen, s.id_of("wl_shm"), 0) == 3
+        assert count(s.seen, surface, 3) == 2
+        s.w.win_close()
+        assert !s.w.present(SURF_WINDOW, px, 4, 2, 4, 2)
+        s.watch()
+        assert count(s.seen, surface, 0) == 1
+        s.close()
+    }
+}
+
+test "the recorder sits at the bottom, takes no keys, and limits its clicks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        assert s.w.rec_open(200, 80)
+        s.w.rec_input(10, 20, 30, 40)
+        s.watch()
+        let shell = s.id_of("zwlr_layer_shell_v1")
+        let layer = made_by(s.seen, shell, 0, 0)
+        let surface = made_by(s.seen, shell, 0, 1)
+        assert made_by(s.seen, shell, 0, 2) == 0
+        assert made_by(s.seen, shell, 0, 3) == 3
+        assert has(s.seen, layer, 0, [200, 80])
+        assert has(s.seen, layer, 1, [2])
+        assert has(s.seen, layer, 2, [0])
+        assert has(s.seen, layer, 4, [0])
+        let touch = made_by(s.seen, s.id_of("wl_compositor"), 1, 0)
+        assert has(s.seen, touch, 1, [10, 20, 30, 40])
+        assert has(s.seen, surface, 5, [touch])
+        send(s.peer, layer, 0, [5, 200, 80])
+        send(s.peer, made_by(s.seen, s.id_of("wp_fractional_scale_manager_v1"), 1, 0), 0, [180])
+        assert s.w.pump(0.0) == [[EV_REC_CONFIGURE, 200, 80, 0, 0], [EV_SCALE, SURF_RECORDER, 180, 0, 0]]
+        s.watch()
+        assert has(s.seen, layer, 6, [5])
+        send(s.peer, layer, 1, [])
+        assert s.w.pump(0.0).is_empty()
+        s.watch()
+        assert count(s.seen, layer, 7) == 1
+        s.close()
+    }
+}
+
+test "the pointer reports positions in 64ths and sets its shape" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        let surface = s.window()
+        let p = s.pointer()
+        send(s.peer, p, 0, [9, surface, 2560, 5120])
+        send(s.peer, p, 2, [1, 0xffffff00, 256])
+        send(s.peer, p, 3, [50, 1, 0x110, 1])
+        send(s.peer, p, 3, [51, 1, 0x111, 1])
+        send(s.peer, p, 3, [52, 1, 0x110, 0])
+        send(s.peer, p, 4, [1, 0, 3840])
+        send(s.peer, p, 4, [1, 1, 3840])
+        send(s.peer, p, 1, [53, surface])
+        let want: Vec<[i32; 5]> = [
+            [EV_MOTION, 0, 640, 1280, 0],
+            [EV_MOTION, 0, -64, 64, 0],
+            [EV_BUTTON, 0, 1, -64, 64],
+            [EV_BUTTON, 0, 0, -64, 64],
+            [EV_AXIS, 0, 960, 0, 0],
+            [EV_LEAVE, 0, 0, 0, 0],
+        ]
+        assert s.w.pump(0.0) == want
+        s.w.set_cursor(CUR_TEXT)
+        s.w.win_move()
+        s.w.win_resize(10)
+        s.watch()
+        let shapes = made_by(s.seen, s.id_of("wp_cursor_shape_manager_v1"), 1, 0)
+        assert has(s.seen, shapes, 1, [9, 1])
+        assert has(s.seen, shapes, 1, [9, 9])
+        let toplevel = made_by(s.seen, made_by(s.seen, s.id_of("xdg_wm_base"), 2, 0), 1, 0)
+        assert has(s.seen, toplevel, 5, [s.id_of("wl_seat"), 50])
+        assert has(s.seen, toplevel, 6, [s.id_of("wl_seat"), 50, 10])
+        s.close()
+    }
+}
+
+test "keys arrive as keysyms and text, and a held key repeats on time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        let k = s.keyboard()
+        send_keymap(s.peer, k, KEYMAP)
+        send(s.peer, k, 5, [25, 200])
+        send(s.peer, k, 3, [1, 1, 30, 1])
+        assert s.w.pump(1000.0) == [[EV_KEY, 0x61, 0, 0, 0], [EV_TEXT, 0x61, 0, 0, 0]]
+        assert s.w.next_repeat_ms(1000.0) == .Some(200.0)
+        assert s.w.next_repeat_ms(1300.0) == .Some(0.0)
+        assert s.w.pump(1199.0).is_empty()
+        assert s.w.pump(1200.0).len() == 2
+        assert s.w.next_repeat_ms(1200.0) == .Some(40.0)
+        assert s.w.pump(1330.0).len() == 2
+        assert s.w.next_repeat_ms(1330.0) == .Some(30.0)
+        send(s.peer, k, 3, [2, 2, 30, 0])
+        assert s.w.pump(1335.0).is_empty()
+        assert s.w.next_repeat_ms(1335.0) == .None
+
+        send(s.peer, k, 4, [3, SHIFT, 0, 0, 0])
+        send(s.peer, k, 3, [3, 3, 2, 1])
+        send(s.peer, k, 4, [4, CTRL, 0, 0, 0])
+        send(s.peer, k, 3, [4, 4, 47, 1])
+        assert s.w.pump(1400.0) == [[EV_KEY, 0x21, 2, 0, 0], [EV_TEXT, 0x21, 0, 0, 0], [EV_KEY, 0x76, 1, 0, 0]]
+        send(s.peer, k, 2, [5, 0])
+        assert s.w.pump(5000.0).is_empty()
+        send(s.peer, k, 3, [6, 6, 42, 1])
+        assert s.w.pump(5001.0).len() == 1
+        assert s.w.next_repeat_ms(5001.0) == .None
+        s.close()
+    }
+}
+
+test "a keyboard that leaves and returns gets a new object" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        let k = s.keyboard()
+        let seat = s.id_of("wl_seat")
+        send(s.peer, seat, 0, [1])
+        send_keymap(s.peer, k, KEYMAP)
+        send(s.peer, 1, 1, [k])
+        send(s.peer, seat, 0, [3])
+        assert s.w.pump(0.0).is_empty()
+        let later = requests(s.peer)
+        assert has(later, k, 0, [])
+        assert count(later, seat, 1) == 1
+        let again = made_by(later, seat, 1, 0)
+        send_keymap(s.peer, again, KEYMAP)
+        send(s.peer, again, 3, [1, 1, 1, 1])
+        assert s.w.pump(0.0) == [[EV_KEY, 0xff1b, 0, 0, 0]]
+        s.close()
+    }
+}
+
+test "Hyprland shortcuts register under murmur and report press and release" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        assert s.w.shortcuts_register()
+        s.watch()
+        let ids: Vec<u32> = []
+        for q in s.seen {
+            if q.id != s.id_of("hyprland_global_shortcuts_manager_v1") { continue }
+            let at: u64 = 4
+            let name = wl_str(q.data, mut at) ?? ""
+            assert name == if ids.is_empty() { "dictate" } else { "cancel" }
+            assert (wl_str(q.data, mut at) ?? "") == "murmur"
+            ids.push(wl_u32(q.data, 0))
+        }
+        assert ids.len() == 2
+        send(s.peer, ids[0], 0, [0, 0, 0])
+        send(s.peer, ids[0], 1, [0, 0, 0])
+        send(s.peer, ids[1], 0, [0, 0, 0])
+        assert s.w.pump(0.0) == [[EV_SHORTCUT, 0, 1, 0, 0], [EV_SHORTCUT, 0, 0, 0, 0], [EV_SHORTCUT, 1, 1, 0, 0]]
+        s.close()
+    }
+}
+
+test "a paste presses Shift and Insert, then lets the keyboard go" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        assert s.w.type_paste()
+        let steps: u64 = 0
+        while s.w.type_step() { steps += 1 }
+        assert steps == 25
+        s.watch()
+        let keyboard = made_by(s.seen, s.id_of("zwp_virtual_keyboard_manager_v1"), 0, 1)
+        let order: Vec<u32> = []
+        for q in s.seen { if q.id == keyboard { order.push(q.opcode) } }
+        assert order == [0, 1, 2, 1, 1, 1, 2, 3]
+        assert !s.w.type_step()
+        s.close()
+    }
+}
+
+test "a socket that fills up keeps every byte and descriptor in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        let text: Vec<u32> = Vec.filled<u32>(4, 0x61u32)
+        let rounds: u32 = 0
+        while !s.w.has_pending_writes() && rounds < 100000 {
+            assert s.w.type_start(text)
+            rounds += 1
+        }
+        for _ in 0..60 { assert s.w.type_start(text) }
+        assert s.w.has_pending_writes()
+        let raw = std.bytes.Bytes.new()
+        while s.w.has_pending_writes() {
+            let _ = std.sys.Net.recv_upto(s.peer, mut raw, 65536) ?? 0
+            assert s.w.pump(0.0).is_empty()
+        }
+        while (std.sys.Net.readable(s.peer) ?? 0) > 0 { let _ = std.sys.Net.recv_upto(s.peer, mut raw, 65536) ?? 0 }
+        let manager = s.id_of("zwp_virtual_keyboard_manager_v1")
+        let all = take_requests(mut raw)
+        assert raw.is_empty()
+        assert count(all, manager, 0) == rounds.to_u64() + 60
+        s.close()
+    }
+}
+
+test "a lost compositor quits the app once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        let _ = s.window()
+        let m = WlMsg.new(1, 0u16)
+        m.put_u32(3)
+        m.put_u32(1)
+        m.put_str("bad buffer")
+        std.sys.Net.send(s.peer, m.finish()) ?? ()
+        assert s.w.pump(0.0) == [[EV_QUIT, 0, 0, 0, 0]]
+        assert s.w.pump(1.0).is_empty()
+        assert !s.w.is_open()
+        assert !s.w.has_pending_writes()
+        assert !s.w.present(SURF_WINDOW, [1, 2, 3, 4, 5, 6, 7, 8], 4, 2, 4, 2)
+        assert !s.w.rec_open(10, 10)
+        assert !s.w.type_paste()
+        assert !s.w.shortcuts_register()
+        s.close()
+
+        let .Some(t) = Stage.open()? else { return }
+        let Stage { w, peer, .. } = move t
+        std.sys.Net.close(move peer) ?? ()
+        w.win_move()
+        assert w.pump(0.0) == [[EV_QUIT, 0, 0, 0, 0]]
+        assert w.pump(0.0).is_empty()
+        w.close()
+    }
+}
+
+test "a keymap decides level, case, layout, and repeat" {
+    let .Some(m) = XkbKeymap.parse(std.bytes.of_str(KEYMAP)) else {
+        assert false
+        return
+    }
+    assert m.meaning(10, 0, 0).cp == '1'
+    assert m.meaning(10, LOCK, 0).cp == '1'
+    assert m.meaning(38, LOCK, 0).cp == 'A'
+    assert m.meaning(38, LOCK | SHIFT, 0).cp == 'a'
+    assert m.meaning(38, 0, 1).cp == 0x444
+    assert m.meaning(38, SHIFT, 1).cp == 0x424
+    assert m.meaning(38, 0, 2).cp == 'a'
+    assert m.meaning(26, MOD5, 0).cp == 0xe9
+    assert m.meaning(26, MOD5 | LOCK, 0).cp == 0xc9
+    assert m.meaning(26, MOD5 | SHIFT, 0).cp == 0x20ac
+    assert m.meaning(79, 0, 0).sym == 0xff95
+    assert m.meaning(79, MOD2, 0).cp == '7'
+    assert m.meaning(23, SHIFT, 0) == KeyMeaning { sym: 0xfe20, cp: 0, ctrl: false, shift: true }
+    assert m.meaning(119, 0, 0).sym == 0xffff
+    assert m.meaning(200, 0, 0).sym == 0
+    assert m.repeats(38)
+    assert m.repeats(22)
+    assert !m.repeats(50)
+    assert !m.repeats(113)
+}
+
+test "broken keymaps end quietly" {
+    assert XkbKeymap.parse([]).is_none()
+    assert XkbKeymap.parse(std.bytes.of_str("xkb_keymap { xkb_keycodes { ] ) } ; <A> = ; };")).is_none()
+    let raw = std.bytes.of_str(KEYMAP)
+    for end in 0..raw.len() / 16 { let _ = XkbKeymap.parse(raw[..end * 16]) }
+}
+
+test "XKB names cover ASCII, controls, and the rest of Unicode" {
+    let names = keysym_table()
+    for cp: u32 in 0x20u32..0x7fu32 { assert names.contains("${keysym_name(cp)} ${std.text.fmt_hex_u64(cp.to_u64(), 0)} ${std.text.fmt_hex_u64(cp.to_u64(), 0)}\n") }
+    assert keysym_name(0xe9) == "U00E9"
+    assert keysym_name(0x20ac) == "U20AC"
+    assert keysym_name(0x1f600) == "U1F600"
+    assert keysym_name(0x0a) == "Linefeed"
+    assert keysym_name(0) == "NoSymbol"
+    assert keysym_name(0x85) == "NoSymbol"
+    assert keysym_name(0xd800) == "NoSymbol"
+    assert keysym_name(0xffff) == "NoSymbol"
+}
+
+/// Plays a typist against the slots of its own keymaps and returns the text it types.
+priv fn replay(text: str) -> (str, u64) {
+    let cps: Vec<u32> = []
+    for c: u32 in text.chars() { cps.push(c) }
+    let t = Typist.of_text(cps)
+    let maps: u64 = 1
+    let map = t.keymap()
+    let out = ""
+    let shift = false
+    loop {
+        match t.step() {
+            .Wait | .Paste => (),
+            .Done => break,
+            .Keymap { map: next } => {
+                map = move next
+                maps += 1
+            },
+            .Key { code, shift: down, turn } => {
+                assert turn == (down != shift)
+                shift = down
+                push_typed(mut out, map, code, down)
+            },
+        }
+    }
+    (out, maps)
+}
+
+priv fn push_typed(mut out: str, map: [u8], code: u32, shift: bool) {
+    let head = "key <K$code> { type = \"TWO_LEVEL\", [ "
+    let source = std.text.from_utf8_slice(map) ?? ""
+    let at = source.find(head) ?? 0
+    let rest = source[at + head.len()..].clone()
+    let pair = rest[..rest.find(" ]") ?? 0].clone()
+    let name = pair.split(", ")[if shift { 1 } else { 0 }].clone()
+    for cp: u32 in 0x20u32..0x3000u32 {
+        if keysym_name(cp) != name { continue }
+        if std.text.Char.check(cp) is .Some(c) { std.text.push_char(mut out, c) }
+        return
+    }
+}
+
+test "typing uses US keys and changes keymaps when the characters run out" {
+    let t = Typist.of_text(['f', 'F'])
+    for _ in 0..12 { assert t.step() is .Wait }
+    assert t.step() is .Key { code: 33, shift: false, turn: false }
+    assert t.step() is .Key { code: 33, shift: true, turn: true }
+    assert t.holds_shift()
+
+    assert replay("Hello, World! naïve café") == ("Hello, World! naïve café", 1)
+    let wide = ""
+    for cp: u32 in 0x400u32..0x4c0u32 { if std.text.Char.check(cp) is .Some(c) { std.text.push_char(mut wide, c) } }
+    let (typed, maps) = replay(wide)
+    assert typed == wide
+    assert maps == 3
+    assert replay("") == ("", 1)
+}

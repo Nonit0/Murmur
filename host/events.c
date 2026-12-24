@@ -87,38 +87,21 @@ int32_t murmur_events_init(void) {
 	return g_queue.wake >= 0;
 }
 
-// 0 wake, 1 Wayland, 2 key repeat. -1 when there is none.
+// 0 wake. -1 when there is none.
 int32_t murmur_fd(int32_t which) {
-	switch (which) {
-	case 0: return g_queue.wake;
-	case 1: return mm_way_fd();
-	case 2: return mm_way_repeat_fd();
-	}
-	return -1;
+	return which == 0 ? g_queue.wake : -1;
 }
-
-static bool reading;
 
 // Call before sleeping. Returns how long the host allows: -1 forever, 0 when events wait.
 int32_t murmur_pump_begin(void) {
-	reading = mm_way_prepare(); // this can queue events, so look at the queue after it
 	pthread_mutex_lock(&g_queue.lock);
 	bool waiting = g_queue.head != g_queue.tail;
 	pthread_mutex_unlock(&g_queue.lock);
 	return waiting ? 0 : -1;
 }
 
-// Call after sleeping. Reads whatever is ready without blocking.
+// Call after sleeping. Drains the wakeup counter without blocking.
 void murmur_pump_end(void) {
-	struct pollfd pf[2] = {{.fd = mm_way_fd(), .events = POLLIN}, {.fd = mm_way_repeat_fd(), .events = POLLIN}};
-	if (poll(pf, 2, 0) <= 0) pf[0].revents = pf[1].revents = 0;
-	if (reading) mm_way_finish(pf[0].revents & POLLIN);
-	reading = false;
-	if (pf[0].revents & (POLLHUP | POLLERR)) {
-		mm_log("lost the Wayland connection");
-		mm_push(MM_EV_QUIT, 0, 0, 0, 0);
-	}
-	if (pf[1].revents) mm_way_repeat();
 	uint64_t v;
 	(void)!read(g_queue.wake, &v, sizeof v);
 }

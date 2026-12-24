@@ -1,0 +1,1144 @@
+/// Murmur's window, recorder, input, shortcuts, and virtual keyboard, spoken to the compositor over the Wayland socket.
+/// The recorder never takes keyboard focus, so the text cursor stays where it is.
+namespace murmur
+
+priv const DISPLAY: u32 = 1
+priv const REGISTRY: u32 = 2
+
+priv const DISPLAY_SYNC: u32 = 0
+priv const DISPLAY_GET_REGISTRY: u32 = 1
+priv const REGISTRY_BIND: u32 = 0
+priv const COMPOSITOR_CREATE_SURFACE: u32 = 0
+priv const COMPOSITOR_CREATE_REGION: u32 = 1
+priv const SHM_CREATE_POOL: u32 = 0
+priv const POOL_CREATE_BUFFER: u32 = 0
+priv const POOL_DESTROY: u32 = 1
+priv const BUFFER_DESTROY: u32 = 0
+priv const SURFACE_DESTROY: u32 = 0
+priv const SURFACE_ATTACH: u32 = 1
+priv const SURFACE_FRAME: u32 = 3
+priv const SURFACE_SET_INPUT_REGION: u32 = 5
+priv const SURFACE_COMMIT: u32 = 6
+priv const SURFACE_DAMAGE_BUFFER: u32 = 9
+priv const REGION_DESTROY: u32 = 0
+priv const REGION_ADD: u32 = 1
+priv const SEAT_GET_POINTER: u32 = 0
+priv const SEAT_GET_KEYBOARD: u32 = 1
+priv const POINTER_RELEASE: u32 = 1
+priv const KEYBOARD_RELEASE: u32 = 0
+priv const WM_GET_XDG_SURFACE: u32 = 2
+priv const WM_PONG: u32 = 3
+priv const XDG_SURFACE_DESTROY: u32 = 0
+priv const XDG_SURFACE_GET_TOPLEVEL: u32 = 1
+priv const XDG_SURFACE_ACK_CONFIGURE: u32 = 4
+priv const TOPLEVEL_DESTROY: u32 = 0
+priv const TOPLEVEL_SET_TITLE: u32 = 2
+priv const TOPLEVEL_SET_APP_ID: u32 = 3
+priv const TOPLEVEL_MOVE: u32 = 5
+priv const TOPLEVEL_RESIZE: u32 = 6
+priv const TOPLEVEL_SET_MAX_SIZE: u32 = 7
+priv const TOPLEVEL_SET_MIN_SIZE: u32 = 8
+priv const LAYER_SHELL_GET_SURFACE: u32 = 0
+priv const LAYER_SET_SIZE: u32 = 0
+priv const LAYER_SET_ANCHOR: u32 = 1
+priv const LAYER_SET_EXCLUSIVE_ZONE: u32 = 2
+priv const LAYER_SET_KEYBOARD_INTERACTIVITY: u32 = 4
+priv const LAYER_ACK_CONFIGURE: u32 = 6
+priv const LAYER_DESTROY: u32 = 7
+priv const VIEWPORTER_GET_VIEWPORT: u32 = 1
+priv const VIEWPORT_DESTROY: u32 = 0
+priv const VIEWPORT_SET_DESTINATION: u32 = 2
+priv const FRACTIONAL_GET_SCALE: u32 = 1
+priv const FRACTIONAL_SCALE_DESTROY: u32 = 0
+priv const SHAPES_GET_POINTER: u32 = 1
+priv const SHAPE_DEVICE_DESTROY: u32 = 0
+priv const SHAPE_DEVICE_SET_SHAPE: u32 = 1
+priv const SHORTCUTS_REGISTER: u32 = 0
+priv const KEYBOARDS_CREATE: u32 = 0
+priv const VIRTUAL_KEYBOARD_KEYMAP: u32 = 0
+priv const VIRTUAL_KEYBOARD_KEY: u32 = 1
+priv const VIRTUAL_KEYBOARD_MODIFIERS: u32 = 2
+priv const VIRTUAL_KEYBOARD_DESTROY: u32 = 3
+
+priv const SHM_ARGB8888: u32 = 0
+priv const KEYMAP_XKB_V1: u32 = 1
+priv const TOPLEVEL_ACTIVATED: u32 = 4
+priv const LAYER_OVERLAY: u32 = 3
+priv const ANCHOR_BOTTOM: u32 = 2
+priv const SEAT_POINTER: u32 = 1
+priv const SEAT_KEYBOARD: u32 = 2
+priv const BUTTON_LEFT: u32 = 0x110
+priv const SHIFT_MASK: u32 = 1
+
+priv const PROT_READ: i32 = 1
+priv const PROT_WRITE: i32 = 2
+priv const MAP_SHARED: i32 = 1
+priv const MAP_PRIVATE: i32 = 2
+priv const MFD_CLOEXEC: u32 = 1
+
+priv const BUFFERS: u64 = 3
+priv const MAX_FDS: u64 = 28
+priv const FDS_CMSG_CAP: u64 = 256
+priv const HANDSHAKE_MS: u64 = 5000
+priv const MAX_KEYMAP_BYTES: u64 = 16777216
+priv const MIN_WINDOW_W: u32 = 340
+priv const MIN_WINDOW_H: u32 = 440
+
+pub shareable extern service WayOs {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn munmap(addr: std.ffi.MutPtr<u8>, len: u64) -> i32 = "munmap"
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn copy_pixels(to: std.ffi.MutPtr<u8>, @ptr from: [u32], len: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_in(to: std.ffi.MutPtr<u8>, @ptr from: [u8], len: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: std.ffi.MutPtr<u8>, len: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+}
+
+/// What a live object ID stands for, so its events reach the right place.
+@derive(Copy, Eq)
+priv enum Obj {
+    /// Sends nothing Murmur acts on.
+    Quiet
+    Sync
+    Seat
+    Pointer
+    Keyboard
+    /// Released, but keymap file descriptors may still be on their way.
+    OldKeyboard
+    WmBase
+    Buffer { surface: u64, slot: u64 }
+    Frame { surface: u64 }
+    FractionalScale { surface: u64 }
+    XdgSurface
+    Toplevel
+    LayerSurface
+    Shortcut { index: i32 }
+}
+
+@derive(Copy)
+priv struct OutFd {
+    fd: i32
+    /// Offset in the outgoing bytes of the message that carries it.
+    at: u64
+}
+
+/// IDs of the bound globals. 0 means the compositor lacks one.
+@derive(Copy)
+priv struct Globals {
+    compositor: u32 = 0
+    shm: u32 = 0
+    seat: u32 = 0
+    seat_version: u32 = 0
+    wm: u32 = 0
+    layer: u32 = 0
+    viewporter: u32 = 0
+    fractional: u32 = 0
+    shapes: u32 = 0
+    keyboards: u32 = 0
+    shortcuts: u32 = 0
+}
+
+@derive(Copy)
+priv struct ShmBuffer {
+    id: u32
+    map: std.ffi.MutPtr<u8>
+    size: u64
+    busy: bool
+}
+
+priv struct Surface {
+    id: u32
+    viewport: u32
+    fractional: u32
+    frame: u32
+    buffers: Vec<ShmBuffer>
+    pw: i32
+    ph: i32
+    scale: u32
+    configured: bool
+    mapped: bool
+}
+
+priv fn Surface.closed() -> Surface {
+    Surface { id: 0, viewport: 0, fractional: 0, frame: 0, buffers: [], pw: 0, ph: 0, scale: 120, configured: false, mapped: false }
+}
+
+/// One key held down. It fires again at `at` milliseconds.
+@derive(Copy)
+priv struct Repeat {
+    code: u32
+    at: f64
+}
+
+/// A live connection to the compositor.
+pub linear struct Wayland {
+    sock: std.os.Fd
+    io_buf: std.ffi.MutPtr<u8>
+    cmsg_buf: std.ffi.MutPtr<u8>
+    iov_buf: std.ffi.MutPtr<u8>
+    rx: std.bytes.Bytes
+    rx_fds: Vec<i32>
+    tx: Vec<u8>
+    tx_fds: Vec<OutFd>
+    next_id: u32
+    free_ids: Vec<u32>
+    objects: Map<u32, Obj>
+    globals: Globals
+    synced: bool
+    surfaces: Vec<Surface>
+    xdg: u32
+    toplevel: u32
+    recorder: u32
+    win_w: i32
+    win_h: i32
+    focused: bool
+    pointer: u32
+    keyboard: u32
+    shape_device: u32
+    hover: i32
+    px: i32
+    py: i32
+    enter_serial: u32
+    press_serial: u32
+    cursor: i32
+    keymap: Option<XkbKeymap>
+    mods: u32
+    layout: u32
+    repeat: Option<Repeat>
+    repeat_rate: i32
+    repeat_delay: i32
+    now: f64
+    typist: Option<Typist>
+    virtual_keyboard: u32
+    shortcuts_ready: bool
+    events: Vec<[i32; 5]>
+    closed: bool
+}
+
+/// The same 32 bits, unsigned.
+priv fn bits(v: i32) -> u32 { (v.to_i64() & 0xffffffff).to_u32() }
+
+/// The same 32 bits, signed.
+priv fn signed(v: u32) -> i32 { if v >= 0x80000000 { (v.to_i64() - 0x100000000).to_i32() } else { v.to_i64().to_i32() } }
+
+/// Connects to the compositor the environment names. The handshake waits for its globals and input devices.
+pub fn Wayland.open() -> Option<Wayland> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let display = std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? "wayland-0"
+    Wayland.connect(dir, display)
+}
+
+pub fn Wayland.connect(runtime_dir: str, display: str) -> Option<Wayland> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let path = if display.starts_with("/") { display.clone() } else { std.path.join(runtime_dir, display) }
+    debug("Wayland connects to $path")
+    let conn = try std.sys.Unix.connect(path)
+    match move conn {
+        .Ok(sock) => Wayland.connect_fd(move sock),
+        .Err(err) => {
+            log("no Wayland display at $path: ${err.kind.message()}")
+            .None
+        },
+    }
+}
+
+/// Runs the handshake on a connected socket.
+pub fn Wayland.connect_fd(move sock: std.os.Fd) -> Option<Wayland> needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let io_buf = ClipOs.malloc(IO_BUF_CAP)
+    let cmsg_buf = ClipOs.malloc(FDS_CMSG_CAP)
+    let iov_buf = ClipOs.malloc(16)
+    if io_buf.is_null() || cmsg_buf.is_null() || iov_buf.is_null() {
+        ClipOs.free(io_buf)
+        ClipOs.free(cmsg_buf)
+        ClipOs.free(iov_buf)
+        std.sys.Net.close(move sock) ?? ()
+        log("cannot allocate Wayland socket buffers")
+        return .None
+    }
+    let w = Wayland {
+        sock: move sock,
+        io_buf,
+        cmsg_buf,
+        iov_buf,
+        rx: std.bytes.Bytes.new(),
+        rx_fds: [],
+        tx: [],
+        tx_fds: [],
+        next_id: 3,
+        free_ids: [],
+        objects: Map.new<u32, Obj>(),
+        globals: Globals {},
+        synced: false,
+        surfaces: [Surface.closed(), Surface.closed()],
+        xdg: 0,
+        toplevel: 0,
+        recorder: 0,
+        win_w: 0,
+        win_h: 0,
+        focused: false,
+        pointer: 0,
+        keyboard: 0,
+        shape_device: 0,
+        hover: -1,
+        px: 0,
+        py: 0,
+        enter_serial: 0,
+        press_serial: 0,
+        cursor: CUR_DEFAULT,
+        keymap: .None,
+        mods: 0,
+        layout: 0,
+        repeat: .None,
+        repeat_rate: 25,
+        repeat_delay: 400,
+        now: now_ms(),
+        typist: .None,
+        virtual_keyboard: 0,
+        shortcuts_ready: false,
+        events: [],
+        closed: false,
+    }
+    w.request(DISPLAY, DISPLAY_GET_REGISTRY, [REGISTRY])
+    let g = if w.roundtrip() { w.globals } else { Globals {} }
+    if g.compositor == 0 || g.shm == 0 || g.wm == 0 || g.seat == 0 {
+        log("the compositor lacks a basic Wayland interface")
+        w.close()
+        return .None
+    }
+    if g.layer == 0 { log("no layer-shell support, so the recorder cannot appear") }
+    if !w.roundtrip() {
+        log("the compositor did not finish the Wayland handshake")
+        w.close()
+        return .None
+    }
+    debug("Wayland connected, pointer ${w.pointer != 0}, keyboard ${w.keyboard != 0}, virtual keyboards ${g.keyboards != 0}")
+    .Some(move w)
+}
+
+pub fn Wayland.fd(w: Wayland) -> i32 { w.sock.borrow().raw_fd() }
+pub fn Wayland.is_open(w: Wayland) -> bool { !w.closed }
+
+/// True while the socket is full. Poll it for writing, then call `pump`.
+pub fn Wayland.has_pending_writes(w: Wayland) -> bool { !w.closed && !w.tx.is_empty() }
+
+/// Milliseconds until a held key fires again.
+pub fn Wayland.next_repeat_ms(w: Wayland, now_ms: f64) -> Option<f64> {
+    if w.repeat is .Some(r) { .Some(std.f64.max(0.0, r.at - now_ms)) } else { .None }
+}
+
+pub fn Wayland.close(move w: Wayland) needs { std.sys.Net, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    w.type_stop()
+    w.rec_close()
+    w.win_close()
+    let Wayland { sock, io_buf, cmsg_buf, iov_buf, rx_fds, tx_fds, .. } = move w
+    for fd in rx_fds { let _ = ClipOs.close_fd(fd) }
+    for f in tx_fds { let _ = ClipOs.close_fd(f.fd) }
+    ClipOs.free(io_buf)
+    ClipOs.free(cmsg_buf)
+    ClipOs.free(iov_buf)
+    std.sys.Net.close(move sock) ?? ()
+}
+
+/// Reads what the compositor sent, repeats a held key, and sends what is queued. Call it after every poll, and whenever
+/// `next_repeat_ms` runs out. Events use the five integers `App.on_event` takes.
+pub fn Wayland.pump(mut w: Wayland, now_ms: f64) -> Vec<[i32; 5]> needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    w.now = now_ms
+    w.receive()
+    w.repeat_due()
+    w.flush()
+    std.mem.take(mut w.events)
+}
+
+priv fn Wayland.emit(mut w: Wayland, kind: i32, a: i32, b: i32, c: i32, d: i32) { w.events.push([kind, a, b, c, d]) }
+
+/// Ends the connection. The app hears EV_QUIT once.
+priv fn Wayland.lose(mut w: Wayland, why: str) needs { std.sys.Stdio } {
+    if w.closed { return }
+    log("Wayland connection lost: $why")
+    w.closed = true
+    w.repeat = .None
+    w.emit(EV_QUIT, 0, 0, 0, 0)
+}
+
+/// The compositor keeps a table of object IDs, so a freed one goes back into use.
+priv fn Wayland.new_id(mut w: Wayland, what: Obj) -> u32 {
+    let id = w.free_ids.pop() ?? 0
+    if id == 0 {
+        id = w.next_id
+        w.next_id += 1
+    }
+    w.objects.insert(id, what)
+    id
+}
+
+/// Sends a destructor. The ID stays reserved until the compositor confirms.
+priv fn Wayland.destroy(mut w: Wayland, id: u32, opcode: u32) {
+    if id == 0 { return }
+    w.request(id, opcode, [])
+    w.objects.insert(id, .Quiet)
+}
+
+priv fn Wayland.request(mut w: Wayland, id: u32, opcode: u32, args: [u32]) {
+    if w.closed { return }
+    w.tx.push_u32_le(id)
+    w.tx.push_u32_le(((8 + args.len().to_u32() * 4) << 16) | opcode)
+    for a in args { w.tx.push_u32_le(a) }
+}
+
+priv fn Wayland.queue(mut w: Wayland, move m: WlMsg) {
+    if w.closed { return }
+    w.tx.push_bytes(m.finish())
+}
+
+/// Queues a request that hands over `fd`. The connection closes the descriptor once it is sent.
+priv fn Wayland.request_fd(mut w: Wayland, id: u32, opcode: u32, args: [u32], fd: i32) needs { ClipOs } {
+    if w.closed {
+        let _ = ClipOs.close_fd(fd)
+        return
+    }
+    w.tx_fds.push(OutFd { fd, at: w.tx.len() })
+    w.request(id, opcode, args)
+}
+
+/// Sends as much as the socket takes. A descriptor travels with or before the message that names it.
+priv fn Wayland.flush(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    while !w.closed && !w.tx.is_empty() {
+        let n = std.num.min(w.tx.len(), IO_BUF_CAP)
+        let count: u64 = 0
+        for f in w.tx_fds {
+            if f.at >= n { break }
+            if count == MAX_FDS {
+                n = f.at
+                break
+            }
+            wl_put_u32_ptr(w.cmsg_buf, 16 + count * 4, bits(f.fd))
+            count += 1
+        }
+        let _ = WayOs.copy_in(w.io_buf, w.tx, n)
+        wl_put_u64_ptr(w.iov_buf, 0, w.io_buf.raw())
+        wl_put_u64_ptr(w.iov_buf, 8, n)
+        wl_put_u64_ptr(w.cmsg_buf, 0, 16 + count * 4)
+        wl_put_u32_ptr(w.cmsg_buf, 8, bits(SOL_SOCKET))
+        wl_put_u32_ptr(w.cmsg_buf, 12, bits(SCM_RIGHTS))
+        let hdr = MsgHdr {
+            name: 0,
+            namelen: 0,
+            _pad0: 0,
+            iov: w.iov_buf.raw(),
+            iovlen: 1,
+            control: if count > 0 { w.cmsg_buf.raw() } else { 0 },
+            controllen: if count > 0 { 16 + (count * 4 + 7) / 8 * 8 } else { 0 },
+            flags: 0,
+            _pad1: 0,
+        }
+        let res = try ClipOs.sendmsg(w.fd(), hdr, MSG_NOSIGNAL | MSG_DONTWAIT)
+        match res {
+            .Ok(sent) => w.sent(sent.to_u64(), count),
+            .Err(err) if err.code == std.os.EINTR => (),
+            .Err(err) if err.code == std.os.EAGAIN => return,
+            .Err(err) => {
+                // The compositor's reason may still wait to be read.
+                w.receive()
+                w.lose("cannot send, error ${err.code}")
+            },
+        }
+    }
+}
+
+priv fn Wayland.sent(mut w: Wayland, bytes: u64, fds: u64) needs { ClipOs } {
+    w.tx.consume(bytes)
+    let rest: Vec<OutFd> = []
+    for i in 0..w.tx_fds.len() {
+        let f = w.tx_fds[i]
+        if i < fds { let _ = ClipOs.close_fd(f.fd) } else { rest.push(OutFd { fd: f.fd, at: f.at - bytes }) }
+    }
+    w.tx_fds = move rest
+}
+
+/// Reads and handles everything the socket holds.
+priv fn Wayland.receive(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    while !w.closed {
+        wl_put_u64_ptr(w.iov_buf, 0, w.io_buf.raw())
+        wl_put_u64_ptr(w.iov_buf, 8, IO_BUF_CAP)
+        let hdr = MsgHdr {
+            name: 0,
+            namelen: 0,
+            _pad0: 0,
+            iov: w.iov_buf.raw(),
+            iovlen: 1,
+            control: w.cmsg_buf.raw(),
+            controllen: FDS_CMSG_CAP,
+            flags: 0,
+            _pad1: 0,
+        }
+        let res = try ClipOs.recvmsg(w.fd(), mut hdr, MSG_CMSG_CLOEXEC | MSG_DONTWAIT)
+        match res {
+            .Ok(n) if n > 0 => {
+                let had = w.rx.len()
+                let got = n.to_u64()
+                w.rx.resize(had + got, 0u8)
+                let _ = WayOs.copy_out(mut w.rx.slice_mut(had, had + got), w.io_buf, got)
+                w.collect_fds(hdr.controllen)
+                w.dispatch()
+            },
+            .Ok(_) => w.lose("the compositor closed it"),
+            .Err(err) if err.code == std.os.EINTR => (),
+            .Err(err) if err.code == std.os.EAGAIN => return,
+            .Err(err) => w.lose("cannot read, error ${err.code}"),
+        }
+    }
+}
+
+priv fn Wayland.collect_fds(mut w: Wayland, len: u64) needs { std.Unsafe } {
+    let off: u64 = 0
+    while off + 16 <= len {
+        let clen = wl_get_u64_ptr(w.cmsg_buf, off)
+        if clen < 16 || off + clen > len { return }
+        let level = signed(wl_get_u32_ptr(w.cmsg_buf, off + 8))
+        let kind = signed(wl_get_u32_ptr(w.cmsg_buf, off + 12))
+        if level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let pos = off + 16
+            while pos + 4 <= off + clen {
+                w.rx_fds.push(signed(wl_get_u32_ptr(w.cmsg_buf, pos)))
+                pos += 4
+            }
+        }
+        off += (clen + 7) / 8 * 8
+    }
+}
+
+priv fn Wayland.dispatch(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let rx = std.mem.replace(mut w.rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while at + 8 <= rx.len() && !w.closed {
+        let word = wl_u32(rx, at + 4)
+        let size = (word >> 16).to_u64()
+        if size < 8 || size % 4 != 0 {
+            w.lose("malformed message of $size bytes")
+            break
+        }
+        if at + size > rx.len() { break }
+        w.handle(wl_u32(rx, at), word & 0xffff, rx.view_range(at + 8, at + size))
+        at += size
+    }
+    rx.consume(at)
+    w.rx = move rx
+}
+
+/// Waits for the compositor to answer everything sent so far.
+priv fn Wayland.roundtrip(mut w: Wayland) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let id = w.new_id(.Sync)
+    w.synced = false
+    w.request(DISPLAY, DISPLAY_SYNC, [id])
+    let opened = (try std.sys.Poll.open()).ok()
+    let .Some(poller) = move opened else { return false }
+    let deadline = std.sys.Clock.now() + HANDSHAKE_MS * 1000000
+    let ready: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.register(mut poller, w.fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok() {
+        loop {
+            w.flush()
+            w.receive()
+            let now = std.sys.Clock.now()
+            if w.synced || w.closed || now >= deadline { break }
+            ready.clear()
+            if (try std.sys.Poll.wait(mut poller, mut ready, .Some(deadline - now))).is_err() { break }
+        }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    w.flush()
+    w.synced && !w.closed
+}
+
+priv fn arg(data: [u8], index: u64) -> u32 { if index * 4 + 4 <= data.len() { wl_u32(data, index * 4) } else { 0 } }
+
+priv fn Wayland.handle(mut w: Wayland, id: u32, opcode: u32, data: [u8]) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if id == DISPLAY {
+        w.on_display(opcode, data)
+        return
+    }
+    if id == REGISTRY {
+        if opcode == 0 { w.on_global(data) }
+        return
+    }
+    let .Some(what) = w.objects.get_cloned(id) else { return }
+    match what {
+        .Quiet => (),
+        .Sync => w.synced = true,
+        .Seat => { if opcode == 0 { w.on_capabilities(arg(data, 0)) } },
+        .Pointer => w.on_pointer(opcode, data),
+        .Keyboard => w.on_keyboard(opcode, data),
+        .OldKeyboard => { if opcode == 0 { w.drop_fd() } },
+        .WmBase => { if opcode == 0 { w.request(id, WM_PONG, [arg(data, 0)]) } },
+        .Buffer { surface, slot } => {
+            if opcode == 0 && slot < w.surfaces[surface].buffers.len() { w.surfaces[surface].buffers[slot].busy = false }
+        },
+        .Frame { surface } => {
+            if w.surfaces[surface].frame == id { w.surfaces[surface].frame = 0 }
+            w.objects.insert(id, .Quiet)
+            w.emit(EV_FRAME, surface.to_i32(), 0, 0, 0)
+        },
+        .FractionalScale { surface } => {
+            let scale = arg(data, 0)
+            if opcode == 0 && w.surfaces[surface].scale != scale {
+                w.surfaces[surface].scale = scale
+                w.emit(EV_SCALE, surface.to_i32(), signed(scale), 0, 0)
+            }
+        },
+        .XdgSurface => {
+            if opcode == 0 {
+                w.request(id, XDG_SURFACE_ACK_CONFIGURE, [arg(data, 0)])
+                w.surfaces[SURF_WINDOW.to_u64()].configured = true
+                w.emit(EV_WIN_CONFIGURE, w.win_w, w.win_h, if w.focused { 1 } else { 0 }, 0)
+            }
+        },
+        .Toplevel => {
+            if opcode == 0 { w.on_toplevel_configure(data) } else if opcode == 1 { w.emit(EV_WIN_CLOSE, 0, 0, 0, 0) }
+        },
+        .LayerSurface => {
+            if opcode == 0 {
+                w.request(id, LAYER_ACK_CONFIGURE, [arg(data, 0)])
+                w.surfaces[SURF_RECORDER.to_u64()].configured = true
+                w.emit(EV_REC_CONFIGURE, signed(arg(data, 1)), signed(arg(data, 2)), 0, 0)
+            } else if opcode == 1 {
+                log("the compositor closed the recorder surface")
+                w.rec_close()
+            }
+        },
+        .Shortcut { index } => { if opcode <= 1 { w.emit(EV_SHORTCUT, index, if opcode == 0 { 1 } else { 0 }, 0, 0) } },
+    }
+}
+
+priv fn Wayland.on_display(mut w: Wayland, opcode: u32, data: [u8]) needs { std.sys.Stdio } {
+    if opcode == 0 {
+        let at: u64 = 8
+        let why = wl_str(data, mut at) ?? ""
+        w.lose("protocol error ${arg(data, 1)} on object ${arg(data, 0)}, $why")
+    } else if opcode == 1 {
+        let id = arg(data, 0)
+        if w.objects.remove(id).is_some() { w.free_ids.push(id) }
+    }
+}
+
+priv fn Wayland.on_global(mut w: Wayland, data: [u8]) {
+    let name = arg(data, 0)
+    let at: u64 = 4
+    let .Some(iface) = wl_str(data, mut at) else { return }
+    if at + 4 > data.len() { return }
+    let version = wl_u32(data, at)
+    match iface {
+        "wl_compositor" => { if w.globals.compositor == 0 { w.globals.compositor = w.bind(name, iface, version, 4, .Quiet) } },
+        "wl_shm" => { if w.globals.shm == 0 { w.globals.shm = w.bind(name, iface, version, 1, .Quiet) } },
+        "wl_seat" => {
+            if w.globals.seat == 0 {
+                w.globals.seat = w.bind(name, iface, version, 7, .Seat)
+                w.globals.seat_version = std.num.min(version, 7)
+            }
+        },
+        "xdg_wm_base" => { if w.globals.wm == 0 { w.globals.wm = w.bind(name, iface, version, 5, .WmBase) } },
+        "zwlr_layer_shell_v1" => { if w.globals.layer == 0 { w.globals.layer = w.bind(name, iface, version, 4, .Quiet) } },
+        "wp_viewporter" => { if w.globals.viewporter == 0 { w.globals.viewporter = w.bind(name, iface, version, 1, .Quiet) } },
+        "wp_fractional_scale_manager_v1" => { if w.globals.fractional == 0 { w.globals.fractional = w.bind(name, iface, version, 1, .Quiet) } },
+        "wp_cursor_shape_manager_v1" => { if w.globals.shapes == 0 { w.globals.shapes = w.bind(name, iface, version, 1, .Quiet) } },
+        "zwp_virtual_keyboard_manager_v1" => { if w.globals.keyboards == 0 { w.globals.keyboards = w.bind(name, iface, version, 1, .Quiet) } },
+        "hyprland_global_shortcuts_manager_v1" => { if w.globals.shortcuts == 0 { w.globals.shortcuts = w.bind(name, iface, version, 1, .Quiet) } },
+        _ => (),
+    }
+}
+
+priv fn Wayland.bind(mut w: Wayland, name: u32, iface: str, offered: u32, newest: u32, what: Obj) -> u32 {
+    let id = w.new_id(what)
+    let m = WlMsg.new(REGISTRY, REGISTRY_BIND.to_u16())
+    m.put_u32(name)
+    m.put_str(iface)
+    m.put_u32(std.num.min(offered, newest))
+    m.put_u32(id)
+    w.queue(move m)
+    id
+}
+
+priv fn Wayland.surface_open(mut w: Wayland, surface: i32) -> u32 {
+    let i = surface.to_u64()
+    let s = Surface.closed()
+    s.id = w.new_id(.Quiet)
+    w.request(w.globals.compositor, COMPOSITOR_CREATE_SURFACE, [s.id])
+    if w.globals.viewporter != 0 && w.globals.fractional != 0 {
+        s.viewport = w.new_id(.Quiet)
+        w.request(w.globals.viewporter, VIEWPORTER_GET_VIEWPORT, [s.viewport, s.id])
+        s.fractional = w.new_id(.FractionalScale { surface: i })
+        w.request(w.globals.fractional, FRACTIONAL_GET_SCALE, [s.fractional, s.id])
+    }
+    let id = s.id
+    w.surfaces[i] = move s
+    id
+}
+
+priv fn Wayland.surface_drop(mut w: Wayland, surface: i32) needs { WayOs } {
+    let i = surface.to_u64()
+    w.buffers_drop(i)
+    let s = std.mem.replace(mut w.surfaces[i], Surface.closed())
+    // The compositor frees a waiting frame callback along with its surface.
+    if s.frame != 0 { w.objects.insert(s.frame, .Quiet) }
+    w.destroy(s.fractional, FRACTIONAL_SCALE_DESTROY)
+    w.destroy(s.viewport, VIEWPORT_DESTROY)
+    w.destroy(s.id, SURFACE_DESTROY)
+    if w.hover == surface { w.hover = -1 }
+}
+
+priv fn Wayland.buffers_drop(mut w: Wayland, i: u64) needs { WayOs } {
+    let old = std.mem.take(mut w.surfaces[i].buffers)
+    for b in old {
+        w.destroy(b.id, BUFFER_DESTROY)
+        let _ = WayOs.munmap(b.map, b.size)
+    }
+}
+
+/// Finds a buffer the compositor has let go of, or makes one while there is room.
+priv fn Wayland.free_buffer(mut w: Wayland, i: u64) -> Option<u64> needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let count = w.surfaces[i].buffers.len()
+    for slot in 0..count { if !w.surfaces[i].buffers[slot].busy { return .Some(slot) } }
+    if count == BUFFERS { return .None }
+    let made = try w.make_buffer(i, count)
+    match made {
+        .Ok(b) => {
+            w.surfaces[i].buffers.push(b)
+            .Some(count)
+        },
+        .Err(err) => {
+            log("cannot allocate a ${w.surfaces[i].pw}x${w.surfaces[i].ph} buffer, error ${err.code}")
+            .None
+        },
+    }
+}
+
+priv fn Wayland.make_buffer(mut w: Wayland, i: u64, slot: u64) -> ShmBuffer needs { ClipOs, WayOs, std.Unsafe } fails { std.os.Errno } {
+    let pw = bits(w.surfaces[i].pw)
+    let ph = bits(w.surfaces[i].ph)
+    let size = pw.to_u64() * ph.to_u64() * 4
+    let fd = WayOs.memfd_create(c"murmur-shm", MFD_CLOEXEC)?
+    let mapped = try {
+        let _ = WayOs.ftruncate(fd, size.to_i64())?
+        WayOs.mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)?
+    }
+    if mapped.is_err() { let _ = ClipOs.close_fd(fd) }
+    let map = std.ffi.MutPtr.from_raw<u8>(mapped?.to_u64())
+    let pool = w.new_id(.Quiet)
+    w.request_fd(w.globals.shm, SHM_CREATE_POOL, [pool, size.to_u32()], fd)
+    let id = w.new_id(.Buffer { surface: i, slot })
+    w.request(pool, POOL_CREATE_BUFFER, [id, 0, pw, ph, pw * 4, SHM_ARGB8888])
+    w.destroy(pool, POOL_DESTROY)
+    ShmBuffer { id, map, size, busy: false }
+}
+
+/// Shows premultiplied ARGB pixels, `pw` by `ph` in the buffer and `lw` by `lh` on the desktop. The next EV_FRAME says
+/// when to draw again. Returns false when the surface is not ready or every buffer is in use.
+pub fn Wayland.present(mut w: Wayland, surface: i32, px: [u32], pw: i32, ph: i32, lw: i32, lh: i32) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.closed || surface < 0 || surface > SURF_RECORDER || pw <= 0 || ph <= 0 { return false }
+    let i = surface.to_u64()
+    let count = pw.to_u64() * ph.to_u64()
+    if !w.surfaces[i].configured || count > px.len() || count > 0x1fffffff { return false }
+    if w.surfaces[i].pw != pw || w.surfaces[i].ph != ph {
+        w.buffers_drop(i)
+        w.surfaces[i].pw = pw
+        w.surfaces[i].ph = ph
+    }
+    let .Some(slot) = w.free_buffer(i) else { return false }
+    let buffer = w.surfaces[i].buffers[slot]
+    let _ = WayOs.copy_pixels(buffer.map, px, buffer.size)
+    let id = w.surfaces[i].id
+    let viewport = w.surfaces[i].viewport
+    if viewport != 0 { w.request(viewport, VIEWPORT_SET_DESTINATION, [bits(lw), bits(lh)]) }
+    w.request(id, SURFACE_ATTACH, [buffer.id, 0, 0])
+    w.request(id, SURFACE_DAMAGE_BUFFER, [0, 0, bits(pw), bits(ph)])
+    if w.surfaces[i].frame == 0 {
+        let frame = w.new_id(.Frame { surface: i })
+        w.surfaces[i].frame = frame
+        w.request(id, SURFACE_FRAME, [frame])
+    }
+    w.surfaces[i].buffers[slot].busy = true
+    w.request(id, SURFACE_COMMIT, [])
+    if surface == SURF_WINDOW && !w.surfaces[i].mapped {
+        // Fixed-size windows float by default. Once mapped, allow resizing.
+        w.request(w.toplevel, TOPLEVEL_SET_MIN_SIZE, [MIN_WINDOW_W, MIN_WINDOW_H])
+        w.request(w.toplevel, TOPLEVEL_SET_MAX_SIZE, [0, 0])
+    }
+    w.surfaces[i].mapped = true
+    w.flush()
+    true
+}
+
+pub fn Wayland.win_open(mut w: Wayland, width: i32, height: i32) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.closed { return false }
+    if w.toplevel != 0 { return true }
+    let surface = w.surface_open(SURF_WINDOW)
+    w.win_w = width
+    w.win_h = height
+    w.focused = false
+    w.xdg = w.new_id(.XdgSurface)
+    w.request(w.globals.wm, WM_GET_XDG_SURFACE, [w.xdg, surface])
+    w.toplevel = w.new_id(.Toplevel)
+    w.request(w.xdg, XDG_SURFACE_GET_TOPLEVEL, [w.toplevel])
+    let title = WlMsg.new(w.toplevel, TOPLEVEL_SET_TITLE.to_u16())
+    title.put_str("Murmur")
+    w.queue(move title)
+    let app_id = WlMsg.new(w.toplevel, TOPLEVEL_SET_APP_ID.to_u16())
+    app_id.put_str("murmur")
+    w.queue(move app_id)
+    w.request(w.toplevel, TOPLEVEL_SET_MIN_SIZE, [bits(width), bits(height)])
+    w.request(w.toplevel, TOPLEVEL_SET_MAX_SIZE, [bits(width), bits(height)])
+    w.request(surface, SURFACE_COMMIT, [])
+    w.flush()
+    !w.closed
+}
+
+pub fn Wayland.win_close(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.toplevel == 0 { return }
+    w.destroy(w.toplevel, TOPLEVEL_DESTROY)
+    w.destroy(w.xdg, XDG_SURFACE_DESTROY)
+    w.toplevel = 0
+    w.xdg = 0
+    w.surface_drop(SURF_WINDOW)
+    w.flush()
+}
+
+pub fn Wayland.win_move(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.toplevel == 0 { return }
+    w.request(w.toplevel, TOPLEVEL_MOVE, [w.globals.seat, w.press_serial])
+    w.flush()
+}
+
+/// Starts a resize. The edges are 1 for top, 2 for bottom, 4 for left, and 8 for right. A corner adds two of them.
+pub fn Wayland.win_resize(mut w: Wayland, edges: i32) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.toplevel == 0 { return }
+    w.request(w.toplevel, TOPLEVEL_RESIZE, [w.globals.seat, w.press_serial, bits(edges)])
+    w.flush()
+}
+
+priv fn Wayland.on_toplevel_configure(mut w: Wayland, data: [u8]) {
+    let width = signed(arg(data, 0))
+    let height = signed(arg(data, 1))
+    if width > 0 && height > 0 {
+        w.win_w = width
+        w.win_h = height
+    }
+    w.focused = false
+    let states = (arg(data, 2) / 4).to_u64()
+    for i in 0..states { if arg(data, 3 + i) == TOPLEVEL_ACTIVATED { w.focused = true } }
+}
+
+/// The compositor puts it on the active display, because no output is named.
+pub fn Wayland.rec_open(mut w: Wayland, width: i32, height: i32) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.closed || w.globals.layer == 0 { return false }
+    if w.recorder != 0 { return true }
+    let surface = w.surface_open(SURF_RECORDER)
+    w.recorder = w.new_id(.LayerSurface)
+    let m = WlMsg.new(w.globals.layer, LAYER_SHELL_GET_SURFACE.to_u16())
+    m.put_u32(w.recorder)
+    m.put_u32(surface)
+    m.put_u32(0)
+    m.put_u32(LAYER_OVERLAY)
+    m.put_str("murmur-recorder")
+    w.queue(move m)
+    w.request(w.recorder, LAYER_SET_SIZE, [bits(width), bits(height)])
+    w.request(w.recorder, LAYER_SET_ANCHOR, [ANCHOR_BOTTOM])
+    w.request(w.recorder, LAYER_SET_EXCLUSIVE_ZONE, [0])
+    w.request(w.recorder, LAYER_SET_KEYBOARD_INTERACTIVITY, [0])
+    w.request(surface, SURFACE_COMMIT, [])
+    w.flush()
+    !w.closed
+}
+
+/// Clicks outside this rectangle go to the app below. It takes effect with the next `present`.
+pub fn Wayland.rec_input(mut w: Wayland, x: i32, y: i32, width: i32, height: i32) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let surface = w.surfaces[SURF_RECORDER.to_u64()].id
+    if w.closed || surface == 0 { return }
+    let area = w.new_id(.Quiet)
+    w.request(w.globals.compositor, COMPOSITOR_CREATE_REGION, [area])
+    if width > 0 && height > 0 { w.request(area, REGION_ADD, [bits(x), bits(y), bits(width), bits(height)]) }
+    w.request(surface, SURFACE_SET_INPUT_REGION, [area])
+    w.destroy(area, REGION_DESTROY)
+    w.flush()
+}
+
+pub fn Wayland.rec_close(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.recorder == 0 { return }
+    w.destroy(w.recorder, LAYER_DESTROY)
+    w.recorder = 0
+    w.surface_drop(SURF_RECORDER)
+    w.flush()
+}
+
+/// A device that disconnects leaves a dead object. Drop it, so its return gets a live one.
+priv fn Wayland.on_capabilities(mut w: Wayland, caps: u32) {
+    let seat = w.globals.seat
+    let can_release = w.globals.seat_version >= 3
+    if (caps & SEAT_POINTER) == 0 && w.pointer != 0 {
+        w.destroy(w.shape_device, SHAPE_DEVICE_DESTROY)
+        w.shape_device = 0
+        if can_release { w.destroy(w.pointer, POINTER_RELEASE) } else { w.objects.insert(w.pointer, .Quiet) }
+        w.pointer = 0
+    }
+    if (caps & SEAT_KEYBOARD) == 0 && w.keyboard != 0 {
+        w.repeat = .None
+        if can_release { w.request(w.keyboard, KEYBOARD_RELEASE, []) }
+        w.objects.insert(w.keyboard, .OldKeyboard)
+        w.keyboard = 0
+    }
+    if (caps & SEAT_POINTER) != 0 && w.pointer == 0 {
+        w.pointer = w.new_id(.Pointer)
+        w.request(seat, SEAT_GET_POINTER, [w.pointer])
+        if w.globals.shapes != 0 {
+            w.shape_device = w.new_id(.Quiet)
+            w.request(w.globals.shapes, SHAPES_GET_POINTER, [w.shape_device, w.pointer])
+        }
+    }
+    if (caps & SEAT_KEYBOARD) != 0 && w.keyboard == 0 {
+        w.keyboard = w.new_id(.Keyboard)
+        w.request(seat, SEAT_GET_KEYBOARD, [w.keyboard])
+    }
+}
+
+pub fn Wayland.set_cursor(mut w: Wayland, kind: i32) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.cursor == kind { return }
+    w.cursor = kind
+    w.apply_cursor()
+    w.flush()
+}
+
+priv fn Wayland.apply_cursor(mut w: Wayland) {
+    if w.shape_device == 0 { return }
+    let shape: u32 = match w.cursor {
+        CUR_POINTER => 4,
+        CUR_TEXT => 9,
+        CUR_NS => 27,
+        CUR_EW => 26,
+        CUR_NWSE => 29,
+        CUR_NESW => 28,
+        _ => 1,
+    }
+    w.request(w.shape_device, SHAPE_DEVICE_SET_SHAPE, [w.enter_serial, shape])
+}
+
+priv fn Wayland.surface_index(w: Wayland, id: u32) -> i32 {
+    if id == 0 { return -1 }
+    if w.surfaces[SURF_WINDOW.to_u64()].id == id { return SURF_WINDOW }
+    if w.surfaces[SURF_RECORDER.to_u64()].id == id { SURF_RECORDER } else { -1 }
+}
+
+/// Wayland counts 256 steps in a pixel, and Murmur counts 64.
+priv fn sixty_fourths(fixed: u32) -> i32 { signed(fixed) / 4 }
+
+priv fn Wayland.on_pointer(mut w: Wayland, opcode: u32, data: [u8]) {
+    match opcode {
+        0 => {
+            w.enter_serial = arg(data, 0)
+            w.hover = w.surface_index(arg(data, 1))
+            w.point_at(arg(data, 2), arg(data, 3))
+            w.apply_cursor()
+        },
+        1 => {
+            if w.hover >= 0 { w.emit(EV_LEAVE, w.hover, 0, 0, 0) }
+            w.hover = -1
+        },
+        2 => w.point_at(arg(data, 1), arg(data, 2)),
+        3 => {
+            if arg(data, 2) != BUTTON_LEFT || w.hover < 0 { return }
+            let pressed = arg(data, 3) == 1
+            if pressed { w.press_serial = arg(data, 0) }
+            w.emit(EV_BUTTON, w.hover, if pressed { 1 } else { 0 }, w.px, w.py)
+        },
+        4 => { if arg(data, 1) == 0 && w.hover >= 0 { w.emit(EV_AXIS, w.hover, sixty_fourths(arg(data, 2)), 0, 0) } },
+        _ => (),
+    }
+}
+
+priv fn Wayland.point_at(mut w: Wayland, x: u32, y: u32) {
+    w.px = sixty_fourths(x)
+    w.py = sixty_fourths(y)
+    if w.hover >= 0 { w.emit(EV_MOTION, w.hover, w.px, w.py, 0) }
+}
+
+priv fn Wayland.drop_fd(mut w: Wayland) needs { ClipOs } {
+    let fd = w.rx_fds.try_remove(0) ?? -1
+    if fd >= 0 { let _ = ClipOs.close_fd(fd) }
+}
+
+priv fn Wayland.on_keyboard(mut w: Wayland, opcode: u32, data: [u8]) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    match opcode {
+        0 => {
+            if w.rx_fds.is_empty() { return }
+            if arg(data, 0) == KEYMAP_XKB_V1 { w.read_keymap(w.rx_fds[0], arg(data, 1).to_u64()) }
+            w.drop_fd()
+        },
+        2 => w.repeat = .None,
+        3 => w.on_key(arg(data, 2) + 8, arg(data, 3) == 1),
+        4 => {
+            w.mods = arg(data, 1) | arg(data, 2) | arg(data, 3)
+            w.layout = arg(data, 4)
+        },
+        5 => {
+            w.repeat_rate = signed(arg(data, 0))
+            w.repeat_delay = signed(arg(data, 1))
+        },
+        _ => (),
+    }
+}
+
+priv fn Wayland.read_keymap(mut w: Wayland, fd: i32, size: u64) needs { std.sys.Stdio, WayOs, std.Unsafe } {
+    if size == 0 || size > MAX_KEYMAP_BYTES { return }
+    let mapped = try WayOs.mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0)
+    match mapped {
+        .Ok(addr) => {
+            let map = std.ffi.MutPtr.from_raw<u8>(addr.to_u64())
+            let text = Vec.filled<u8>(size, 0u8)
+            let _ = WayOs.copy_out(mut text, map, size)
+            let _ = WayOs.munmap(map, size)
+            let parsed = XkbKeymap.parse(text)
+            if parsed.is_some() { w.keymap = move parsed } else { log("cannot read the compositor's keymap") }
+        },
+        .Err(err) => log("cannot map the compositor's keymap, error ${err.code}"),
+    }
+}
+
+priv fn Wayland.on_key(mut w: Wayland, code: u32, pressed: bool) {
+    if !pressed {
+        if w.repeat is .Some(r) && r.code == code { w.repeat = .None }
+        return
+    }
+    w.type_key(code)
+    let repeats = if w.keymap is .Some(m) { m.repeats(code) } else { false }
+    if repeats && w.repeat_rate > 0 { w.repeat = .Some(Repeat { code, at: w.now + w.repeat_delay.to_f64() }) }
+}
+
+/// Reports what a key means. Text comes without Ctrl only, so a shortcut never types.
+priv fn Wayland.type_key(mut w: Wayland, code: u32) {
+    let k = KeyMeaning { sym: 0, cp: 0, ctrl: false, shift: false }
+    if w.keymap is .Some(m) { k = m.meaning(code, w.mods, w.layout) } else { return }
+    let held: i32 = if k.ctrl { 1 } else { 0 }
+    if k.shift { held += 2 }
+    w.emit(EV_KEY, signed(k.sym), held, 0, 0)
+    if k.cp >= 32 && k.cp != 127 && !k.ctrl { w.emit(EV_TEXT, signed(k.cp), 0, 0, 0) }
+}
+
+/// Fires a held key once, even after a long stall, and keeps its rhythm.
+priv fn Wayland.repeat_due(mut w: Wayland) {
+    let .Some(r) = w.repeat else { return }
+    if w.closed || w.now < r.at { return }
+    w.type_key(r.code)
+    let gap = 1000.0 / w.repeat_rate.to_f64()
+    let missed = std.f64.floor((w.now - r.at) / gap)
+    w.repeat = .Some(Repeat { code: r.code, at: r.at + (missed + 1.0) * gap })
+}
+
+/// Registers murmur:dictate and murmur:cancel with Hyprland. Returns false elsewhere.
+pub fn Wayland.shortcuts_register(mut w: Wayland) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.closed || w.globals.shortcuts == 0 { return false }
+    if w.shortcuts_ready { return true }
+    let ids: [str; 2] = ["dictate", "cancel"]
+    let what: [str; 2] = ["Hold to dictate", "Cancel dictation"]
+    for i in 0..2 {
+        let id = w.new_id(.Shortcut { index: i.to_i32() })
+        let m = WlMsg.new(w.globals.shortcuts, SHORTCUTS_REGISTER.to_u16())
+        m.put_u32(id)
+        m.put_str(ids[i])
+        m.put_str("murmur")
+        m.put_str(what[i])
+        m.put_str("")
+        w.queue(move m)
+    }
+    w.shortcuts_ready = true
+    w.flush()
+    !w.closed
+}
+
+/// Begins typing. Returns false when the compositor has no virtual keyboards.
+pub fn Wayland.type_start(mut w: Wayland, text: [u32]) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    w.start_typist(Typist.of_text(text))
+}
+
+/// Begins a paste of the clipboard into the focused app.
+pub fn Wayland.type_paste(mut w: Wayland) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    w.start_typist(Typist.of_paste())
+}
+
+priv fn Wayland.start_typist(mut w: Wayland, move t: Typist) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    w.type_stop()
+    if w.closed || w.globals.keyboards == 0 { return false }
+    w.virtual_keyboard = w.new_id(.Quiet)
+    w.request(w.globals.keyboards, KEYBOARDS_CREATE, [w.globals.seat, w.virtual_keyboard])
+    if !w.send_keymap(t.keymap()) {
+        w.type_stop()
+        return false
+    }
+    w.typist = .Some(move t)
+    w.flush()
+    !w.closed
+}
+
+/// Presses the next key. Returns false once the last one has had time to arrive.
+pub fn Wayland.type_step(mut w: Wayland) -> bool needs { std.sys.Clock, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let taken = std.mem.replace(mut w.typist, .None)
+    let .Some(t) = move taken else { return false }
+    let step = t.step()
+    w.typist = .Some(move t)
+    // The protocol counts milliseconds in 32 bits and lets them wrap.
+    let ms = (std.sys.Clock.now() / 1000000 & 0xffffffff).to_u32()
+    let going = match step {
+        .Wait => true,
+        .Keymap { map } => w.send_keymap(map),
+        .Key { code, shift, turn } => {
+            if turn { w.hold_shift(shift) }
+            w.tap(ms, code)
+            true
+        },
+        .Paste => {
+            w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, KEY_LEFT_SHIFT, 1])
+            w.hold_shift(true)
+            w.tap(ms, KEY_INSERT)
+            w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, KEY_LEFT_SHIFT, 0])
+            w.hold_shift(false)
+            true
+        },
+        .Done => false,
+    }
+    if !going || w.closed {
+        w.type_stop()
+        return false
+    }
+    w.flush()
+    true
+}
+
+pub fn Wayland.type_stop(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    let taken = std.mem.replace(mut w.typist, .None)
+    if w.virtual_keyboard == 0 { return }
+    if move taken is .Some(t) && t.holds_shift() { w.hold_shift(false) }
+    w.destroy(w.virtual_keyboard, VIRTUAL_KEYBOARD_DESTROY)
+    w.virtual_keyboard = 0
+    w.flush()
+}
+
+priv fn Wayland.hold_shift(mut w: Wayland, down: bool) {
+    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_MODIFIERS, [if down { SHIFT_MASK } else { 0 }, 0, 0, 0])
+}
+
+priv fn Wayland.tap(mut w: Wayland, ms: u32, code: u32) {
+    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, code, 1])
+    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, code, 0])
+}
+
+/// Hands the compositor a keymap for the virtual keyboard. The size counts a closing zero byte.
+priv fn Wayland.send_keymap(mut w: Wayland, map: [u8]) -> bool needs { std.sys.Stdio, ClipOs, WayOs } {
+    let made = try WayOs.memfd_create(c"murmur-keymap", MFD_CLOEXEC)
+    let .Ok(fd) = made else {
+        log("cannot create a keymap file")
+        return false
+    }
+    let whole = map.to_vec()
+    whole.push(0u8)
+    if ((try ClipOs.write_fd(fd, whole)).ok() ?? 0) != whole.len().to_i64() {
+        log("cannot write a keymap file")
+        let _ = ClipOs.close_fd(fd)
+        return false
+    }
+    w.request_fd(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEYMAP, [KEYMAP_XKB_V1, whole.len().to_u32()], fd)
+    true
+}
