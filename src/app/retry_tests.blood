@@ -1,0 +1,174 @@
+/// Drives failed dictations through the app, with a socket pair for a compositor and no speech worker.
+namespace murmur
+
+priv bundle RetryTest = { Platform, std.test.Asserts }
+
+priv linear struct Rig { a: App, peer: std.os.Fd, jobs: std.sync.Receiver<SpeechJob> }
+
+/// An empty file of the right length passes for the model.
+priv fn place_model(paths: Paths, model: Model) needs { RetryTest } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(paths.models())?
+    let file = std.sys.Fs.open(std.path.join(paths.models(), model.file), .ReadWriteCreate)?
+    let sized = try WayOs.ftruncate(file.borrow().raw_fd(), model.bytes.to_i64())
+    std.sys.Fs.close(move file)?
+    assert sized.is_ok()
+}
+
+priv fn Rig.open(root: str) -> Option<Rig> needs { RetryTest } fails { std.sys.IoError } {
+    let paths = Paths { config: root.clone(), data: root.clone(), runtime: root.clone() }
+    let model = model_by_id("parakeet")
+    place_model(paths, model)?
+    let speech = Speech.start(false)?
+    let staged = (try Stage.open()).ok() ?? .None
+    let .Some(stage) = move staged else {
+        speech.close()
+        return .None
+    }
+    let Stage { w, peer, .. } = move stage
+    let started: Option<App> = try App.start(move paths, move w, move speech)
+    match move started {
+        .Some(a) => {
+            a.gpus = device_choices([])
+            a.settings.model = model.id.clone()
+            a.settings.keep_history = false
+            let jobs = a.speech_jobs()
+            .Some(Rig { a: move a, peer: move peer, jobs: move jobs })
+        },
+        .None => {
+            std.sys.Net.close(move peer)?
+            .None
+        },
+    }
+}
+
+priv fn Rig.close(move r: Rig) needs { RetryTest } {
+    let Rig { a, peer, jobs } = move r
+    a.finish()
+    std.sync.Receiver.release(move jobs)
+    std.sys.Net.close(move peer) ?? ()
+}
+
+/// Takes what the app sent to the speech worker. Answers the sample count of each run.
+priv fn Rig.sent(r: Rig) -> Vec<u64> needs { RetryTest } {
+    let runs: Vec<u64> = []
+    while r.jobs.try_recv() is .Ok(job) {
+        match move job {
+            .Run { run } => {
+                runs.push(run.pcm.len())
+                drop_run(move run)
+            },
+            other => drop_speech_job(move other),
+        }
+    }
+    runs
+}
+
+/// Two seconds of a tone at `peak`, already handed to the engine.
+priv fn Rig.dictate(mut r: Rig, peak: f32) needs { RetryTest } {
+    r.a.pcm = []
+    for i in 0..32000 { r.a.pcm.push(if i % 40 < 20 { peak } else { -peak }) }
+    r.a.phase = .Ending
+    r.a.transcribe()
+}
+
+priv fn Rig.fail_run(mut r: Rig) needs { RetryTest } { r.a.on_speech_event(.RunFailed { job: r.a.job, ms: 1 }) }
+
+priv fn retry_story(root: str) needs { RetryTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    assert r.a.command("retry") == "error: nothing to retry\n"
+    r.dictate(0.1)
+    assert r.sent() == [32000]
+    r.fail_run()
+    assert r.a.phase is .Idle
+    assert r.a.capsule.retry
+    assert r.a.capsule.notice == "Transcription failed. Click to retry"
+
+    // A click retries, Escape leaves the audio in place, and so does another failure.
+    r.a.on_button(SURF_RECORDER, false, 270.0, 100.0)
+    assert r.a.phase is .Transcribing
+    assert r.sent() == [32000]
+    assert r.a.command("retry") == "error: busy\n"
+    r.a.cancel()
+    assert r.a.command("retry") == "ok\n"
+    r.fail_run()
+    assert r.a.capsule.retry
+
+    // A later dictation without speech does not replace it.
+    r.dictate(0.0001)
+    assert r.a.phase is .Idle
+    assert !r.a.capsule.retry
+    assert r.sent() == [32000]
+
+    assert r.a.command("retry") == "ok\n"
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+    assert r.a.said == "Hello"
+    r.a.cancel()
+    assert r.a.command("retry") == "error: nothing to retry\n"
+    r.close()
+}
+
+priv fn loss_story(root: str) needs { RetryTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.phase = .Ending
+    r.a.on_speech_event(.LoadFailed { request: r.a.load_request })
+    assert r.a.phase is .Ending
+    r.dictate(0.1)
+    r.a.on_speech_event(.LoadFailed { request: r.a.load_request })
+    assert r.a.capsule.notice == "The model did not load. Click to retry"
+    assert r.a.command("clear") == "ok\n"
+    assert r.a.command("retry") == "error: nothing to retry\n"
+
+    // Audio cut off early still reaches the engine at the length Whisper needs.
+    r.dictate(0.1)
+    r.a.phase = .Listening
+    r.a.pcm.truncate(8000)
+    std.sync.Shared.with_mutex(r.a.mic.heard) { mut h => h.failed = true }
+    r.a.tick(now_ms(), 16.0)
+    assert r.a.capsule.notice == "The microphone stopped. Click to retry"
+
+    // The Murmur window gives focus back first, and that move does not stop the text.
+    r.a.show_window()
+    r.a.win_focused = true
+    let _ = r.sent()
+    assert r.a.command("retry") == "ok\n"
+    assert r.sent() == [17600]
+    assert !r.a.win_open
+    r.a.focus_moved()
+    assert !r.a.focus_changed
+    r.a.focus_settled = 0.0
+    r.a.focus_moved()
+    assert r.a.focus_changed
+    r.close()
+}
+
+test "a failed dictation is kept until a retry succeeds" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-retry")?
+                let ran = try retry_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a lost model or microphone keeps finished speech, and clear drops it" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-retry")?
+                let ran = try loss_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}

@@ -9,6 +9,9 @@ priv const TAIL_MAX_MS: f64 = 450.0
 priv const TAIL_SPEECH_RMS: f64 = 0.012
 priv const DEAF_MS: f64 = 1500.0
 priv const NOTICE_MS: f64 = 2100.0
+priv const RETRY_NOTICE_MS: f64 = 6000.0
+priv const FOCUS_RETURN_MS: f64 = 300.0
+priv const SPEECH_PEAK: f64 = 0.003
 priv const OPEN_MS: f64 = 350.0
 priv const CLOSE_MS: f64 = 200.0
 priv const BLOOM_MS: f64 = 600.0
@@ -51,6 +54,8 @@ pub linear struct App {
     level: f64
     pcm: Vec<f32>
     chunk: Vec<f32>
+    /// The audio of the last failed dictation. It stays in memory until a dictation succeeds.
+    failed: Vec<f32>
     job: i32
     engine_used: f64
     engine_loaded: bool
@@ -73,6 +78,8 @@ pub linear struct App {
     fetch_checking: bool
     said: str
     focus_changed: bool
+    /// Focus moves before this time come from closing our own window.
+    focus_settled: f64
     pasting: bool
 
     capsule: Capsule
@@ -149,6 +156,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         level: 0.0,
         pcm: [],
         chunk: Vec.filled<f32>(65536, 0.0),
+        failed: [],
         job: 0,
         engine_used: 0.0,
         engine_loaded: false,
@@ -171,6 +179,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         fetch_checking: false,
         said: "",
         focus_changed: false,
+        focus_settled: 0.0,
         pasting: false,
         capsule: Capsule {},
         rec_open: false,
@@ -546,15 +555,28 @@ priv fn App.report_error(mut a: App, text: str) needs { Platform } {
     a.tell_tray()
 }
 
+/// Why a dictation cannot begin now, or nothing when it can.
+priv fn App.blocker(mut a: App) -> Option<str> needs { Platform } {
+    if !(a.phase is .Idle) { return .Some("busy") }
+    if a.gpus.is_empty() { return .Some("detecting hardware") }
+    if a.need_model() { return .None }
+    let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
+    a.notice(text)
+    .Some(move text)
+}
+
+priv fn App.start_capsule(mut a: App, trigger: Trigger, move capsule: Capsule) needs { Platform } {
+    if a.settings.show_recording_bar || trigger is .Button {
+        a.capsule = move capsule
+        a.show_capsule()
+    } else if a.rec_open {
+        a.close_capsule()
+    }
+}
+
 priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     if a.phase is .Listening { return "ok\n" }
-    if !(a.phase is .Idle) { return "error: busy\n" }
-    if a.gpus.is_empty() { return "error: detecting hardware\n" }
-    if !a.need_model() {
-        let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
-        a.notice(text)
-        return "error: $text\n"
-    }
+    if a.blocker() is .Some(why) { return "error: $why\n" }
     // Focus has to be back in the app that receives the text.
     if a.win_open && a.win_focused { a.hide_window() }
     if !a.mic.start(a.settings.mic) {
@@ -568,17 +590,46 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     a.level = 0.0
     a.pcm.clear()
     a.said = ""
-    if a.settings.show_recording_bar || trigger is .Button {
-        a.capsule = Capsule { still: a.still }
-        a.show_capsule()
-    } else if a.rec_open {
-        a.close_capsule()
-    }
+    a.start_capsule(trigger, Capsule { still: a.still })
     a.escape(true)
     a.load_engine()
     a.win_dirty = true
     a.tell_tray()
     "ok\n"
+}
+
+/// Transcribes the last failed dictation again with the current model and settings.
+priv fn App.retry(mut a: App, trigger: Trigger) -> str needs { Platform } {
+    if a.failed.is_empty() { return "error: nothing to retry\n" }
+    if a.blocker() is .Some(why) { return "error: $why\n" }
+    log("retrying ${a.failed.len() / RATE} s of audio")
+    let now = now_ms()
+    if a.win_open && a.win_focused {
+        a.drop_window()
+        a.focus_settled = now + FOCUS_RETURN_MS
+    }
+    a.focus_changed = false
+    a.ended = now
+    a.pcm = a.failed.clone()
+    a.start_capsule(trigger, Capsule { ms: a.pcm.len().to_f64() * 1000.0 / RATE.to_f64(), thinking: true, still: a.still })
+    a.escape(true)
+    a.load_engine()
+    a.run_speech()
+    a.tell_tray()
+    "ok\n"
+}
+
+/// Ends a dictation that went wrong, and keeps its audio when it holds speech.
+priv fn App.fail_dictation(mut a: App, why: str) needs { Platform } {
+    a.mic.stop()
+    a.settle()
+    a.report_error(why)
+    if loudest(a.pcm) < SPEECH_PEAK { return }
+    a.failed = std.mem.replace(mut a.pcm, [])
+    log("kept ${a.failed.len() / RATE} s of audio for a retry")
+    a.capsule.notice = "$why. Click to retry"
+    a.capsule.retry = true
+    a.notice_until = now_ms() + RETRY_NOTICE_MS
 }
 
 /// Ends capture. The text follows once the engine is done.
@@ -663,15 +714,19 @@ pub fn loudest(pcm: [f32]) -> f64 {
     std.f64.sqrt(best)
 }
 
-priv fn App.transcribe(mut a: App) needs { Platform } {
+pub fn App.transcribe(mut a: App) needs { Platform } {
     a.mic.stop()
     let peak = loudest(a.pcm)
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4")
-    if peak < 0.003 {
+    if peak < SPEECH_PEAK {
         a.settle()
         a.notice(if a.pcm.is_empty() { "No microphone" } else { "No speech heard" })
         return
     }
+    a.run_speech()
+}
+
+priv fn App.run_speech(mut a: App) needs { Platform } {
     // Whisper rejects clips under one second.
     let shortest = RATE * 11 / 10
     if a.pcm.len() < shortest {
@@ -682,15 +737,12 @@ priv fn App.transcribe(mut a: App) needs { Platform } {
     a.job = next_job(a.job)
     let prompt = prompt_for(a.settings.words)
     let ok = a.speech.run(a.pcm, prompt, a.settings.language, a.job)
-    if !ok {
-        a.settle()
-        a.notice("Out of memory")
-    }
+    if !ok { a.fail_dictation("Transcription failed") }
     a.win_dirty = true
 }
 
 /// Handles a report from the speech worker. Reports for older jobs are dropped.
-priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform } {
+pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform } {
     match move event {
         .Gpus { list, most_free } => {
             a.gpus = device_choices(list)
@@ -716,13 +768,20 @@ priv fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platfor
             a.engine_loaded = false
             a.engine_warm = false
             a.active_device = ""
-            if a.phase is .Listening | .Ending | .Transcribing { a.cancel() }
-            a.report_error("The model did not load")
+            let why = "The model did not load"
+            match a.phase {
+                // The run that follows loads the model again, with the last syllable included.
+                .Ending => (),
+                .Transcribing => a.fail_dictation(why),
+                .Listening | .Idle | .Typing => {
+                    if a.phase is .Listening { a.cancel() }
+                    a.report_error(why)
+                },
+            }
         },
         .RunFailed { job, .. } => {
             if !(a.phase is .Transcribing) || job != a.job { return }
-            a.settle()
-            a.report_error("Transcription failed")
+            a.fail_dictation("Transcription failed")
         },
         .Text { job, text: raw_text, .. } => {
             if !(a.phase is .Transcribing) || job != a.job { return }
@@ -738,6 +797,7 @@ pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
         a.notice("No speech heard")
         return
     }
+    a.failed = []
     if a.settings.keep_history { a.remember(text) }
     a.said = text.clone()
     if a.focus_changed {
@@ -756,6 +816,7 @@ pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
 }
 
 pub fn App.focus_moved(mut a: App) needs { Platform } {
+    if now_ms() < a.focus_settled { return }
     if a.phase is .Ending | .Transcribing { a.focus_changed = true }
     if a.phase is .Typing {
         a.way.type_stop()
@@ -799,6 +860,7 @@ priv fn App.remember(mut a: App, text: str) needs { Platform } {
 
 pub fn App.forget(mut a: App) needs { Platform } {
     a.said = ""
+    a.failed = []
     a.history.clear()
     save_history(a.paths, a.history)
     a.win.revision += 1
@@ -1146,7 +1208,7 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
     if surface == SURF_RECORDER {
         let t = if a.capsule.notice.is_empty() { rec_target(x, y) } else { RecTarget.None }
         a.capsule.hover = t
-        a.way.set_cursor(if t is .None { CUR_DEFAULT } else { CUR_POINTER })
+        a.way.set_cursor(if t is .None && !a.capsule.retry { CUR_DEFAULT } else { CUR_POINTER })
         return
     }
     let edge = a.edge_at(x, y)
@@ -1177,7 +1239,11 @@ pub fn App.on_leave(mut a: App, surface: i32) {
 
 pub fn App.on_button(mut a: App, surface: i32, pressed: bool, x: f64, y: f64) needs { Platform } {
     if surface == SURF_RECORDER {
-        if pressed || !a.capsule.notice.is_empty() { return }
+        if pressed { return }
+        if !a.capsule.notice.is_empty() {
+            if a.capsule.retry { let _ = a.retry(.Button) }
+            return
+        }
         match rec_target(x, y) {
             .Cancel => a.cancel(),
             .Accept => a.accept(),
@@ -1369,9 +1435,7 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
         a.hear(now, dt)
         let ms = now - a.began
         if a.mic.take_error() || (a.phase is .Listening && ms > DEAF_MS && a.pcm.is_empty()) {
-            a.mic.stop()
-            a.settle()
-            a.report_error("No microphone")
+            a.fail_dictation(if a.pcm.is_empty() { "No microphone" } else { "The microphone stopped" })
         } else if a.phase is .Listening && ms > LONGEST_MS {
             a.accept()
         } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, now) {
@@ -1422,6 +1486,7 @@ pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
         "stop" => a.accept(),
         "toggle" => if a.phase is .Listening { a.accept() } else { return a.listen(.Command) },
         "cancel" => a.cancel(),
+        "retry" => return a.retry(.Command),
         "show" => a.show_window(),
         "hide" => a.hide_window(),
         "quit" => a.quit = true,

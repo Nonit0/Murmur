@@ -2,7 +2,6 @@
 
 ## 0.4 Everyday reliability
 
-- [ ] Retry a failed dictation from the audio still in memory.
 - [ ] Add a shortcut that pastes the last dictation.
 - [ ] Add language selection in Settings.
 - [ ] Learn dictionary words from corrections.

@@ -1,7 +1,7 @@
 /// Drives the Wayland client against a compositor made of a socket pair.
 namespace murmur
 
-priv bundle WayTest = { std.sys.Host, std.tasks.Tasks, ClipOs, WayOs, std.Unsafe }
+pub bundle WayTest = { std.sys.Host, std.tasks.Tasks, ClipOs, WayOs, std.Unsafe }
 
 priv const KEYMAP: str = """
 xkb_keymap {
@@ -65,7 +65,7 @@ priv const MOD2: u32 = 16
 priv const MOD5: u32 = 128
 
 @derive(Eq)
-priv struct Request {
+pub struct Request {
     id: u32
     opcode: u32
     data: Vec<u8>
@@ -208,13 +208,13 @@ priv fn send_keymap(peer: std.os.Fd, keyboard: u32, text: str) needs { ClipOs, W
     let _ = ClipOs.close_fd(fd)
 }
 
-priv linear struct Stage {
+pub linear struct Stage {
     w: Wayland
     peer: std.os.Fd
     seen: Vec<Request>
 }
 
-priv fn Stage.open() -> Option<Stage> needs { WayTest } fails { std.sys.IoError } {
+pub fn Stage.open() -> Option<Stage> needs { WayTest } fails { std.sys.IoError } {
     let (ours, peer) = std.sys.Unix.pair()?
     let seen: Vec<Request> = []
     let opened = scope {

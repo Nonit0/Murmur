@@ -72,6 +72,8 @@ Click the tray drop to open the window. In Dictionary, pair what Murmur hears wi
 
 If you switch windows on Hyprland after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation.
 
+If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
+
 Run `murmur status` to see the loaded model and device, and `murmur help` for every command. If your desktop has no global shortcuts, bind a key to `murmur toggle`.
 
 ## Models
