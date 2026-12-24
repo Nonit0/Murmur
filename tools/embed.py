@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Writes font_data.blood from the bundled fonts, the artwork and Python's Unicode tables.
+"""Writes src/font/data.blood from the bundled fonts, the artwork and Python's Unicode tables.
 
-Usage: embed.py ASSETS_DIR > font_data.blood
+Usage: embed.py ASSETS_DIR > src/font/data.blood
 Needs woff2_compress on PATH.
 """
 import base64, pathlib, shutil, struct, subprocess, sys, tempfile, unicodedata

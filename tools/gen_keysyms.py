@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes keysym_names.blood from the system's xkbcommon header and library. Run it only to refresh the table."""
+"""Writes src/wayland/keysym_names.blood from the system's xkbcommon header and library. Run it only to refresh the table."""
 import ctypes, re, sys
 
 lib = ctypes.CDLL("libxkbcommon.so.0")
