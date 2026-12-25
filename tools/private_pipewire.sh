@@ -8,11 +8,14 @@
 # PW_TEST_RATE sets the graph rate. PW_TEST_CHANNELS sets the channels of the tone, such as "FL FR".
 # PW_TEST_RELIABLE=true gives the link one IO slot instead of two. PW_TEST_DSP=false makes WirePlumber ask for 16 kHz
 # instead of the graph rate. PW_TEST_LOG names a directory that receives the logs.
+#
+# On PipeWire 1.0 the tone can stop its own timer while the machine is busy, and then stays silent for every client. Run
+# the command again when that happens.
 set -euo pipefail
 dir=$(mktemp -d "${XDG_RUNTIME_DIR:?}/murmur-pipewire.XXXXXX")
 unset PIPEWIRE_REMOTE PIPEWIRE_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY PULSE_SERVER
 export XDG_RUNTIME_DIR=$dir XDG_STATE_HOME=$dir/state XDG_CONFIG_HOME=$dir/config
-mkdir -p "$dir/state" "$dir/config/pipewire/pipewire.conf.d" "$dir/config/wireplumber/wireplumber.conf.d"
+mkdir -p "$dir/state" "$dir/config/pipewire/pipewire.conf.d" "$dir/config/wireplumber/wireplumber.conf.d" "$dir"/config/wireplumber/{main,policy,bluetooth}.lua.d
 cat > "$dir/config/pipewire/pipewire.conf.d/test.conf" <<CONF
 context.properties = {
 	module.jackdbus-detect = false
@@ -50,6 +53,19 @@ wireplumber.settings = {
 	node.features.audio.no-dsp = $([ "${PW_TEST_DSP:-true}" = true ] && echo false || echo true)
 }
 CONF
+cat > "$dir/config/wireplumber/policy.lua.d/80-test.lua" <<CONF
+default_policy.policy["audio.no-dsp"] = $([ "${PW_TEST_DSP:-true}" = true ] && echo false || echo true)
+CONF
+cat > "$dir/config/wireplumber/main.lua.d/80-test.lua" <<CONF
+alsa_monitor.enabled = false
+v4l2_monitor.enabled = false
+libcamera_monitor.enabled = false
+default_access.properties["enable-flatpak-portal"] = false
+CONF
+echo 'bluez_monitor.enabled = false' > "$dir/config/wireplumber/bluetooth.lua.d/80-test.lua"
+# WirePlumber 0.4 has no profiles. The files above keep it off the hardware.
+policy=(-p policy)
+wireplumber --help | grep -q -- --profile || policy=()
 pids=()
 cleanup() {
 	for pid in "${pids[@]}"; do kill "$pid" 2> /dev/null || true; done
@@ -64,7 +80,7 @@ for _ in $(seq 100); do
 	[ -S "$dir/pipewire-0" ] && break
 	sleep 0.05
 done
-wireplumber -p policy > "$dir/wireplumber.log" 2>&1 &
+wireplumber "${policy[@]}" > "$dir/wireplumber.log" 2>&1 &
 pids+=($!)
 ready=
 for _ in $(seq 100); do

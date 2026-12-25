@@ -6,6 +6,8 @@ priv const PW_CLIENT: u32 = 1
 priv const PW_NODE: u32 = 2
 priv const PW_VERSION: i32 = 4
 priv const CLIENT_NODE_VERSION: i32 = 6
+/// The version for PipeWire 1.0. Up to this one, the server wakes the nodes that wait for ours.
+priv const CLIENT_NODE_LEGACY: i32 = 4
 
 priv const CORE_HELLO: u32 = 1
 priv const CORE_PONG: u32 = 3
@@ -15,6 +17,7 @@ priv const NODE_UPDATE: u32 = 2
 priv const NODE_PORT_UPDATE: u32 = 3
 priv const NODE_SET_ACTIVE: u32 = 4
 
+priv const ON_CORE_INFO: u32 = 0
 priv const ON_CORE_PING: u32 = 2
 priv const ON_CORE_ERROR: u32 = 3
 priv const ON_CORE_REMOVE_ID: u32 = 4
@@ -397,8 +400,12 @@ pub linear struct PwSession {
     told_generation: i64
     mems: Map<u32, i32>
     signal: i32
+    /// Tells PipeWire 1.0 that this node is done with a cycle.
+    finished: i32
     activation: Option<PwMap>
     position: Option<PwMap>
+    source: str
+    asked: bool
     running: bool
     port_config: Option<Pod>
     raw_port: bool
@@ -431,8 +438,11 @@ pub fn PwSession.new(move sock: std.os.Fd, live: u64, verbose: bool) -> PwSessio
         told_generation: 0,
         mems: Map.new<u32, i32>(),
         signal: -1,
+        finished: -1,
         activation: .None,
         position: .None,
+        source: "",
+        asked: false,
         running: false,
         port_config: .None,
         raw_port: false,
@@ -453,14 +463,14 @@ pub fn PwSession.new(move sock: std.os.Fd, live: u64, verbose: bool) -> PwSessio
 
 pub fn PwSession.close(move s: PwSession) needs { std.sys.Net, ClipOs, WayOs, std.Unsafe } {
     s.rest()
-    let PwSession { sock, io_buf, cmsg_buf, iov_buf, rx_fds, mems, signal, activation, position, mixes, .. } = move s
+    let PwSession { sock, io_buf, cmsg_buf, iov_buf, rx_fds, mems, signal, finished, activation, position, mixes, .. } = move s
     for m in mut mixes {
         m.drop_buffers()
         m.drop_io()
     }
     if position is .Some(map) { map.close() }
     if activation is .Some(map) { map.close() }
-    if signal >= 0 { let _ = ClipOs.close_fd(signal) }
+    for fd in [signal, finished] { if fd >= 0 { let _ = ClipOs.close_fd(fd) } }
     mems.for_each { _, fd => { let _ = ClipOs.close_fd(fd) } }
     for fd in rx_fds { if fd >= 0 { let _ = ClipOs.close_fd(fd) } }
     ClipOs.free(io_buf)
@@ -471,9 +481,14 @@ pub fn PwSession.close(move s: PwSession) needs { std.sys.Net, ClipOs, WayOs, st
 
 priv fn PwSession.trace(s: PwSession, msg: str) needs { std.sys.Stdio } { if s.verbose { log(msg) } }
 
-/// Tells the graph this node sits cycles out.
+/// PipeWire 1.0 leaves the version out of its activation record, and its graph waits for every node in every cycle.
+priv fn PwSession.is_synchronous(s: PwSession) -> bool needs { std.Unsafe } {
+    if s.activation is .Some(act) { act.get(ACT_SERVER_VERSION) == 0 } else { false }
+}
+
+/// Tells the graph this node sits cycles out. PipeWire 1.0 has no such state and hears from it until the node leaves.
 priv fn PwSession.rest(mut s: PwSession) needs { std.Unsafe } {
-    if s.running && s.activation is .Some(act) {
+    if s.running && !s.is_synchronous() && s.activation is .Some(act) {
         act.put(ACT_STATUS, ACT_INACTIVE)
         std.sync.fence(.SeqCst)
     }
@@ -545,13 +560,36 @@ priv fn PwSession.send(mut s: PwSession, id: u32, opcode: u32, move args: Vec<Po
     if sent is .Err(err) { fail io_fail("cannot write to PipeWire", err) }
 }
 
-pub fn PwSession.greet(mut s: PwSession, source: str) needs { std.sys.Net } fails { PwFail } {
-    let props: Vec<(str, str)> = [
+priv fn client_props() -> Vec<(str, str)> {
+    [
         ("application.name", "Murmur"),
         ("node.name", "murmur"),
         ("media.name", "Murmur dictation"),
         ("media.type", "Audio"),
         ("media.category", "Capture"),
+    ]
+}
+
+/// Says hello. The stream follows once PipeWire names its version.
+pub fn PwSession.greet(mut s: PwSession, source: str) needs { std.sys.Net } fails { PwFail } {
+    s.source = source.clone()
+    s.send(PW_CORE, CORE_HELLO, [.Int(PW_VERSION)])?
+    s.send(PW_CLIENT, CLIENT_UPDATE_PROPERTIES, [pod_dict(client_props())])?
+}
+
+/// The client-node interface to ask for.
+priv fn client_node_version(server: str) -> i32 {
+    let parts = server.split(".")
+    let major = if parts.len() > 0 { std.num.parse_u64(parts[0]) ?? 1 } else { 1 }
+    let minor = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 2 } else { 2 }
+    if major == 0 || (major == 1 && minor < 2) { CLIENT_NODE_LEGACY } else { CLIENT_NODE_VERSION }
+}
+
+priv fn PwSession.create_stream(mut s: PwSession, server: str) needs { std.sys.Net } fails { PwFail } {
+    if s.asked { return }
+    s.asked = true
+    let props = client_props()
+    props.append_move([
         ("media.role", "Communication"),
         ("media.class", "Stream/Input/Audio"),
         ("node.latency", "256/16000"),
@@ -561,14 +599,12 @@ pub fn PwSession.greet(mut s: PwSession, source: str) needs { std.sys.Net } fail
         ("node.async", "true"),
         ("stream.is-live", "true"),
         ("stream.capture.sink", "false"),
-    ]
-    if !source.is_empty() { props.push(("target.object", source.clone())) }
-    s.send(PW_CORE, CORE_HELLO, [.Int(PW_VERSION)])?
-    s.send(PW_CLIENT, CLIENT_UPDATE_PROPERTIES, [pod_dict(props[0..5])])?
+    ])
+    if !s.source.is_empty() { props.push(("target.object", s.source.clone())) }
     s.send(PW_CORE, CORE_CREATE_OBJECT, [
         .Text("client-node"),
         .Text("PipeWire:Interface:ClientNode"),
-        .Int(CLIENT_NODE_VERSION),
+        .Int(client_node_version(server)),
         pod_dict(props),
         .Int(PW_NODE.to_i32()),
     ])?
@@ -784,6 +820,12 @@ pub fn PwSession.handle(mut s: PwSession, m: PwMessage) needs { AudioPlatform } 
 priv fn PwSession.dispatch(mut s: PwSession, id: u32, opcode: u32, move args: PodArgs) needs { AudioPlatform } fails { PwFail } {
     if id == PW_CORE {
         match opcode {
+            ON_CORE_INFO => {
+                for _ in 0..4 { let _ = args.next()? }
+                let server = args.text()?
+                s.trace("microphone talks to PipeWire $server")
+                s.create_stream(server)?
+            },
             ON_CORE_PING => s.send(PW_CORE, CORE_PONG, [args.next()?, args.next()?])?,
             ON_CORE_ERROR => {
                 let _ = args.int()?
@@ -861,17 +903,21 @@ priv fn PwSession.set_transport(mut s: PwSession, move args: PodArgs) needs { Au
     let signal = s.claim_fd(args.fd()?)?
     if s.signal >= 0 { let _ = ClipOs.close_fd(s.signal) }
     s.signal = signal
-    let _ = args.fd()?
+    let finished = args.fd()?
+    if s.finished >= 0 { let _ = ClipOs.close_fd(s.finished) }
+    s.finished = -1
+    if finished >= 0 { s.finished = s.claim_fd(finished)? }
     let map = s.map_io(mut args, ACTIVATION_SIZE)?
     if s.activation is .Some(old) { old.close() }
     s.activation = map
-    if map is .Some(act) { act.put(ACT_CLIENT_VERSION, 1) }
+    if map is .Some(act) && !s.is_synchronous() { act.put(ACT_CLIENT_VERSION, 1) }
     s.follow_driver()
 }
 
 /// Says whose clock this node now runs on. A driver only wakes nodes that name it here.
 priv fn PwSession.follow_driver(s: PwSession) needs { std.Unsafe } {
     let (.Some(act), .Some(pos)) = (s.activation, s.position) else { return }
+    if s.is_synchronous() { return }
     act.put(ACT_ACTIVE_DRIVER, pos.get(CLOCK_ID))
 }
 
@@ -919,17 +965,17 @@ priv fn PwSession.command(mut s: PwSession, move value: Pod) needs { AudioPlatfo
     }
 }
 
-/// Joins the graph. Without the asynchronous flag the graph would wait for this node to wake its neighbors.
+/// Joins the graph. A server that knows asynchronous nodes has to treat this one as such.
 priv fn PwSession.begin(mut s: PwSession) needs { AudioPlatform } fails { PwFail } {
     if s.running { return }
     let .Some(act) = s.activation else { fail PwFail { why: "the stream started before its activation record arrived" } }
-    if act.get(ACT_SERVER_VERSION) < 1 || (act.get(ACT_FLAGS) & FLAG_ASYNC) == 0 {
-        fail PwFail { why: "PipeWire 1.2 or later is required" }
+    if !s.is_synchronous() && (act.get(ACT_FLAGS) & FLAG_ASYNC) == 0 { fail PwFail { why: "PipeWire did not make the stream asynchronous" } }
+    if !s.is_synchronous() {
+        let stale: [u8; 8] = [0u8; 8]
+        if (try ClipOs.read_fd(s.signal, mut stale)).is_ok() { s.trace("microphone drops a wakeup from before it started") }
+        act.put(ACT_STATUS, ACT_FINISHED)
+        std.sync.fence(.SeqCst)
     }
-    let stale: [u8; 8] = [0u8; 8]
-    if (try ClipOs.read_fd(s.signal, mut stale)).is_ok() { s.trace("microphone drops a wakeup from before it started") }
-    act.put(ACT_STATUS, ACT_FINISHED)
-    std.sync.fence(.SeqCst)
     s.running = true
 }
 
@@ -1009,11 +1055,27 @@ priv fn PwSession.use_buffers(mut s: PwSession, move args: PodArgs) needs { WayO
     }
 }
 
+/// Hands the graph on. PipeWire 1.0 marks the node as finished itself once it hears so.
+priv fn PwSession.finish_cycle(s: PwSession) needs { std.sys.Clock, ClipOs, std.Unsafe } {
+    let .Some(act) = s.activation else { return }
+    act.put_time(ACT_FINISH_TIME, std.sys.Clock.now())
+    std.sync.fence(.SeqCst)
+    if s.is_synchronous() {
+        let _ = ClipOs.write_fd(s.finished, [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) ?? 0
+    } else if act.get(ACT_STATUS) == ACT_AWAKE {
+        act.put(ACT_STATUS, ACT_FINISHED)
+    }
+}
+
 /// Runs once per graph cycle. A cycle that starts while the last one still runs only costs this node, never the graph.
 pub fn PwSession.cycle(mut s: PwSession, heard: std.sync.Shared<std.sync.Mutex<Heard>>) needs { AudioPlatform } fails { PwFail } {
     let count: [u8; 8] = [0u8; 8]
     let got = try ClipOs.read_fd(s.signal, mut count)
-    if !(got is .Ok(8)) || !s.running { return }
+    if !(got is .Ok(8)) { return }
+    if !s.running {
+        if s.is_synchronous() { s.finish_cycle() }
+        return
+    }
     let (.Some(act), .Some(pos)) = (s.activation, s.position) else { return }
     if count[0] > 1u8 { s.trace("microphone woke late for ${count[0]} cycles") }
     std.sync.fence(.SeqCst)
@@ -1023,9 +1085,7 @@ pub fn PwSession.cycle(mut s: PwSession, heard: std.sync.Shared<std.sync.Mutex<H
     s.mix_down(pos.get(CLOCK_CYCLE), if s.raw_port { MAX_BLOCK } else { pos.get(CLOCK_DURATION).to_u64() })
     let rate = if s.raw_port { SPEECH_RATE } else { pos.get(CLOCK_RATE_DENOM) }
     act.put(ACT_PROCESS_STATUS, NEED_DATA)
-    act.put_time(ACT_FINISH_TIME, std.sys.Clock.now())
-    std.sync.fence(.SeqCst)
-    if act.get(ACT_STATUS) == ACT_AWAKE { act.put(ACT_STATUS, ACT_FINISHED) }
+    s.finish_cycle()
     s.cycles += 1
     if s.mono.is_empty() { return }
     if rate == 0 || rate > MAX_AUDIO_RATE { fail PwFail { why: "the audio graph runs at $rate Hz" } }
