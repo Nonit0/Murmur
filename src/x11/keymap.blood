@@ -1,0 +1,121 @@
+/// Reads the keymap an X server holds, and finds the key that types a character.
+namespace murmur
+
+@derive(Copy, Eq)
+pub struct XStroke { code: u32, shift: bool }
+
+pub struct XKeys {
+    map: XkbKeymap
+    /// The real modifiers each key sets.
+    modmap: Map<u32, u32>
+    first: u32
+    last: u32
+}
+
+/// What each keysym types. Those in the Latin-1 and Unicode ranges say so themselves.
+priv fn sym_chars() -> Map<u32, u32> {
+    let chars = Map.new<u32, u32>()
+    load_names().for_each { _, s => if s.cp != 0 { chars.insert(s.sym, s.cp) } }
+    chars
+}
+
+priv fn sym_named(chars: Map<u32, u32>, sym: u32) -> XkbSym {
+    let own = char_of_sym(sym)
+    XkbSym { sym, cp: if own != 0 { own } else { chars.get_cloned(sym) ?? 0 } }
+}
+
+/// Reads one key type and steps past it.
+priv fn read_type(data: [u8], mut at: u64) -> XkbType {
+    let mods = x_u8(data, at)
+    let count = x_u8(data, at + 5).to_u64()
+    let keeps_any = x_u8(data, at + 6) != 0
+    at += 8
+    let entries: Vec<TypeEntry> = []
+    for i in 0..count {
+        let e = at + i * 8
+        let keeps = if keeps_any { x_u8(data, at + count * 8 + i * 4) } else { 0 }
+        if x_u8(data, e) != 0 { entries.push(TypeEntry { mods: x_u8(data, e + 1), keeps, level: x_u8(data, e + 2).to_u64() + 1 }) }
+    }
+    at += count * if keeps_any { 12 } else { 8 }
+    XkbType { mods, entries: move entries }
+}
+
+/// Reads one key and steps past it.
+priv fn read_key(data: [u8], mut at: u64, chars: Map<u32, u32>) -> XkbKey {
+    let count = x_u8(data, at + 4) & 15
+    let width = x_u8(data, at + 5).to_u64()
+    let total = x_u16(data, at + 6).to_u64()
+    let groups: Vec<KeyGroup> = []
+    for g in 0..std.num.min(count, 4).to_u64() {
+        let syms: Vec<XkbSym> = []
+        for level in 0..width { syms.push(sym_named(chars, x_u32(data, at + 8 + (g * width + level) * 4))) }
+        while !syms.is_empty() && syms[syms.len() - 1].sym == 0 { syms.truncate(syms.len() - 1) }
+        groups.push(KeyGroup { type_name: "t${x_u8(data, at + g)}", syms: move syms })
+    }
+    at += 8 + total * 4
+    XkbKey { groups: move groups, repeats: true, virtual_mods: 0 }
+}
+
+/// Reads the answer to a request for key types, symbols, and the modifier map.
+pub fn XKeys.read(data: [u8]) -> Option<XKeys> {
+    if data.len() < 40 { return .None }
+    let chars = sym_chars()
+    let types = Map.new<str, XkbType>()
+    let keys = Map.new<u32, XkbKey>()
+    let modmap = Map.new<u32, u32>()
+    let at: u64 = 40
+    for i in 0..x_u8(data, 15) { types.insert("t${x_u8(data, 14) + i}", read_type(data, mut at)) }
+    for i in 0..x_u8(data, 20) { keys.insert(x_u8(data, 17) + i, read_key(data, mut at, chars)) }
+    for i in 0..x_u8(data, 33).to_u64() { modmap.insert(x_u8(data, at + i * 2), x_u8(data, at + i * 2 + 1)) }
+    if keys.is_empty() || at > data.len() { return .None }
+    .Some(XKeys { map: XkbKeymap { keys: move keys, types: move types }, modmap: move modmap, first: x_u8(data, 10), last: x_u8(data, 11) })
+}
+
+/// The symbol a key gives on its own in the first layout.
+pub fn XKeys.sym_at(k: XKeys, code: u32) -> u32 { k.map.meaning(code, 0, 0).sym }
+
+pub fn XKeys.codes_of(k: XKeys, syms: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for code in k.first..=k.last {
+        let sym = k.sym_at(code)
+        for s in syms { if sym == s { out.push(code) } }
+    }
+    out
+}
+
+/// Keys that mean nothing, highest first. Murmur lends them characters the layout has no key for.
+pub fn XKeys.spares(k: XKeys) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..=k.last - k.first {
+        let code = k.last - i
+        let used = (k.modmap.get_cloned(code) ?? 0) != 0
+        if k.map.keys.get_view(code) is .Some(key) { for g in key.groups { if !g.syms.is_empty() { used = true } } }
+        if !used { out.push(code) }
+    }
+    out
+}
+
+/// The key for each character, alone or with Shift, while the locks and layout in `state` are on.
+pub fn XKeys.strokes(k: XKeys, state: u32) -> Map<u32, XStroke> {
+    let out = Map.new<u32, XStroke>()
+    for shift in [false, true] {
+        for code in k.first..=k.last {
+            let m = k.map.meaning(code, (state & REAL_MODS) | if shift { MOD_SHIFT } else { 0 }, x_group(state))
+            let keypad = m.sym >= 0xff80 && m.sym <= 0xffbd
+            if m.cp >= 32 && !keypad && !out.contains(m.cp) { out.insert(m.cp, XStroke { code, shift }) }
+        }
+    }
+    out
+}
+
+/// The layout an event's state names.
+pub fn x_group(state: u32) -> u32 { (state >> 13) & 3 }
+
+/// The character to lend a key for `cp`. A letter brings its other case, because Caps Lock would swap it anyway.
+priv fn lent_char(cp: u32) -> u32 {
+    let low = lower_cp(cp)
+    if upper_cp(low) == cp { low } else { cp }
+}
+
+/// The symbols a lent key gives alone and with Shift. 0 clears the key.
+priv fn lent_syms(cp: u32) -> (u32, u32) { if cp == 0 { (0, 0) } else { (sym_of_char(cp), sym_of_char(upper_cp(cp))) } }

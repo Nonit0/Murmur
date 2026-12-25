@@ -14,6 +14,7 @@ pub const EV_FRAME: i32 = 10
 pub const EV_SHORTCUT: i32 = 12
 pub const EV_SCALE: i32 = 17
 pub const EV_REC_CONFIGURE: i32 = 18
+pub const EV_FOCUS: i32 = 19
 
 pub const TRAY_ACTIVATE: i32 = 1
 pub const TRAY_OPEN: i32 = 2

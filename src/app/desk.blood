@@ -1,0 +1,83 @@
+/// The display server Murmur runs on, Wayland or X11, behind one set of calls.
+namespace murmur
+
+/// One connection, on one of the two sides.
+pub linear struct Desk {
+    way: Vec<Wayland>
+    x11: Vec<X11>
+}
+
+/// Wayland sessions run an X server too, for older apps, so X11 is used only when no compositor is in sight.
+pub fn uses_x11(wayland: str, display: str, session: str, compositor: bool) -> bool {
+    !display.is_empty() && wayland.is_empty() && (session == "x11" || (session != "wayland" && !compositor))
+}
+
+pub fn Desk.open() -> Option<Desk> needs { Platform } {
+    let display = std.sys.Env.var("DISPLAY") ?? ""
+    let compositor = std.sys.Fs.exists(std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/", "wayland-0")) ?? false
+    if uses_x11(std.sys.Env.var("WAYLAND_DISPLAY") ?? "", display, std.sys.Env.var("XDG_SESSION_TYPE") ?? "", compositor) {
+        let opened = X11.open(display)
+        return if move opened is .Some(x) { .Some(Desk.of_x11(move x)) } else { .None }
+    }
+    let opened = Wayland.open()
+    if move opened is .Some(w) { .Some(Desk.of_wayland(move w)) } else { .None }
+}
+
+pub fn Desk.of_wayland(move w: Wayland) -> Desk {
+    let d = Desk { way: [], x11: [] }
+    d.way.push(move w)
+    move d
+}
+
+pub fn Desk.of_x11(move x: X11) -> Desk {
+    let d = Desk { way: [], x11: [] }
+    d.x11.push(move x)
+    move d
+}
+
+pub fn Desk.close(move d: Desk) needs { Platform } {
+    let Desk { way, x11 } = move d
+    for w in move way { w.close() }
+    for x in move x11 { x.close() }
+}
+
+pub fn Desk.on_x11(d: Desk) -> bool { d.way.is_empty() }
+
+pub fn Desk.fd(d: Desk) -> i32 { if d.on_x11() { d.x11[0].fd() } else { d.way[0].fd() } }
+pub fn Desk.is_open(d: Desk) -> bool { if d.on_x11() { d.x11[0].is_open() } else { d.way[0].is_open() } }
+pub fn Desk.has_pending_writes(d: Desk) -> bool { if d.on_x11() { d.x11[0].has_pending_writes() } else { d.way[0].has_pending_writes() } }
+
+/// Milliseconds until `pump` has something to do on its own.
+pub fn Desk.next_due_ms(d: Desk, now: f64) -> Option<f64> { if d.on_x11() { d.x11[0].next_due_ms(now) } else { d.way[0].next_repeat_ms(now) } }
+pub fn Desk.pump(mut d: Desk, now: f64) -> Vec<[i32; 5]> needs { Platform } { if d.on_x11() { d.x11[0].pump(now) } else { d.way[0].pump(now) } }
+
+/// Shows `pw` by `ph` pixels at a logical size of `lw` by `lh`.
+pub fn Desk.present(mut d: Desk, surface: i32, px: [u32], pw: i32, ph: i32, lw: i32, lh: i32) -> bool needs { Platform } {
+    if d.on_x11() { d.x11[0].present(surface, px, pw, ph) } else { d.way[0].present(surface, px, pw, ph, lw, lh) }
+}
+
+pub fn Desk.win_open(mut d: Desk, w: i32, h: i32) -> bool needs { Platform } { if d.on_x11() { d.x11[0].win_open(w, h) } else { d.way[0].win_open(w, h) } }
+pub fn Desk.win_close(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].win_close() } else { d.way[0].win_close() } }
+pub fn Desk.win_move(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].win_move() } else { d.way[0].win_move() } }
+pub fn Desk.win_resize(mut d: Desk, edges: i32) needs { Platform } { if d.on_x11() { d.x11[0].win_resize(edges) } else { d.way[0].win_resize(edges) } }
+
+/// Brings an open window to the front. Wayland leaves that to the compositor.
+pub fn Desk.win_raise(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].win_raise() } }
+
+pub fn Desk.rec_open(mut d: Desk, w: i32, h: i32) -> bool needs { Platform } { if d.on_x11() { d.x11[0].rec_open(w, h) } else { d.way[0].rec_open(w, h) } }
+pub fn Desk.rec_close(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].rec_close() } else { d.way[0].rec_close() } }
+
+/// Clicks outside this rectangle go to the app below the recorder.
+pub fn Desk.rec_input(mut d: Desk, x: i32, y: i32, w: i32, h: i32) needs { Platform } {
+    if d.on_x11() { d.x11[0].rec_input(x, y, w, h) } else { d.way[0].rec_input(x, y, w, h) }
+}
+
+pub fn Desk.set_cursor(mut d: Desk, kind: i32) needs { Platform } { if d.on_x11() { d.x11[0].set_cursor(kind) } else { d.way[0].set_cursor(kind) } }
+
+/// Whether the desktop reports our shortcuts. Elsewhere the portal has to.
+pub fn Desk.shortcuts_register(mut d: Desk) -> bool needs { Platform } { if d.on_x11() { d.x11[0].hears_keys() } else { d.way[0].shortcuts_register() } }
+
+pub fn Desk.type_start(mut d: Desk, text: [u32]) -> bool needs { Platform } { if d.on_x11() { d.x11[0].type_start(text) } else { d.way[0].type_start(text) } }
+pub fn Desk.type_paste(mut d: Desk) -> bool needs { Platform } { if d.on_x11() { d.x11[0].type_paste() } else { d.way[0].type_paste() } }
+pub fn Desk.type_step(mut d: Desk) -> bool needs { Platform } { if d.on_x11() { d.x11[0].type_step() } else { d.way[0].type_step() } }
+pub fn Desk.type_stop(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].type_stop() } else { d.way[0].type_stop() } }

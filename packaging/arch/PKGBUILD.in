@@ -1,11 +1,11 @@
 pkgname=murmur-dictation-bin
 pkgver=@VERSION@
 pkgrel=1
-pkgdesc='Local Wayland voice dictation with Whisper and Parakeet'
+pkgdesc='Local voice dictation with Whisper and Parakeet'
 arch=('x86_64')
 url='https://github.com/mattmartinez/Murmur'
 license=('MIT' 'OFL-1.1')
-depends=('glibc' 'pipewire>=1.2' 'bash')
+depends=('glibc' 'pipewire>=1.0' 'bash')
 optdepends=('nvidia-utils: NVIDIA GPU acceleration' 'omarchy: integrated dictation shortcuts')
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/murmur-v$pkgver-linux-x86_64.tar.gz")

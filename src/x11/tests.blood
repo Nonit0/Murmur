@@ -1,0 +1,452 @@
+/// Checks the X11 client without a server. A socket pair stands in for one.
+namespace murmur
+
+priv bundle X11Test = { X11Os, WayOs, std.Unsafe, std.test.Asserts }
+
+priv const TEST_ROOT: u32 = 0x100
+priv const TEST_XI: u32 = 131
+priv const TEST_CTRL_R: u32 = 105
+priv const TEST_CAPS: u32 = 66
+priv const TEST_NUM: u32 = 77
+
+priv fn x_words(items: [u32]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for w in items { out.push_u32_le(w) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "displays on this machine have a socket and others do not" {
+    assert x_display(":0") == .Some(("/tmp/.X11-unix/X0", "0"))
+    assert x_display(":12.1") == .Some(("/tmp/.X11-unix/X12", "12"))
+    assert x_display("unix:1") == .Some(("/tmp/.X11-unix/X1", "1"))
+    for name in ["", "0", ":", ":a", "far.example:10.0"] { assert x_display(name).is_none() }
+}
+
+test "X11 is used only when no compositor is in sight" {
+    assert uses_x11("", ":0", "x11", true)
+    assert uses_x11("", ":0", "", false)
+    assert !uses_x11("wayland-1", ":0", "x11", true)
+    assert !uses_x11("", ":0", "wayland", false)
+    assert !uses_x11("", ":0", "", true)
+    assert !uses_x11("", "", "x11", false)
+}
+
+priv fn authority(family: u32, host: str, number: str, name: str, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte((family >> 8).to_u8())
+    out.push_byte((family & 0xff).to_u8())
+    for field in [std.bytes.of_str(host), std.bytes.of_str(number), std.bytes.of_str(name), data.to_vec()] {
+        out.push_byte(0u8)
+        out.push_byte(field.len().to_u8())
+        out.push_bytes(field)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "the cookie of this machine and display wins" {
+    let file = authority(256, "other", "0", X_COOKIE, [1u8])
+    file.append_move(authority(256, "here", "1", X_COOKIE, [2u8]))
+    file.append_move(authority(256, "here", "0", "XDM-AUTHORIZATION-1", [3u8]))
+    assert x_cookie(file, "here", "0") == [1u8]
+    file.append_move(authority(256, "here", "0", X_COOKIE, [4u8]))
+    assert x_cookie(file, "here", "0") == [4u8]
+    assert x_cookie(authority(65535, "", "", X_COOKIE, [5u8]), "here", "7") == [5u8]
+    assert x_cookie([], "here", "0").is_empty()
+    for n in 0..file.len() { let _ = x_cookie(file[..n], "here", "9") }
+    assert x_hello([9u8, 9u8]).len() == 12 + 20 + 4
+    assert x_hello([]).len() == 12
+}
+
+test "requests carry their length in words, and answers their own" {
+    let r = XReq.new(16, 0u8)
+    r.word(5)
+    r.tail(std.bytes.of_str("hello"))
+    let raw = r.finish()
+    assert raw.len() == 16 && x_u16(raw, 2) == 4 && raw[15] == 0u8
+    assert x_packet_len(Vec.filled<u8>(31, 0u8)).is_none()
+    let reply = x_words([X_REPLY, 3, 0, 0, 0, 0, 0, 0])
+    assert x_packet_len(reply) == .Some(44)
+    reply[0] = X_EV_KEY.to_u8()
+    assert x_packet_len(reply) == .Some(32)
+}
+
+/// A server with one 24-bit screen, and a deeper visual when `alpha` is set.
+priv fn setup_reply(alpha: bool) -> Vec<u8> {
+    let out = x_words([1 | (11u32 << 16), 0, 0, 0x400000, 0x1fffff, 0, 4 | (0xffffu32 << 16), 1 | (1u32 << 8), 0, 0])
+    out.append_move(std.bytes.of_str("test"))
+    out.append_move(x_words([0, 0]))
+    out.append_move(x_words([TEST_ROOT, 0, 0, 0, 0, 1920 | (1080u32 << 16), 0, 0, 0x21, 24 << 16 | (if alpha { 2u32 } else { 1u32 }) << 24]))
+    out.append_move(x_words([24 | (1u32 << 16), 0, 0x21, 4, 0xff0000, 0xff00, 0xff, 0]))
+    if alpha { out.append_move(x_words([32 | (1u32 << 16), 0, 0x55, 4, 0xff0000, 0xff00, 0xff, 0])) }
+    let whole = std.bytes.Bytes.from_vec(move out)
+    let n = (whole.len() - 8) / 4
+    whole.put_u16_le(6, n.to_u16())
+    std.bytes.Bytes.into_vec(move whole)
+}
+
+test "the screen with an alpha channel is chosen when there is one" {
+    let .Some(clear) = x_setup(setup_reply(true)) else {
+        assert false
+        return
+    }
+    assert clear.visual == 0x55 && clear.depth == 32 && clear.root == TEST_ROOT && clear.width == 1920 && clear.height == 1080
+    assert clear.id_base == 0x400000 && clear.max_request == 262140
+    assert x_setup(setup_reply(false)) is .Some(flat) && flat.visual == 0x21 && flat.depth == 24
+    let whole = setup_reply(true)
+    for n in 0..whole.len() { let _ = x_setup(whole[..n]) }
+}
+
+test "the scale follows the font resolution" {
+    assert x_scale("Xft.antialias:\t1\nXft.dpi:\t144\n") == 1.5
+    assert x_scale("Xft.dpi: 96") == 1.0
+    assert x_scale("Xft.dpi: 60") == 1.0
+    assert x_scale("Xft.dpi: junk") == 1.0
+    assert x_scale("") == 1.0
+}
+
+/// One key of a small keymap: its code, the modifier it sets, and its symbols alone and with Shift.
+priv fn small_keys() -> Vec<(u32, u32, u32, u32)> {
+    [
+        (9, 0, SYM_ESCAPE, 0), (24, 0, 'q', 'Q'), (47, 0, 0xf1, 0xd1), (50, MOD_SHIFT, SYM_SHIFT_L, 0), (55, 0, 'v', 'V'),
+        (64, 8, 0xffe9, 0), (TEST_CAPS, MOD_LOCK, 0xffe5, 0), (75, 0, 0xffc6, 0), (TEST_NUM, 0x10, SYM_NUM_LOCK, 0),
+        (TEST_CTRL_R, MOD_CTRL, 0xffe4, 0), (118, 0, SYM_INSERT, 0), (133, 0x40, 0xffeb, 0),
+    ]
+}
+
+/// The answer to a keymap request, with the usual two-level types and keys 8 to 201.
+priv fn keymap_reply() -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    // Alone. Shift. Shift or Caps Lock.
+    body.push_bytes([0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
+    body.push_bytes([1u8, 1u8, 0u8, 0u8, 2u8, 1u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    body.push_bytes([3u8, 3u8, 0u8, 0u8, 2u8, 2u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let mods = std.bytes.Bytes.new()
+    for code in 8u32..202u32 {
+        let key: (u32, u32, u32, u32) = (code, 0, 0, 0)
+        for k in small_keys() { if k.0 == code { key = k } }
+        let (_, mod, low, up) = key
+        if low == 0 {
+            body.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+            continue
+        }
+        let kind: u8 = if up == 0 { 0u8 } else { 2u8 }
+        body.push_bytes([kind, 0u8, 0u8, 0u8, 1u8, if up == 0 { 1u8 } else { 2u8 }, if up == 0 { 1u8 } else { 2u8 }, 0u8])
+        body.push_u32_le(low)
+        if up != 0 { body.push_u32_le(up) }
+        if mod != 0 { mods.push_bytes([code.to_u8(), mod.to_u8()]) }
+    }
+    let n_mods = mods.len() / 2
+    while mods.len() % 4 != 0 { mods.push_byte(0u8) }
+    let out = std.bytes.Bytes.from_vec(Vec.filled<u8>(40, 0u8))
+    let whole = body.len() + mods.len()
+    out.put_u32_le(4, ((whole + 8) / 4).to_u32())
+    let data = std.bytes.Bytes.into_vec(move out)
+    data[0] = 1u8
+    data[10] = 8u8
+    data[11] = 201u8
+    data[15] = 3u8
+    data[17] = 8u8
+    data[20] = 194u8
+    data[33] = n_mods.to_u8()
+    data.append_move(std.bytes.Bytes.into_vec(move body))
+    data.append_move(std.bytes.Bytes.into_vec(move mods))
+    data
+}
+
+test "the keymap finds the key for a character, with Caps Lock too" {
+    let .Some(k) = XKeys.read(keymap_reply()) else {
+        assert false
+        return
+    }
+    let plain = k.strokes(0)
+    assert plain.get_cloned('q') == .Some(XStroke { code: 24, shift: false })
+    assert plain.get_cloned('Q') == .Some(XStroke { code: 24, shift: true })
+    assert plain.get_cloned(0xd1) == .Some(XStroke { code: 47, shift: true })
+    assert plain.get_cloned(0xe1).is_none()
+    let caps = k.strokes(MOD_LOCK)
+    assert caps.get_cloned('Q') == .Some(XStroke { code: 24, shift: false })
+    assert caps.get_cloned('q') == .Some(XStroke { code: 24, shift: true })
+    assert k.modmap.get_cloned(133) == .Some(0x40) && k.codes_of([0xffe4]) == [TEST_CTRL_R]
+    assert k.spares()[0] == 201 && !k.spares().contains(24)
+    let raw = keymap_reply()
+    for n in 0..raw.len() / 16 { let _ = XKeys.read(raw[..n * 16]) }
+}
+
+test "a lent key carries both cases of a letter" {
+    assert lent_char(0xc1) == 0xe1 && lent_char(0xe1) == 0xe1
+    assert lent_syms(0xe1) == (0xe1, 0xc1)
+    assert lent_syms('@') == (0x40, 0x40)
+    assert lent_syms(0x1f642) == (0x101f642, 0x101f642)
+    assert lent_syms(0) == (0, 0)
+}
+
+test "a window without a compositor takes the shape of its solid pixels" {
+    let (o, c) = (0xffffffffu32, 0x10000000u32)
+    assert x_solid([c, o, o, c, o, o, o, o, o], 3) == [[1, 0, 2, 2], [0, 2, 3, 1]]
+    assert x_solid([c, c], 2).is_empty()
+    let px = Vec.filled<u32>(400, 0xffffffffu32)
+    x_round(mut px, 20, 20, 5.0)
+    assert px[0] == 0 && px[19] == 0 && px[399] == 0 && px[10] == 0xffffffffu32 && px[210] == 0xffffffffu32
+}
+
+/// Plays the server for a client that is past its handshake.
+priv linear struct XBench { x: X11, peer: std.os.Fd }
+
+priv fn XBench.open() -> XBench needs { X11Test, std.sys.Unix } fails { std.sys.IoError } {
+    let (near, far) = std.sys.Unix.pair_nonblocking()?
+    let x = X11.over(move near, [])
+    x.tx.clear()
+    x.setup = XSetup { id_base: 0x400000, max_request: 262140, root: TEST_ROOT, width: 1920, height: 1080, visual: 0x55, depth: 32 }
+    x.exts = XExts { input: TEST_XI, keys: 132 }
+    x.helper = 0x400001
+    x.keys = XKeys.read(keymap_reply())
+    let n: u32 = 200
+    for name in X11.atom_names() {
+        x.atoms.insert(name.clone(), n)
+        n += 1
+    }
+    XBench { x: move x, peer: move far }
+}
+
+priv fn XBench.close(move b: XBench) needs { X11Test } {
+    let XBench { x, peer } = move b
+    std.sys.Net.close(move peer) ?? ()
+    x.close()
+}
+
+priv fn XBench.tell(b: XBench, items: [u32]) needs { X11Test } { std.sys.Net.send(b.peer, x_words(items)) ?? () }
+
+/// A key event of XInput, which every client hears.
+priv fn XBench.key(b: XBench, code: u32, down: bool) needs { X11Test } {
+    b.tell([X_EV_GENERIC | (TEST_XI << 8), 0, if down { X_RAW_PRESS } else { X_RAW_RELEASE }, 0, code, 0, 0, 0])
+}
+
+/// Answers the next request before it is made, because the client waits for the answer.
+priv fn XBench.answer(b: XBench, items: [u32]) needs { X11Test } {
+    let all: Vec<u32> = [X_REPLY | ((b.x.seq + 1) << 16), 0]
+    for v in items { all.push(v) }
+    while all.len() < 8 { all.push(0) }
+    b.tell(all)
+}
+
+/// Answers for one key of a text with the window that has the focus, and the modifiers and locks.
+priv fn XBench.answer_step(b: XBench, mods: u32, focus: u32) needs { X11Test } {
+    b.answer([focus])
+    b.tell([X_REPLY | ((b.x.seq + 2) << 16), 0, 0, 0, 0, 0, mods, 0])
+}
+
+/// The opcodes and contents of what the client has written.
+priv fn XBench.sent(b: XBench) -> Vec<Vec<u8>> needs { X11Test } {
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(b.peer, mut rx, 65536) ?? 0
+    let out: Vec<Vec<u8>> = []
+    while rx.len() >= 4 {
+        let n = x_u16(rx, 2).to_u64() * 4
+        if n == 0 || n > rx.len() { break }
+        out.push(rx.view_range(0, n).to_vec())
+        rx.consume(n)
+    }
+    out
+}
+
+/// The keys the client pressed and let go, in order.
+priv fn XBench.faked(b: XBench) -> Vec<(u32, bool)> needs { X11Test } {
+    let out: Vec<(u32, bool)> = []
+    for r in b.sent() { if r[0] == 132u8 { out.push((x_u8(r, 5), x_u8(r, 4) == X_EV_KEY)) } }
+    out
+}
+
+test "the hold key starts and ends once, and other keys with it cancel" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.shortcuts_bind("Control_R", "SUPER + ALT + V")
+        for down in [true, true, true, false, false] { b.key(TEST_CTRL_R, down) }
+        assert x_shortcuts(b.x.pump(1.0)) == [(0, 1), (0, 0)]
+        for (code, down) in [(TEST_CTRL_R, true), (50, true), (24, true), (24, false), (TEST_CTRL_R, false)] { b.key(code, down) }
+        assert x_shortcuts(b.x.pump(2.0)) == [(0, 1), (1, 1), (0, 0)]
+        // The chord needs all of its keys.
+        for code: u32 in [133u32, 55u32] { b.key(code, true) }
+        b.key(55, false)
+        b.key(64, true)
+        b.key(55, true)
+        assert x_shortcuts(b.x.pump(3.0)) == [(2, 1)]
+        b.close()
+    }
+}
+
+test "a release nobody reported is found within half a second" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.shortcuts_bind("Control_R", "")
+        assert b.x.next_due_ms(0.0).is_none()
+        b.key(TEST_CTRL_R, true)
+        assert x_shortcuts(b.x.pump(1000.0)) == [(0, 1)]
+        assert b.x.next_due_ms(1100.0) == .Some(400.0)
+        assert b.x.pump(1500.0).is_empty()
+        b.tell([X_REPLY | (b.x.seq << 16), 2, 0, 0, 0, 1u32 << 9, 0, 0, 0, 0])
+        assert b.x.pump(1501.0).is_empty()
+        assert b.x.pump(2100.0).is_empty()
+        b.tell([X_REPLY | (b.x.seq << 16), 2, 0, 0, 0, 0, 0, 0, 0, 0])
+        assert x_shortcuts(b.x.pump(2101.0)) == [(0, 0)]
+        b.close()
+    }
+}
+
+test "grabs cover the locks, leave the hold modifier alone, and go when they change" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.shortcuts_bind("Control_R", "SUPER + ALT + V")
+        let first = b.sent()
+        assert first.len() == 4
+        let mods: Vec<u32> = []
+        for r in first {
+            assert r[0] == X_GRAB_KEY && x_u8(r, 10) == 55 && x_u8(r, 11) == 1 && x_u8(r, 12) == 1
+            mods.push(x_u16(r, 8))
+        }
+        assert mods == [0x48, 0x4a, 0x58, 0x5a]
+        b.x.escape(true)
+        assert b.sent().len() == 8
+        b.x.escape(true)
+        assert b.sent().is_empty()
+        b.x.escape(false)
+        for r in b.sent() { assert r[0] == X_UNGRAB_KEY && r[1] == 9u8 }
+        // F9 is no modifier, so the app must not see it.
+        b.x.shortcuts_bind("F9", "")
+        let last = b.sent()
+        assert last.len() == 8 && last[7][0] == X_GRAB_KEY && x_u8(last[7], 10) == 75
+        // Another app may own a chord already. That costs the chord only.
+        b.tell([X_BAD_ACCESS << 8 | b.x.seq << 16, 0, 0, 0, 0, 0, 0, 0])
+        assert b.x.pump(1.0).is_empty() && b.x.is_open()
+        b.close()
+    }
+}
+
+test "typing waits for held modifiers and lends keys once" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        assert b.x.type_start(x_chars("qÁq"))
+        // Shift is down.
+        b.answer_step(MOD_SHIFT, 0x500)
+        assert b.x.type_step() && b.faked().is_empty()
+        b.answer_step(0, 0x500)
+        assert b.x.type_step()
+        let lent = b.sent()
+        assert lent.len() == 3 && lent[2][0] == X_CHANGE_KEYS && x_u8(lent[2], 4) == 201 && x_u32(lent[2], 8) == 0xe1 && x_u32(lent[2], 12) == 0xc1
+        // The apps get a moment to read the new keymap.
+        assert b.x.type_step() && b.sent().is_empty()
+        std.sys.Clock.sleep(std.time.millis(45))
+        // Another window has the focus for a moment.
+        b.answer_step(0, 0x600)
+        assert b.x.type_step() && b.faked().is_empty()
+        for _ in 0..3 {
+            b.answer_step(0, 0x500)
+            assert b.x.type_step()
+            std.sys.Clock.sleep(std.time.millis(3))
+        }
+        assert b.faked() == [(24, true), (24, false), (50, true), (201, true), (201, false), (50, false), (24, true), (24, false)]
+        std.sys.Clock.sleep(std.time.millis(45))
+        assert !b.x.type_step()
+        // The key goes back once slow apps had their time.
+        assert b.sent().is_empty() && b.x.next_due_ms(now_ms()).is_some()
+        let _ = b.x.pump(now_ms() + X_LEND_MS + 1.0)
+        let back = b.sent()
+        assert back.len() == 1 && back[0][0] == X_CHANGE_KEYS && x_u32(back[0], 8) == 0
+        b.close()
+    }
+}
+
+test "a new active window is told once, and a lost server ends the app" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        let changed = [X_EV_PROPERTY, TEST_ROOT, b.x.atom("_NET_ACTIVE_WINDOW"), 77, 0, 0, 0, 0]
+        for (window, told) in [(0x500u32, true), (0x500u32, false), (0u32, false), (0x600u32, true)] {
+            b.tell(changed)
+            let _ = b.x.pump(1.0)
+            b.tell([X_REPLY | (32u32 << 8) | (b.x.seq << 16), 1, X_ATOM, 0, 1, 0, 0, 0, window])
+            let events = b.x.pump(2.0)
+            assert events.len() == if told { 1 } else { 0 }
+            if told { assert events[0] == [EV_FOCUS, window.to_i32(), 0, 0, 0] }
+        }
+        assert b.x.active_window() == 0x600
+        std.sys.Net.shutdown_write(b.peer) ?? ()
+        assert b.x.pump(3.0) == [[EV_QUIT, 0, 0, 0, 0]]
+        assert b.x.pump(4.0).is_empty() && !b.x.is_open() && !b.x.type_start(x_chars("q"))
+        b.close()
+    }
+}
+
+test "a server that refuses the cookie or hangs up ends the handshake" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let refusal = x_words([0 | (11u32 << 16), 0, 0, 0])
+        for reply in [refusal, Vec<u8>.new()] {
+            let (near, far) = std.sys.Unix.pair_nonblocking()?
+            std.sys.Net.send(far, reply) ?? ()
+            std.sys.Net.shutdown_write(far) ?? ()
+            let opened = X11.connect_fd(move near, [1u8])
+            assert opened.is_none()
+            if move opened is .Some(x) { x.close() }
+            std.sys.Net.close(move far)?
+        }
+    }
+}
+
+/// Lets the app work for a while, and tells it that the keys in `held` are down.
+priv fn run_app(mut a: App, peer: std.os.Fd, held: u32) -> Vec<(u32, bool)> needs { Platform } {
+    let out: Vec<(u32, bool)> = []
+    for _ in 0..30 {
+        let next = a.way.x11[0].seq + 1
+        let answer = x_words([X_REPLY | (next << 16), 0, 0, 0, 0, held, 0, 0])
+        std.sys.Net.send(peer, answer) ?? ()
+        a.step_typing()
+        let rx = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(peer, mut rx, 65536) ?? 0
+        while rx.len() >= 4 {
+            if x_u8(rx, 0) == 132 { out.push((x_u8(rx, 5), x_u8(rx, 4) == X_EV_KEY)) }
+            rx.consume(x_u16(rx, 2).to_u64() * 4)
+        }
+        if a.phase is .Idle { break }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    out
+}
+
+priv fn x11_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let XBench { x, peer } = XBench.open()?
+    let started = Rig.over(root, Desk.of_x11(move x), move peer)?
+    let .Some(r) = move started else {
+        assert false
+        return
+    }
+    r.a.settings.preserve_clipboard = true
+    r.a.settings.show_recording_bar = false
+    assert r.a.register_shortcuts()
+    r.a.bind()
+    assert r.a.way.x11[0].shortcuts.hold_code == TEST_CTRL_R && r.a.way.x11[0].shortcuts.paste_code == 55
+    r.a.said = "qq"
+
+    // The app types nothing while a key of the shortcut is down.
+    assert r.a.command("paste-last") == "ok\n"
+    assert run_app(mut r.a, r.peer, 1u32 << 9).is_empty() && r.a.phase is .Typing
+    r.a.cancel()
+    assert !r.a.way.x11[0].shortcuts.escape_on
+
+    // Another window ends the text.
+    r.a.phase = .Typing
+    r.a.on_event([EV_FOCUS, 0x700, 0, 0, 0])
+    assert r.a.active == "1792" && r.a.phase is .Idle
+    assert r.a.capsule.notice == "Focus changed. Use copy-last"
+    r.close()
+}
+
+test "on X11 the app waits for its keys, and stops when another window takes focus" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-x11")?
+                let ran = try x11_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}

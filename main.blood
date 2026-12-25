@@ -355,7 +355,7 @@ priv fn background(move paths: Paths, show: bool) -> u8 needs { Platform } {
 }
 
 priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher, show: bool) -> u8 needs { Platform } {
-    let .Some(way) = Wayland.open() else { return 1u8 }
+    let .Some(way) = Desk.open() else { return 1u8 }
     let verbose = std.sys.Env.var("MURMUR_DEBUG").is_some()
     let speech_res = try Speech.start(verbose)
     let speech = match move speech_res {

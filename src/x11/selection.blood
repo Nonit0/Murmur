@@ -1,0 +1,85 @@
+/// The clipboard on X11. The app that copied hands its text over whenever another one asks.
+namespace murmur
+
+/// Offers `text` to the other apps for as long as Murmur runs.
+pub fn X11.write_text(mut x: X11, text: str) -> bool needs { X11Os } {
+    x.clip = text.clone()
+    x.owns_clipboard = x.own_selection(x.atom("CLIPBOARD"))
+    x.owns_clipboard
+}
+
+/// Learns the server's time from a change to a property of ours. Without a time, others take a request for an old one.
+pub fn X11.stamp(mut x: X11) needs { X11Os } {
+    x.stamped = false
+    x.set_text(x.helper, x.atom("MURMUR"), X_ATOM_STRING, [])
+    let end = now_ms() + X_ANSWER_MS
+    while !x.stamped && !x.closed && now_ms() < end { x.wait(end) }
+}
+
+pub fn X11.own_selection(mut x: X11, selection: u32) -> bool needs { X11Os } {
+    x.stamp()
+    x.send(XReq.of(X_SET_SELECTION_OWNER, 0u8, [x.helper, selection, x.time]))
+    let owner = x.ask(XReq.of(X_GET_SELECTION_OWNER, 0u8, [selection]))
+    owner is .Some(got) && x_u32(got, 8) == x.helper
+}
+
+/// Answers an app that asks for our text.
+pub fn X11.hand_over_clip(mut x: X11, e: [u8]) {
+    let (asker, selection, target) = (x_u32(e, 12), x_u32(e, 16), x_u32(e, 20))
+    let place = if x_u32(e, 24) == 0 { target } else { x_u32(e, 24) }
+    let (utf8, plain) = (x.atom("UTF8_STRING"), x.atom("text/plain;charset=utf-8"))
+    let text = x.clip.clone()
+    if target == x.atom("TARGETS") {
+        let kinds = [target, x.atom("TIMESTAMP"), utf8, plain, x.atom("text/plain"), x.atom("TEXT"), X_ATOM_STRING]
+        x.set_property(asker, place, X_ATOM, kinds)
+    } else if target == x.atom("TIMESTAMP") {
+        x.set_property(asker, place, X_ATOM_INTEGER, [x.time])
+    } else if target == utf8 || target == plain || target == x.atom("text/plain") {
+        x.set_text(asker, place, target, std.bytes.of_str(text))
+    } else if target == x.atom("TEXT") {
+        x.set_text(asker, place, utf8, std.bytes.of_str(text))
+    } else if target == X_ATOM_STRING {
+        let latin: Vec<u8> = []
+        for c: u32 in text.chars() { latin.push(if c < 256 { c.to_u8() } else { '?' }) }
+        x.set_text(asker, place, target, latin)
+    } else {
+        place = 0
+    }
+    let reply = std.bytes.Bytes.new()
+    for v in [X_EV_SELECTION, x_u32(e, 4), asker, selection, target, place, 0, 0] { reply.push_u32_le(v) }
+    x.send_event(asker, 0, reply)
+}
+
+/// The text another app copied, or nothing when it takes too long.
+pub fn X11.paste(mut x: X11) -> str needs { X11Os } {
+    if x.owns_clipboard { return x.clip.clone() }
+    x.ask_for_clip()
+    x.receive_clip()
+}
+
+pub fn X11.ask_for_clip(mut x: X11) {
+    x.received = .None
+    x.send(XReq.of(X_CONVERT_SELECTION, 0u8, [x.helper, x.atom("CLIPBOARD"), x.atom("UTF8_STRING"), x.atom("MURMUR"), x.time]))
+}
+
+pub fn X11.receive_clip(mut x: X11) -> str needs { X11Os } {
+    let end = now_ms() + X_PASTE_MS
+    while x.received.is_none() && !x.closed && now_ms() < end { x.wait(end) }
+    if (x.received ?? 0) == 0 { return "" }
+    x.more = false
+    let (kind, data) = x.property(x.helper, x.atom("MURMUR"), true)
+    if kind == x.atom("INCR") {
+        // A long text comes in pieces, each one after we remove the last.
+        data = []
+        while data.len() <= X_PASTE_MAX {
+            while !x.more && !x.closed && now_ms() < end { x.wait(end) }
+            if !x.more { return "" }
+            x.more = false
+            let (_, piece) = x.property(x.helper, x.atom("MURMUR"), true)
+            if piece.is_empty() { break }
+            for b in piece { data.push(b) }
+        }
+    }
+    if data.len() > X_PASTE_MAX { return "" }
+    std.text.from_utf8_slice(data) ?? ""
+}

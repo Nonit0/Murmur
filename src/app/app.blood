@@ -73,7 +73,7 @@ pub linear struct App {
     mics: Vec<AudioSource>
     reload_pending: bool
     active_device: str
-    way: Wayland
+    way: Desk
     mic: AudioCapture
     speech: Speech
     clipboard: Option<Clipboard>
@@ -127,7 +127,7 @@ priv fn debug(msg: str) needs { std.sys.Env, std.sys.Stdio } {
     if std.sys.Env.var("MURMUR_DEBUG").is_some() { log(msg) }
 }
 
-pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> App needs { Platform } fails { FontError, image.Error } {
+pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App needs { Platform } fails { FontError, image.Error } {
     let art_res = try Art.load()
     let art = match move art_res {
         .Ok(v) => v,
@@ -182,10 +182,10 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         mics: list_audio_sources(),
         reload_pending: false,
         active_device: "",
+        clipboard: if way.on_x11() { .None } else { Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? "") },
         way: move way,
         mic: AudioCapture.new(),
         speech: move speech,
-        clipboard: Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? ""),
         tray: .None,
         portal: .None,
         portal_reopened: false,
@@ -270,6 +270,7 @@ pub fn App.pump_clipboard(mut a: App) -> bool needs { Platform } {
 pub fn App.drop_clipboard(mut a: App) needs { Platform } { a.set_clipboard(.None) }
 
 pub fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
+    if a.way.on_x11() { return a.way.x11[0].write_text(text) }
     a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     if move taken is .Some(c) {
@@ -281,6 +282,7 @@ pub fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
 }
 
 pub fn App.paste_text(mut a: App) -> str needs { Platform } {
+    if a.way.on_x11() { return a.way.x11[0].paste() }
     a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     if move taken is .Some(c) {
@@ -450,6 +452,11 @@ pub fn App.bind(mut a: App) needs { Platform } {
         return
     }
     a.omarchy = managed
+    if a.way.on_x11() {
+        a.way.x11[0].shortcuts_bind(a.settings.shortcut, a.settings.paste_shortcut)
+        log("hold ${shortcut_name(a.settings.shortcut)} to dictate")
+        return
+    }
     let .Some(dir) = a.hypr else { return }
     if !hypr_eval(dir, rules_lua(19)) { return }
     if hypr_eval(dir, hold_lua(a.settings.shortcut, managed)) {
@@ -465,7 +472,8 @@ pub fn App.bind(mut a: App) needs { Platform } {
 /// Captures waiting for the audio worker.
 pub fn App.mic_jobs(a: App) -> std.sync.Receiver<AudioJob> { a.mic.jobs() }
 
-priv fn App.escape(a: App, on: bool) needs { Platform } {
+priv fn App.escape(mut a: App, on: bool) needs { Platform } {
+    if a.way.on_x11() { a.way.x11[0].escape(on) }
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, escape_lua(on)) }
 }
 
@@ -880,7 +888,7 @@ pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
 /// Sends the last dictation to the focused app. The keys of a shortcut may still be down, or the hold key down again.
 priv fn App.type_said(mut a: App) needs { Platform } {
     a.phase = .Typing
-    if a.hypr.is_some() { a.keys_deadline = now_ms() + KEYS_UP_MS } else { a.start_typing() }
+    if a.hypr.is_some() || a.way.on_x11() { a.keys_deadline = now_ms() + KEYS_UP_MS } else { a.start_typing() }
 }
 
 priv fn App.start_typing(mut a: App) needs { Platform } {
@@ -898,7 +906,7 @@ priv fn App.start_typing(mut a: App) needs { Platform } {
 
 /// Begins typing once the shortcut keys are up, or gives up when they stay down.
 priv fn App.await_keys(mut a: App) needs { Platform } {
-    let held = if a.hypr is .Some(dir) { keys_held(dir) } else { false }
+    let held = if a.way.on_x11() { a.way.x11[0].keys_held() } else if a.hypr is .Some(dir) { keys_held(dir) } else { false }
     if !held {
         a.start_typing()
     } else if now_ms() >= a.keys_deadline {
@@ -909,7 +917,7 @@ priv fn App.await_keys(mut a: App) needs { Platform } {
 
 /// Learns which window has focus before the first event names one.
 pub fn App.find_focus(mut a: App) needs { Platform } {
-    if a.hypr is .Some(dir) { a.active = active_window(dir) }
+    if a.way.on_x11() { a.active = "${a.way.x11[0].active_window()}" } else if a.hypr is .Some(dir) { a.active = active_window(dir) }
 }
 
 /// Stops the text when another window takes focus. A new title on the same window is not a move.
@@ -1097,6 +1105,7 @@ pub fn App.show_window(mut a: App) needs { Platform } {
     a.mics = list_audio_sources()
     if a.win_open {
         a.win_closing = .None
+        a.way.win_raise()
         if a.hypr is .Some(dir) { let _ = hypr_eval(dir, "hl.dispatch(hl.dsp.focus({ window = \"class:^murmur$$\" }))") }
         return
     }
@@ -1656,6 +1665,7 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
         EV_TEXT => a.on_text(e[1]),
         EV_FRAME => if e[1] == SURF_WINDOW { a.win_ready = true } else { a.rec_ready = true },
         EV_REC_CONFIGURE => a.rec_ready = true,
+        EV_FOCUS => a.focus_moved("${bits(e[1])}"),
         EV_SCALE => {
             let s = e[2].to_f64() / 120.0
             if e[1] == SURF_WINDOW { a.win.scale = s } else { a.rec_scale = s }
@@ -1722,7 +1732,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     }
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
-    if a.way.next_repeat_ms(now) is .Some(ms) { sooner = std.f64.min(sooner, ms) }
+    if a.way.next_due_ms(now) is .Some(ms) { sooner = std.f64.min(sooner, ms) }
     if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait

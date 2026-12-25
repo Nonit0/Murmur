@@ -6,7 +6,7 @@
 [![Blood 0.0.20](https://img.shields.io/badge/Blood-0.0.20-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.20)
 [![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
 
-Murmur is background dictation for Linux Wayland desktops, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
+Murmur is background dictation for Linux desktops on Wayland or X11, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
 
 https://github.com/user-attachments/assets/67ac46af-6a3c-4098-8208-2efe9f5362f8
 
@@ -18,8 +18,11 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 
 ## Requirements
 
-- Linux with Wayland and PipeWire 1.2 or later
-- Hyprland for the hold key, or a desktop portal that supports `org.freedesktop.portal.GlobalShortcuts`, as on KDE, GNOME, and Niri
+- Linux with PipeWire 1.0 or later
+- For the hold key, one of these:
+  - Hyprland
+  - A Wayland desktop with a portal that supports `org.freedesktop.portal.GlobalShortcuts`, as on KDE, GNOME, and Niri
+  - An X11 desktop, such as Cinnamon
 - An NVIDIA driver and a GPU with compute capability 7.5 or newer for the fastest results. Murmur runs on the CPU without them.
 
 ## Install on Omarchy or Arch Linux
@@ -51,6 +54,8 @@ To start it with Hyprland, add this line to `~/.config/hypr/hyprland.lua` with t
 
 	hl.on("hyprland.start", function() hl.exec_cmd("/path/to/murmur") end)
 
+On Cinnamon and other X11 desktops, add the full path to your copy under **Startup Applications**. Murmur uses X11 when `DISPLAY` is set and the session is not a Wayland one.
+
 ## Use
 
 1. Hold Right Ctrl and speak.
@@ -77,7 +82,7 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU when the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off. Escape still cancels.
 
-If you switch windows on Hyprland after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation.
+If you switch windows on Hyprland or X11 after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation.
 
 If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
 
@@ -111,13 +116,16 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 ## Limits
 
 - The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is.
+- On X11, Murmur lends unused keys to characters your layout has no key for, such as "á" or "€", and clears them five seconds later. An app that reads the keyboard layout only at startup can miss those characters. Turn off **Preserve clipboard** to paste there instead.
+- On X11, text on the clipboard goes away when Murmur quits, and the scale follows `Xft.dpi` when Murmur starts.
 - The text fields in the Murmur window do not support input methods.
 - Model downloads use IPv4 only and ignore `HTTPS_PROXY`.
 - Murmur is tested on Hyprland 0.57. Protocol tests cover the desktop portal, but nobody has confirmed it on a real desktop.
+- X11 is tested on private servers with Metacity and Muffin, and with PipeWire 1.0.5. On a real Cinnamon desktop, only the start, the tray, and the recorder have been checked.
 
 ## Build from source
 
-Murmur is pure Blood, from the PipeWire and Wayland clients to speech recognition. On NVIDIA GPUs it generates its own kernels and loads them through the driver, so you do not need the CUDA toolkit.
+Murmur is pure Blood, from the PipeWire, Wayland, and X11 clients to speech recognition. On NVIDIA GPUs it generates its own kernels and loads them through the driver, so you do not need the CUDA toolkit.
 
 Install [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer.
 

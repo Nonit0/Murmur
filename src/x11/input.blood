@@ -1,0 +1,360 @@
+/// Shortcuts and typing on X11. Raw events tell of every key, and grabs only keep a key from the focused app.
+namespace murmur
+
+/// Reads the keymap, and binds the shortcuts again because their keys may have moved.
+pub fn X11.read_keys(mut x: X11) needs { X11Os } {
+    x.keys_stale = false
+    if x.exts.xkb == 0 { return }
+    // Key types, symbols, and the modifier map.
+    let reply = x.ask(XReq.of(x.exts.xkb.to_u8(), 8u8, [X_USER_KEYBOARD | (7u32 << 16), 0, 0, 0, 0, 0]))
+    let .Some(got) = reply else { return }
+    if XKeys.read(got) is .Some(keys) {
+        x.keys = .Some(keys)
+        x.find_shortcuts()
+    }
+}
+
+priv fn X11.codes_of(x: X11, syms: [u32]) -> Vec<u32> { if x.keys is .Some(k) { k.codes_of(syms) } else { [] } }
+pub fn X11.code_of(x: X11, syms: [u32]) -> u32 {
+    let codes = x.codes_of(syms)
+    if codes.is_empty() { 0 } else { codes[0] }
+}
+/// The real modifiers a key sets.
+priv fn X11.mods_at(x: X11, code: u32) -> u32 { if x.keys is .Some(k) { k.modmap.get_cloned(code) ?? 0 } else { 0 } }
+priv fn X11.is_modifier(x: X11, code: u32) -> bool { x.mods_at(code) != 0 }
+
+/// The symbols a shortcut's key name stands for. Many layouts turn Right Alt into AltGr.
+priv fn shortcut_syms(name: str) -> Vec<u32> {
+    match name {
+        "SUPER" => [0xffeb, 0xffec],
+        "ALT" => [0xffe9, 0xffea],
+        "SHIFT" => [0xffe1, 0xffe2],
+        "CTRL" => [0xffe3, 0xffe4],
+        "Alt_R" => [0xffea, 0xfe03],
+        "Control_R" => [0xffe4],
+        "Super_R" => [0xffec],
+        "Pause" => [0xff13],
+        "F9" => [0xffc6],
+        _ => if name.len() == 1 { [lower_cp(name.byte(0).to_u32())] } else { [] },
+    }
+}
+
+/// Whether the server reports keys that go to other apps.
+pub fn X11.hears_keys(x: X11) -> bool { !x.closed && x.exts.input != 0 }
+
+/// Listens for the hold key and the chord that pastes.
+pub fn X11.shortcuts_bind(mut x: X11, hold: str, paste: str) needs { std.sys.Net, std.sys.Stdio } {
+    x.shortcuts.hold = hold.clone()
+    x.shortcuts.paste = paste.clone()
+    x.find_shortcuts()
+    x.flush()
+}
+
+/// Takes Escape from the other apps, or gives it back.
+pub fn X11.escape(mut x: X11, on: bool) needs { std.sys.Net, std.sys.Stdio } {
+    if x.shortcuts.escape_on == on { return }
+    x.shortcuts.escape_on = on
+    x.grab_shortcuts()
+    x.flush()
+}
+
+priv fn X11.find_shortcuts(mut x: X11) {
+    let hold = x.code_of(shortcut_syms(x.shortcuts.hold))
+    if hold != x.shortcuts.hold_code { x.key_up(x.shortcuts.hold_code) }
+    x.shortcuts.hold_code = hold
+    x.shortcuts.escape_code = x.code_of([SYM_ESCAPE])
+    x.shortcuts.paste_code = 0
+    x.shortcuts.paste_with = []
+    for part in x.shortcuts.paste.split(" + ") {
+        let syms = shortcut_syms(part)
+        if part.len() == 1 { x.shortcuts.paste_code = x.code_of(syms) } else if !syms.is_empty() {
+            let codes = x.codes_of(syms)
+            x.shortcuts.paste_with.push(move codes)
+        }
+    }
+    x.grab_shortcuts()
+}
+
+/// The keys and modifiers to keep from the focused app. A modifier is left alone, so the hold key still works in other
+/// shortcuts.
+priv fn X11.taken_keys(x: X11) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let hold = x.shortcuts.hold_code
+    if hold != 0 && !x.is_modifier(hold) { out.push((hold, 0)) }
+    if x.shortcuts.paste_code != 0 {
+        let mods: u32 = 0
+        for codes in x.shortcuts.paste_with { for code in codes { mods = mods | x.mods_at(code) } }
+        out.push((x.shortcuts.paste_code, mods))
+    }
+    if x.shortcuts.escape_on && x.shortcuts.escape_code != 0 {
+        out.push((x.shortcuts.escape_code, 0))
+        if x.mods_at(hold) != 0 { out.push((x.shortcuts.escape_code, x.mods_at(hold))) }
+    }
+    out
+}
+
+priv fn X11.grab_shortcuts(mut x: X11) {
+    // Caps Lock and Num Lock count as modifiers, so every grab needs a copy for each.
+    let num = x.mods_at(x.code_of([SYM_NUM_LOCK]))
+    let grabs: Vec<(u32, u32)> = []
+    for (code, mods) in x.taken_keys() {
+        for locks in [0u32, MOD_LOCK, num, num | MOD_LOCK] {
+            let grab = (code, mods | locks)
+            if !grabs.contains(grab) { grabs.push(grab) }
+        }
+    }
+    let old = std.mem.replace(mut x.shortcuts.grabs, grabs.clone())
+    let root = x.setup.root
+    for (code, mods) in old { if !grabs.contains((code, mods)) { x.send(XReq.of(X_UNGRAB_KEY, code.to_u8(), [root, mods])) } }
+    for (code, mods) in grabs {
+        if old.contains((code, mods)) { continue }
+        // Neither the pointer nor the keyboard freezes.
+        x.send(XReq.of(X_GRAB_KEY, 0u8, [root, mods | (code << 16) | (1u32 << 24), 1]))
+        x.grab_seqs.insert(x.seq)
+    }
+}
+
+/// The hold key is a key that is down now.
+pub fn X11.holds(x: X11) -> bool { x.shortcuts.hold_code != 0 && x.down[x.shortcuts.hold_code.to_u64()] }
+
+/// Handles a press anywhere. A key that repeats is already down.
+pub fn X11.key_down(mut x: X11, code: u32) {
+    if code > 255 || x.down[code.to_u64()] { return }
+    x.down[code.to_u64()] = true
+    let hold = x.shortcuts.hold_code
+    if code == hold {
+        x.checked = x.now
+        x.emit(EV_SHORTCUT, 0, 1, 0, 0)
+    } else if x.shortcuts.escape_on && code == x.shortcuts.escape_code {
+        x.emit(EV_SHORTCUT, 1, 1, 0, 0)
+    } else if code == x.shortcuts.paste_code && x.has_paste_mods() {
+        x.emit(EV_SHORTCUT, 2, 1, 0, 0)
+    } else if x.holds() && x.typist.is_none() && x.is_modifier(hold) && !x.is_modifier(code) {
+        // Ctrl+C with Right Ctrl is a shortcut of the app, not speech.
+        x.emit(EV_SHORTCUT, 1, 1, 0, 0)
+    }
+}
+
+pub fn X11.key_up(mut x: X11, code: u32) {
+    if code > 255 || !x.down[code.to_u64()] { return }
+    x.down[code.to_u64()] = false
+    if code == x.shortcuts.hold_code { x.emit(EV_SHORTCUT, 0, 0, 0, 0) }
+}
+
+priv fn X11.has_paste_mods(x: X11) -> bool {
+    for codes in x.shortcuts.paste_with {
+        let any = false
+        for code in codes { if x.down[code.to_u64()] { any = true } }
+        if !any { return false }
+    }
+    true
+}
+
+/// Reports what a key in our window means. Text comes without Ctrl only, so a shortcut never types.
+pub fn X11.type_key(mut x: X11, code: u32, state: u32) {
+    let k = KeyMeaning { sym: 0, cp: 0, ctrl: false, shift: false }
+    if x.keys is .Some(m) { k = m.map.meaning(code, state & REAL_MODS, x_group(state)) } else { return }
+    let held: i32 = if k.ctrl { 1 } else { 0 }
+    if k.shift { held += 2 }
+    x.emit(EV_KEY, signed(k.sym), held, 0, 0)
+    if k.cp >= 32 && k.cp != 127 && !k.ctrl { x.emit(EV_TEXT, signed(k.cp), 0, 0, 0) }
+}
+
+/// Whether a modifier or a key of ours is still down. It would mix with the typed ones.
+pub fn X11.keys_held(mut x: X11) -> bool needs { X11Os } {
+    let .Some(got) = x.ask(XReq.new(X_QUERY_KEYMAP, 0u8)) else { return false }
+    for code in 8u32..256u32 {
+        if (x_u8(got, 8 + (code / 8).to_u64()) >> (code % 8)) & 1 == 0 { continue }
+        if (x.mods_at(code) & X_HELD_MODS) != 0 || code == x.shortcuts.hold_code || code == x.shortcuts.paste_code { return true }
+    }
+    false
+}
+
+/// The window that has focus, or 0.
+pub fn X11.active_window(x: X11) -> u32 { x.active }
+
+pub fn X11.find_active(mut x: X11) needs { X11Os } {
+    let raw = x.property(x.setup.root, x.atom("_NET_ACTIVE_WINDOW"), false).1
+    x.active = x_u32(raw, 0)
+}
+
+pub fn X11.set_active(mut x: X11, got: [u8]) {
+    let window = x_u32(x_property(got).1, 0)
+    // Between two windows, none is active for a moment.
+    if window == 0 || window == x.active { return }
+    x.active = window
+    x.emit(EV_FOCUS, signed(window), 0, 0, 0)
+}
+
+/// Begins typing. Returns false when the server takes no fake keys.
+pub fn X11.type_start(mut x: X11, text: [u32]) -> bool needs { std.sys.Clock } { x.start_typist(text, false) }
+
+/// Begins a paste of the clipboard. Terminals paste the selection with the same keys, so it holds the text as well.
+pub fn X11.type_paste(mut x: X11) -> bool needs { X11Os } {
+    if !x.owns_clipboard || x.code_of([SYM_INSERT]) == 0 { return false }
+    x.owns_primary = x.own_selection(X_ATOM_PRIMARY)
+    x.owns_primary && x.start_typist([], true)
+}
+
+priv fn X11.start_typist(mut x: X11, text: [u32], paste: bool) -> bool needs { std.sys.Clock } {
+    x.type_stop()
+    if x.closed || x.exts.keys == 0 || x.code_of([SYM_SHIFT_L]) == 0 { return false }
+    x.give_back = 0.0
+    x.typist = .Some(XTypist { text: text.to_vec(), at: 0, until: 0, ready: 0.0, focus: 0, moved: 0.0, drained: false, paste, state: X_NO_SEQ, strokes: Map.new<u32, XStroke>() })
+    true
+}
+
+pub fn X11.type_stop(mut x: X11) needs { std.sys.Clock } {
+    if x.typist.is_none() { return }
+    x.typist = .None
+    if !x.lent.is_empty() { x.give_back = now_ms() + X_LEND_MS }
+}
+
+/// Presses the next key. Returns false once the last one has had time to arrive.
+pub fn X11.type_step(mut x: X11) -> bool needs { X11Os } {
+    let taken = std.mem.replace(mut x.typist, .None)
+    let .Some(t) = move taken else { return false }
+    let going = x.step_typist(mut t)
+    x.typist = .Some(move t)
+    if !going || x.closed {
+        x.type_stop()
+        return false
+    }
+    x.flush()
+    true
+}
+
+priv fn X11.step_typist(mut x: X11, mut t: XTypist) -> bool needs { X11Os } {
+    let now = now_ms()
+    if now < t.ready { return true }
+    if t.at == t.text.len() && !t.paste { return false }
+    x.send_for(.Focus, XReq.new(X_GET_INPUT_FOCUS, 0u8))
+    let .Some(got) = x.ask(XReq.of(X_QUERY_POINTER, 0u8, [x.setup.root])) else { return false }
+    let state = x_u16(got, 24) & (REAL_MODS | (3u32 << 13))
+    if (state & X_HELD_MODS) != 0 || x.lost_focus(mut t, now) { return true }
+    if t.paste {
+        t.paste = false
+        x.tap(XStroke { code: x.code_of([SYM_INSERT]), shift: true })
+        t.ready = now + X_KEYMAP_MS
+        return true
+    }
+    if state != t.state {
+        t.state = state
+        t.until = t.at
+        if x.keys is .Some(k) { t.strokes = k.strokes(state) }
+    }
+    if t.at == t.until && !x.cover(mut t, now) { return true }
+    let c = t.text[t.at]
+    t.at += 1
+    if x.stroke_of(t, c) is .Some(stroke) { x.tap(stroke) }
+    t.ready = now + if t.at == t.text.len() { X_KEYMAP_MS } else { X_KEY_MS }
+    true
+}
+
+/// Whether the keyboard focus just left the app. The window manager names a new active window later, and the keys until
+/// then would go to it. When it names none, focus only moved inside the app.
+priv fn X11.lost_focus(x: X11, mut t: XTypist, now: f64) -> bool {
+    let focus = x.focus
+    if t.focus == 0 { t.focus = focus }
+    if focus == t.focus {
+        t.moved = 0.0
+        return false
+    }
+    if t.moved == 0.0 { t.moved = now }
+    if now - t.moved < X_FOCUS_MS { return true }
+    t.focus = focus
+    false
+}
+
+/// The key for a character, from the layout or from the keys lent.
+priv fn X11.stroke_of(x: X11, t: XTypist, c: u32) -> Option<XStroke> {
+    for (code, low) in x.lent {
+        if c == low { return .Some(XStroke { code, shift: upper_cp(low) != low && (t.state & MOD_LOCK) != 0 }) }
+        if c == upper_cp(low) { return .Some(XStroke { code, shift: (t.state & MOD_LOCK) == 0 }) }
+    }
+    t.strokes.get_cloned(c)
+}
+
+/// Lends keys to the characters ahead that have none. Returns false when the apps need a moment first.
+priv fn X11.cover(mut x: X11, mut t: XTypist, now: f64) -> bool {
+    let free: Vec<u32> = []
+    if x.keys is .Some(k) { free = k.spares() }
+    for (code, _) in x.lent { free.retain(|f| f != code) }
+    let fresh: Vec<(u32, u32)> = []
+    let used: u64 = 0
+    while t.until < t.text.len() {
+        let c = t.text[t.until]
+        let low = lent_char(c)
+        if !is_text(c) || x.stroke_of(t, c).is_some() || fresh.any(|f| f.1 == low) {
+            t.until += 1
+            continue
+        }
+        if used == free.len() { break }
+        fresh.push((free[used], low))
+        used += 1
+        t.until += 1
+    }
+    if !fresh.is_empty() {
+        x.lend(fresh)
+        for f in fresh { x.lent.push(f) }
+        t.ready = now + X_KEYMAP_MS
+        return false
+    }
+    if t.until > t.at { return true }
+    if x.lent.is_empty() {
+        // No key is free at all, so this character is left out.
+        t.until += 1
+        return true
+    }
+    // The keys lent so far go around again, once every app has read them.
+    t.drained = !t.drained
+    if t.drained { t.ready = now + X_RELEND_MS } else { x.unlend() }
+    false
+}
+
+priv fn is_text(c: u32) -> bool { (c >= 0x20 && c <= 0x7e) || is_typeable(c) }
+
+priv fn X11.tap(mut x: X11, stroke: XStroke) {
+    let shift = x.code_of([SYM_SHIFT_L])
+    if stroke.shift { x.fake_key(shift, true) }
+    x.fake_key(stroke.code, true)
+    x.fake_key(stroke.code, false)
+    if stroke.shift { x.fake_key(shift, false) }
+}
+
+pub fn X11.fake_key(mut x: X11, code: u32, down: bool) {
+    let kind = if down { X_EV_KEY } else { X_EV_KEY_UP }
+    x.send(XReq.of(x.exts.keys.to_u8(), 2u8, [kind | (code << 8), 0, 0, 0, 0, 0, 0, 0]))
+}
+
+/// Gives keys their characters. Keys in a row share a request, because every request makes all apps read the keymap.
+priv fn X11.lend(mut x: X11, keys: [(u32, u32)]) {
+    let sorted = keys.to_vec()
+    sorted.sort_by_key(|k| k.0)
+    let at: u64 = 0
+    while at < sorted.len() {
+        let end = at + 1
+        while end < sorted.len() && sorted[end].0 == sorted[end - 1].0 + 1 { end += 1 }
+        let r = XReq.of(X_CHANGE_KEYS, (end - at).to_u8(), [sorted[at].0 | (2u32 << 8)])
+        for i in at..end {
+            let (low, up) = lent_syms(sorted[i].1)
+            r.word(low)
+            r.word(up)
+        }
+        x.send(move r)
+        at = end
+    }
+}
+
+priv fn X11.unlend(mut x: X11) {
+    let none: Vec<(u32, u32)> = []
+    for (code, _) in x.lent { none.push((code, 0)) }
+    x.lent.clear()
+    x.lend(none)
+}
+
+/// Clears the lent keys.
+pub fn X11.return_keys(mut x: X11) {
+    x.give_back = 0.0
+    x.unlend()
+}

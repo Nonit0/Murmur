@@ -3,7 +3,7 @@ namespace murmur
 
 priv bundle DictationTest = { Platform, std.test.Asserts }
 
-priv linear struct Rig { a: App, peer: std.os.Fd, jobs: std.sync.Receiver<SpeechJob> }
+pub linear struct Rig { a: App, peer: std.os.Fd, jobs: std.sync.Receiver<SpeechJob> }
 
 /// An empty file of the right length passes for the model.
 priv fn place_model(paths: Paths, model: Model) needs { DictationTest } fails { std.sys.IoError } {
@@ -15,17 +15,25 @@ priv fn place_model(paths: Paths, model: Model) needs { DictationTest } fails { 
 }
 
 priv fn Rig.open(root: str) -> Option<Rig> needs { DictationTest } fails { std.sys.IoError } {
+    let staged = (try Stage.open()).ok() ?? .None
+    let .Some(stage) = move staged else { return .None }
+    let Stage { w, peer, .. } = move stage
+    Rig.over(root, Desk.of_wayland(move w), move peer)?
+}
+
+/// Starts the app on a connection whose other end is `peer`.
+pub fn Rig.over(root: str, move desk: Desk, move peer: std.os.Fd) -> Option<Rig> needs { DictationTest } fails { std.sys.IoError } {
     let paths = Paths { config: root.clone(), data: root.clone(), runtime: root.clone() }
     let model = model_by_id("parakeet")
-    place_model(paths, model)?
-    let speech = Speech.start(false)?
-    let staged = (try Stage.open()).ok() ?? .None
-    let .Some(stage) = move staged else {
-        speech.close()
+    let placed = (try place_model(paths, model)).is_ok()
+    let engine = (try Speech.start(false)).ok()
+    let .Some(speech) = move engine else {
+        desk.close()
+        std.sys.Net.close(move peer)?
         return .None
     }
-    let Stage { w, peer, .. } = move stage
-    let started: Option<App> = try App.start(move paths, move w, move speech)
+    assert placed
+    let started: Option<App> = try App.start(move paths, move desk, move speech)
     match move started {
         .Some(a) => {
             a.gpus = device_choices([])
@@ -41,7 +49,7 @@ priv fn Rig.open(root: str) -> Option<Rig> needs { DictationTest } fails { std.s
     }
 }
 
-priv fn Rig.close(move r: Rig) needs { DictationTest } {
+pub fn Rig.close(move r: Rig) needs { DictationTest } {
     let Rig { a, peer, jobs } = move r
     a.finish()
     std.sync.Receiver.release(move jobs)

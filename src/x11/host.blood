@@ -1,0 +1,994 @@
+/// Murmur's window, recorder, input, shortcuts, clipboard, and typing, spoken to an X server over its socket.
+/// The recorder never takes keyboard focus, so the text cursor stays where it is.
+namespace murmur
+
+priv const X_CREATE_WINDOW: u8 = 1
+priv const X_CHANGE_ATTRIBUTES: u8 = 2
+priv const X_DESTROY_WINDOW: u8 = 4
+priv const X_MAP_WINDOW: u8 = 8
+priv const X_CONFIGURE_WINDOW: u8 = 12
+priv const X_GET_GEOMETRY: u8 = 14
+priv const X_INTERN_ATOM: u8 = 16
+priv const X_CHANGE_PROPERTY: u8 = 18
+priv const X_GET_PROPERTY: u8 = 20
+priv const X_SET_SELECTION_OWNER: u8 = 22
+priv const X_GET_SELECTION_OWNER: u8 = 23
+priv const X_CONVERT_SELECTION: u8 = 24
+priv const X_SEND_EVENT: u8 = 25
+priv const X_UNGRAB_POINTER: u8 = 27
+priv const X_GRAB_KEY: u8 = 33
+priv const X_UNGRAB_KEY: u8 = 34
+priv const X_QUERY_POINTER: u8 = 38
+priv const X_TRANSLATE: u8 = 40
+priv const X_GET_INPUT_FOCUS: u8 = 43
+priv const X_QUERY_KEYMAP: u8 = 44
+priv const X_OPEN_FONT: u8 = 45
+priv const X_CREATE_GC: u8 = 55
+priv const X_FREE_GC: u8 = 60
+priv const X_PUT_IMAGE: u8 = 72
+priv const X_CREATE_COLORMAP: u8 = 78
+priv const X_CREATE_GLYPH_CURSOR: u8 = 94
+priv const X_QUERY_EXTENSION: u8 = 98
+priv const X_CHANGE_KEYS: u8 = 100
+
+priv const X_ERROR: u32 = 0
+priv const X_REPLY: u32 = 1
+priv const X_EV_KEY: u32 = 2
+priv const X_EV_KEY_UP: u32 = 3
+priv const X_EV_BUTTON_PRESS: u32 = 4
+priv const X_EV_BUTTON_RELEASE: u32 = 5
+priv const X_EV_MOTION: u32 = 6
+priv const X_EV_ENTER: u32 = 7
+priv const X_EV_LEAVE: u32 = 8
+priv const X_EV_FOCUS_IN: u32 = 9
+priv const X_EV_FOCUS_OUT: u32 = 10
+priv const X_EV_EXPOSE: u32 = 12
+priv const X_EV_CONFIGURE: u32 = 22
+priv const X_EV_PROPERTY: u32 = 28
+priv const X_EV_SELECTION_CLEAR: u32 = 29
+priv const X_EV_SELECTION_REQUEST: u32 = 30
+priv const X_EV_SELECTION: u32 = 31
+priv const X_EV_CLIENT: u32 = 33
+priv const X_EV_GENERIC: u32 = 35
+priv const X_RAW_PRESS: u32 = 13
+priv const X_RAW_RELEASE: u32 = 14
+
+priv const X_PACKET: u64 = 32
+priv const X_TRUE_COLOR: u32 = 4
+priv const X_COOKIE: str = "MIT-MAGIC-COOKIE-1"
+priv const X_FAMILY_LOCAL: u64 = 256
+priv const X_FAMILY_WILD: u64 = 65535
+priv const X_BAD_ACCESS: u32 = 10
+
+priv const X_ATOM_PRIMARY: u32 = 1
+priv const X_ATOM: u32 = 4
+priv const X_ATOM_INTEGER: u32 = 19
+priv const X_ATOM_RESOURCES: u32 = 23
+priv const X_ATOM_STRING: u32 = 31
+priv const X_ATOM_NAME: u32 = 39
+priv const X_ATOM_HINTS: u32 = 35
+priv const X_ATOM_HINTS_PROPERTY: u32 = 35
+priv const X_ATOM_SIZE_HINTS_PROPERTY: u32 = 40
+priv const X_ATOM_SIZE_HINTS: u32 = 41
+priv const X_ATOM_CLASS: u32 = 67
+
+/// Keys, buttons, crossings, motion, exposure, structure, and focus.
+priv const X_PANE_EVENTS: u32 = 0x22807f
+priv const X_PROPERTY_EVENTS: u32 = 0x400000
+/// Shift, Control, Alt, Super, and AltGr. Text typed while one is down would turn into shortcuts.
+priv const X_HELD_MODS: u32 = 0xed
+priv const X_NO_SEQ: u32 = 0x10000
+priv const X_USER_KEYBOARD: u32 = 0x100
+priv const X_SHAPE_BOUNDS: u32 = 0
+priv const X_SHAPE_INPUT: u32 = 2
+
+priv const X_ANSWER_MS: f64 = 2000.0
+priv const X_FRAME_MS: f64 = 16.0
+/// How often a held key is checked against the server, in case its release never arrives.
+priv const X_CHECK_KEYS_MS: f64 = 500.0
+/// Apps need a moment to read a changed keymap.
+priv const X_KEYMAP_MS: f64 = 40.0
+/// The gap between two keys. A server takes them far faster than an app can.
+priv const X_KEY_MS: f64 = 2.0
+/// How long the window manager may take to name a new active window.
+priv const X_FOCUS_MS: f64 = 300.0
+/// Lent keys go back late, because a slow app looks characters up in the keymap of the moment.
+priv const X_LEND_MS: f64 = 5000.0
+priv const X_RELEND_MS: f64 = 400.0
+priv const X_PASTE_MS: f64 = 500.0
+priv const X_PASTE_MAX: u64 = 1048576
+priv const X_CORNER: f64 = 19.0
+
+priv const SYM_SHIFT_L: u32 = 0xffe1
+priv const SYM_NUM_LOCK: u32 = 0xff7f
+priv const SYM_INSERT: u32 = 0xff63
+priv const SYM_ESCAPE: u32 = 0xff1b
+
+/// What an answer that nobody waits for is about.
+@derive(Copy)
+priv enum XWant { Frame { surface: u64 }, Keys, Active, Focus }
+
+/// Major opcodes of the extensions Murmur uses. 0 means the server lacks one.
+@derive(Copy)
+priv struct XExts {
+    shape: u32 = 0
+    randr: u32 = 0
+    input: u32 = 0
+    xkb: u32 = 0
+    xkb_event: u32 = 0
+    keys: u32 = 0
+}
+
+/// A window on the screen. Sizes are in pixels.
+@derive(Copy)
+priv struct XPane {
+    id: u32 = 0
+    gc: u32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    /// When the next frame may start. 0 means none was asked for.
+    frame_due: f64 = 0.0
+    /// The server has drawn the last frame.
+    drawn: bool = false
+}
+
+/// The shortcuts and the keys behind them.
+priv struct XShortcuts {
+    hold: str
+    paste: str
+    hold_code: u32
+    paste_code: u32
+    escape_code: u32
+    /// Keys of each modifier the paste shortcut needs.
+    paste_with: Vec<Vec<u32>>
+    escape_on: bool
+    grabs: Vec<(u32, u32)>
+}
+
+/// Text on its way to an app.
+priv struct XTypist {
+    text: Vec<u32>
+    at: u64
+    /// Ends the part the keymap covers.
+    until: u64
+    /// Nothing is typed before this time.
+    ready: f64
+    /// The window that gets the keys, and when it lost them. 0 means it has them.
+    focus: u32
+    moved: f64
+    /// The apps have had time to read every key lent so far.
+    drained: bool
+    paste: bool
+    /// The locks and layout that `strokes` counts on.
+    state: u32
+    strokes: Map<u32, XStroke>
+}
+
+/// A live connection to an X server.
+pub linear struct X11 {
+    sock: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    seq: u32
+    next_id: u32
+    setup: XSetup
+    exts: XExts
+    atoms: Map<str, u32>
+    wants: Map<u32, XWant>
+    /// The answer a caller waits for.
+    awaited: u32
+    answer: Option<Vec<u8>>
+    grab_seqs: Set<u32>
+    colormap: u32
+    cursor_font: u32
+    cursors: Map<i32, u32>
+    cursor: i32
+    blended: bool
+    scale: f64
+    panes: [XPane; 2]
+    focused: bool
+    press_at: (i32, i32)
+    /// An unseen window that owns the clipboard and receives what other apps copied.
+    helper: u32
+    clip: str
+    owns_clipboard: bool
+    owns_primary: bool
+    /// The time of the last event, as the server counts it.
+    time: u32
+    stamped: bool
+    /// The property an app answered a paste with. 0 means it refused.
+    received: Option<u32>
+    more: bool
+    keys: Option<XKeys>
+    keys_stale: bool
+    down: Vec<bool>
+    checked: f64
+    shortcuts: XShortcuts
+    typist: Option<XTypist>
+    lent: Vec<(u32, u32)>
+    give_back: f64
+    active: u32
+    /// The window that gets the keys, as of the last question.
+    focus: u32
+    now: f64
+    events: Vec<[i32; 5]>
+    closed: bool
+}
+
+pub bundle X11Os = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env }
+
+/// Connects to the X server `display` names.
+pub fn X11.open(display: str) -> Option<X11> needs { X11Os, std.sys.Unix, std.sys.Fs } {
+    let .Some(place) = x_display(display) else {
+        log("no X server on this machine is called $display")
+        return .None
+    }
+    let (path, number) = move place
+    let file = std.sys.Env.var_non_empty("XAUTHORITY") ?? std.path.join(std.sys.Env.var("HOME") ?? "/", ".Xauthority")
+    let cookie = x_cookie(std.sys.Fs.read(file) ?? [], std.sys.Env.hostname() ?? "", number)
+    debug("X11 connects to $path")
+    let conn = try std.sys.Unix.connect(path)
+    match move conn {
+        .Ok(sock) => X11.connect_fd(move sock, cookie),
+        .Err(err) => {
+            log("no X server at $path: ${err.kind.message()}")
+            .None
+        },
+    }
+}
+
+/// Runs the handshake on a connected socket.
+pub fn X11.connect_fd(move sock: std.os.Fd, cookie: [u8]) -> Option<X11> needs { X11Os } {
+    std.sys.Net.set_nonblocking(sock, true) ?? ()
+    let x = X11.over(move sock, cookie)
+    if !x.greet() {
+        x.close()
+        return .None
+    }
+    x.prepare()
+    if x.closed || x.keys.is_none() {
+        log("the X server did not finish the handshake")
+        x.close()
+        return .None
+    }
+    debug("X11 connected, scale ${x.scale}, compositor ${x.blended}, raw keys ${x.exts.input != 0}, fake keys ${x.exts.keys != 0}")
+    .Some(move x)
+}
+
+/// A connection that has yet to say more than hello.
+pub fn X11.over(move sock: std.os.Fd, cookie: [u8]) -> X11 needs { std.sys.Clock } {
+    X11 {
+        sock: move sock,
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.from_vec(x_hello(cookie)),
+        seq: 0,
+        next_id: 0,
+        setup: XSetup { id_base: 0, max_request: 0, root: 0, width: 0, height: 0, visual: 0, depth: 0 },
+        exts: XExts {},
+        atoms: Map.new<str, u32>(),
+        wants: Map.new<u32, XWant>(),
+        awaited: X_NO_SEQ,
+        answer: .None,
+        grab_seqs: Set.new<u32>(),
+        colormap: 0,
+        cursor_font: 0,
+        cursors: Map.new<i32, u32>(),
+        cursor: CUR_DEFAULT,
+        blended: false,
+        scale: 1.0,
+        panes: [XPane {}, XPane {}],
+        focused: false,
+        press_at: (0, 0),
+        helper: 0,
+        clip: "",
+        owns_clipboard: false,
+        owns_primary: false,
+        time: 0,
+        stamped: false,
+        received: .None,
+        more: false,
+        keys: .None,
+        keys_stale: false,
+        down: Vec.filled<bool>(256, false),
+        checked: 0.0,
+        shortcuts: XShortcuts { hold: "", paste: "", hold_code: 0, paste_code: 0, escape_code: 0, paste_with: [], escape_on: false, grabs: [] },
+        typist: .None,
+        lent: [],
+        give_back: 0.0,
+        active: 0,
+        focus: 0,
+        now: now_ms(),
+        events: [],
+        closed: false,
+    }
+}
+
+/// Waits for the server to accept the connection.
+priv fn X11.greet(mut x: X11) -> bool needs { X11Os } {
+    let end = now_ms() + X_ANSWER_MS
+    loop {
+        if x.rx.len() >= 8 && x.rx.len() >= 8 + x_u16(x.rx, 6).to_u64() * 4 { break }
+        if x.closed || now_ms() >= end {
+            log("the X server did not answer")
+            return false
+        }
+        x.wait(end)
+    }
+    if x_u8(x.rx, 0) != 1 {
+        log("the X server refused the connection")
+        return false
+    }
+    let .Some(setup) = x_setup(x.rx) else {
+        log("the X server has no true color screen")
+        return false
+    }
+    x.rx.consume(8 + x_u16(x.rx, 6).to_u64() * 4)
+    x.setup = setup
+    x.next_id = setup.id_base
+    true
+}
+
+/// Finds the extensions and atoms, reads the keymap, and starts listening for keys and focus.
+priv fn X11.prepare(mut x: X11) needs { X11Os } {
+    let (xkb, xkb_event) = x.extension("XKEYBOARD")
+    x.exts = XExts {
+        shape: x.extension("SHAPE").0,
+        randr: x.extension("RANDR").0,
+        input: x.extension("XInputExtension").0,
+        xkb,
+        xkb_event,
+        keys: x.extension("XTEST").0,
+    }
+    for name in X11.atom_names() {
+        let r = XReq.new(X_INTERN_ATOM, 0u8)
+        r.word(name.len().to_u32())
+        r.tail(std.bytes.of_str(name))
+        x.atoms.insert(name.clone(), if x.ask(move r) is .Some(got) { x_u32(got, 8) } else { 0 })
+    }
+    let root = x.setup.root
+    x.send(XReq.of(X_CHANGE_ATTRIBUTES, 0u8, [root, 0x800, X_PROPERTY_EVENTS]))
+    x.colormap = x.new_id()
+    x.send(XReq.of(X_CREATE_COLORMAP, 0u8, [x.colormap, root, x.setup.visual]))
+    x.helper = x.create_window(1, 1, false, X_PROPERTY_EVENTS)
+    x.listen_for_keys()
+    let r = XReq.of(X_GET_SELECTION_OWNER, 0u8, [x.atom("_NET_WM_CM_S0")])
+    x.blended = x.setup.depth == 32 && x.ask(move r) is .Some(got) && x_u32(got, 8) != 0
+    x.scale = x_scale(std.text.from_utf8_slice(x.property(root, X_ATOM_RESOURCES, false).1) ?? "")
+    x.read_keys()
+    x.find_active()
+}
+
+pub fn X11.atom_names() -> Vec<str> {
+    [
+        "UTF8_STRING", "CLIPBOARD", "TARGETS", "TIMESTAMP", "TEXT", "INCR", "text/plain", "text/plain;charset=utf-8",
+        "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "_NET_WM_PING", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+        "_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_MOVERESIZE", "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_WM_CM_S0", "_MOTIF_WM_HINTS", "MURMUR",
+    ]
+}
+
+/// The scale the desktop asks for, from the font resolution it publishes. 96 dots per inch is a plain screen.
+pub fn x_scale(resources: str) -> f64 {
+    for line in resources.lines() {
+        if !line.starts_with("Xft.dpi:") { continue }
+        let dpi = std.num.parse_f64(line[8..].trim()) ?? 96.0
+        return std.f64.clamp(std.f64.round(dpi / 96.0 * 120.0) / 120.0, 1.0, 4.0)
+    }
+    1.0
+}
+
+/// The major opcode and first event of an extension.
+priv fn X11.extension(mut x: X11, name: str) -> (u32, u32) needs { X11Os } {
+    let r = XReq.new(X_QUERY_EXTENSION, 0u8)
+    r.word(name.len().to_u32())
+    r.tail(std.bytes.of_str(name))
+    if x.ask(move r) is .Some(got) && x_u8(got, 8) == 1 { (x_u8(got, 9), x_u8(got, 10)) } else { (0, 0) }
+}
+
+/// Raw events tell of every key without taking it from the focused app. They need XInput 2.1.
+priv fn X11.listen_for_keys(mut x: X11) needs { X11Os } {
+    if x.exts.input != 0 {
+        let version = x.ask(XReq.of(x.exts.input.to_u8(), 47u8, [0x20002]))
+        if version is .Some(got) && (x_u16(got, 8) > 2 || (x_u16(got, 8) == 2 && x_u16(got, 10) >= 1)) {
+            x.send(XReq.of(x.exts.input.to_u8(), 46u8, [x.setup.root, 1, 0x10001, (1u32 << X_RAW_PRESS) | (1u32 << X_RAW_RELEASE)]))
+        } else {
+            x.exts.input = 0
+        }
+    }
+    if x.exts.xkb != 0 {
+        let _ = x.ask(XReq.of(x.exts.xkb.to_u8(), 0u8, [1]))
+        // A key that repeats stays down instead of going up and down.
+        x.send(XReq.of(x.exts.xkb.to_u8(), 21u8, [X_USER_KEYBOARD, 1, 1, 0, 0, 0]))
+        x.send(XReq.of(x.exts.xkb.to_u8(), 1u8, [X_USER_KEYBOARD | (3u32 << 16), 3u32 << 16, 0xff00ff]))
+    }
+    if x.exts.randr != 0 { let _ = x.ask(XReq.of(x.exts.randr.to_u8(), 0u8, [1, 5])) }
+}
+
+pub fn X11.atom(x: X11, name: str) -> u32 { x.atoms.get_cloned(name) ?? 0 }
+
+priv fn X11.new_id(mut x: X11) -> u32 {
+    x.next_id += 1
+    x.next_id
+}
+
+pub fn X11.fd(x: X11) -> i32 { x.sock.borrow().raw_fd() }
+pub fn X11.is_open(x: X11) -> bool { !x.closed }
+
+/// True while the socket is full. Poll it for writing, then call `pump`.
+pub fn X11.has_pending_writes(x: X11) -> bool { !x.closed && !x.tx.is_empty() }
+
+/// Milliseconds until `pump` has something to do on its own.
+pub fn X11.next_due_ms(x: X11, now: f64) -> Option<f64> {
+    let due: f64 = 1.0e18
+    for p in x.panes { if p.frame_due > 0.0 && p.drawn { due = std.f64.min(due, p.frame_due) } }
+    if x.holds() { due = std.f64.min(due, x.checked + X_CHECK_KEYS_MS) }
+    if x.give_back > 0.0 { due = std.f64.min(due, x.give_back) }
+    if due == 1.0e18 { .None } else { .Some(std.f64.max(0.0, due - now)) }
+}
+
+/// Closing the socket frees windows, grabs, and selections. Lent keys would outlive it.
+pub fn X11.close(move x: X11) needs { X11Os } {
+    x.typist = .None
+    x.return_keys()
+    if !x.closed { let _ = x.ask(XReq.new(X_GET_INPUT_FOCUS, 0u8)) }
+    let X11 { sock, .. } = move x
+    std.sys.Net.close(move sock) ?? ()
+}
+
+/// Ends the connection. The app hears EV_QUIT once.
+priv fn X11.lose(mut x: X11, why: str) needs { std.sys.Stdio } {
+    if x.closed { return }
+    log("X11 connection lost: $why")
+    x.closed = true
+    x.emit(EV_QUIT, 0, 0, 0, 0)
+}
+
+pub fn X11.emit(mut x: X11, kind: i32, a: i32, b: i32, c: i32, d: i32) { x.events.push([kind, a, b, c, d]) }
+
+/// Queues a request.
+pub fn X11.send(mut x: X11, move r: XReq) {
+    if x.closed { return }
+    x.tx.push_bytes(r.finish())
+    x.seq = (x.seq + 1) & 0xffff
+}
+
+/// Queues a request whose answer `on_reply` handles later.
+pub fn X11.send_for(mut x: X11, want: XWant, move r: XReq) {
+    x.send(move r)
+    x.wants.insert(x.seq, want)
+}
+
+/// Sends a request and waits for its answer. Events that arrive meanwhile stay for the next `pump`.
+pub fn X11.ask(mut x: X11, move r: XReq) -> Option<Vec<u8>> needs { X11Os } {
+    x.send(move r)
+    x.awaited = x.seq
+    x.answer = .None
+    let end = now_ms() + X_ANSWER_MS
+    while !x.closed && x.awaited != X_NO_SEQ {
+        if now_ms() >= end { x.lose("no answer to a request") } else { x.wait(end) }
+    }
+    x.awaited = X_NO_SEQ
+    std.mem.replace(mut x.answer, .None)
+}
+
+/// Sends what is queued, then sleeps until the server says something or `end` passes.
+pub fn X11.wait(mut x: X11, end: f64) needs { X11Os } {
+    x.flush()
+    let opened = (try std.sys.Poll.open()).ok()
+    let .Some(poller) = move opened else {
+        x.lose("cannot poll")
+        return
+    }
+    let want = std.sys.Interest.of(.Readable)
+    if !x.tx.is_empty() { want = want.with(.Writable) }
+    let ready: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.register(mut poller, x.fd(), std.sys.Token { raw: 1 }, want)).is_ok() {
+        let ns = (std.f64.max(0.0, end - now_ms()) * 1000000.0).to_u64()
+        let _ = (try std.sys.Poll.wait(mut poller, mut ready, .Some(ns))).is_ok()
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    x.receive()
+}
+
+pub fn X11.flush(mut x: X11) needs { std.sys.Net, std.sys.Stdio } {
+    let sent: u64 = 0
+    while !x.closed && sent < x.tx.len() {
+        let res = try std.sys.Net.send_from(x.sock, x.tx, sent)
+        match res {
+            .Ok(n) => sent += n,
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                x.lose("cannot send, ${err.kind.message()}")
+            },
+        }
+    }
+    if x.closed { x.tx.clear() } else { x.tx.consume(sent) }
+}
+
+/// Reads and handles everything the socket holds.
+priv fn X11.receive(mut x: X11) needs { std.sys.Net, std.sys.Stdio } {
+    while !x.closed {
+        let res = try std.sys.Net.recv_upto(x.sock, mut x.rx, 65536)
+        match res {
+            .Ok(0) => x.lose("the server closed it"),
+            .Ok(_) => (),
+            .Err(err) => {
+                if err.kind is .WouldBlock { break }
+                x.lose("cannot read, ${err.kind.message()}")
+            },
+        }
+    }
+    if x.setup.root != 0 { x.dispatch() }
+}
+
+priv fn X11.dispatch(mut x: X11) needs { std.sys.Stdio } {
+    let rx = std.mem.replace(mut x.rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    loop {
+        let .Some(len) = x_packet_len(rx.view_range(at, rx.len())) else { break }
+        if at + len > rx.len() { break }
+        let packet = rx.view_range(at, at + len)
+        at += len
+        match x_u8(packet, 0) {
+            X_ERROR => x.on_error(packet),
+            X_REPLY => x.on_reply(packet),
+            _ => x.on_event(packet),
+        }
+    }
+    rx.consume(at)
+    x.rx = move rx
+}
+
+/// A window can vanish before a request about it arrives, so an error only costs that request.
+priv fn X11.on_error(mut x: X11, packet: [u8]) needs { std.sys.Stdio } {
+    let seq = x_u16(packet, 2)
+    if seq == x.awaited { x.awaited = X_NO_SEQ }
+    let _ = x.wants.remove(seq)
+    if x.grab_seqs.remove(seq) && x_u8(packet, 1) == X_BAD_ACCESS { log("another app already uses one of the shortcuts") }
+}
+
+priv fn X11.on_reply(mut x: X11, packet: [u8]) {
+    let seq = x_u16(packet, 2)
+    if seq == x.awaited {
+        x.awaited = X_NO_SEQ
+        x.answer = .Some(packet.to_vec())
+        return
+    }
+    let .Some(want) = x.wants.remove(seq) else { return }
+    match want {
+        .Frame { surface } => x.panes[surface].drawn = true,
+        .Active => x.set_active(packet),
+        .Focus => x.focus = x_u32(packet, 8),
+        .Keys => {
+            let code = x.shortcuts.hold_code
+            if (x_u8(packet, 8 + (code / 8).to_u64()) >> (code % 8)) & 1 == 0 { x.key_up(code) }
+        },
+    }
+}
+
+priv fn X11.on_event(mut x: X11, e: [u8]) {
+    let kind = x_u8(e, 0) & 0x7f
+    match kind {
+        X_EV_GENERIC | X_EV_KEY | X_EV_KEY_UP => x.on_key(kind, e),
+        X_EV_BUTTON_PRESS | X_EV_BUTTON_RELEASE | X_EV_MOTION | X_EV_ENTER | X_EV_LEAVE => x.on_pointer(kind, e),
+        X_EV_FOCUS_IN | X_EV_FOCUS_OUT => {
+            // A grab, or the pointer passing by, moves focus only for a moment.
+            if x_u8(e, 1) >= 5 || x_u8(e, 8) == 1 || x_u8(e, 8) == 2 { return }
+            x.focused = kind == X_EV_FOCUS_IN
+            x.tell_size()
+        },
+        X_EV_EXPOSE => { if x_u32(e, 4) == x.panes[0].id { x.tell_size() } },
+        X_EV_CONFIGURE => {
+            if x_u32(e, 8) != x.panes[0].id { return }
+            x.panes[0].w = x_u16(e, 20).to_i32()
+            x.panes[0].h = x_u16(e, 22).to_i32()
+            x.tell_size()
+        },
+        X_EV_PROPERTY => x.on_property(e),
+        X_EV_SELECTION_CLEAR => {
+            if x_u32(e, 12) == x.atom("CLIPBOARD") { x.owns_clipboard = false } else { x.owns_primary = false }
+            if !x.owns_clipboard && !x.owns_primary { x.clip = "" }
+        },
+        X_EV_SELECTION_REQUEST => x.hand_over_clip(e),
+        X_EV_SELECTION => x.received = .Some(x_u32(e, 20)),
+        X_EV_CLIENT => { if x_u32(e, 8) == x.atom("WM_PROTOCOLS") { x.on_protocol(e) } },
+        _ => { if x.exts.xkb != 0 && kind == x.exts.xkb_event { x.keys_stale = true } },
+    }
+}
+
+/// Hears keys of every app from raw events. While one of our grabs lasts, they come as events of the root window.
+priv fn X11.on_key(mut x: X11, kind: u32, e: [u8]) {
+    if kind == X_EV_GENERIC {
+        if x_u8(e, 1) != x.exts.input { return }
+        if x_u16(e, 8) == X_RAW_PRESS { x.key_down(x_u32(e, 16)) } else if x_u16(e, 8) == X_RAW_RELEASE { x.key_up(x_u32(e, 16)) }
+        return
+    }
+    x.time = x_u32(e, 4)
+    let (code, ours) = (x_u8(e, 1), x_u32(e, 12) != x.setup.root)
+    if kind == X_EV_KEY && ours { x.type_key(code, x_u16(e, 28)) } else if kind == X_EV_KEY { x.key_down(code) } else if !ours { x.key_up(code) }
+}
+
+priv fn X11.on_property(mut x: X11, e: [u8]) {
+    x.time = x_u32(e, 12)
+    let atom = x_u32(e, 8)
+    if x_u32(e, 4) == x.setup.root && atom == x.atom("_NET_ACTIVE_WINDOW") {
+        x.send_for(.Active, x.property_request(x.setup.root, atom, false))
+    } else if x_u32(e, 4) == x.helper && x_u8(e, 16) == 0 {
+        x.stamped = true
+        x.more = true
+    }
+}
+
+/// The window manager asks to close the window, or whether we still answer.
+priv fn X11.on_protocol(mut x: X11, e: [u8]) {
+    let what = x_u32(e, 12)
+    if what == x.atom("WM_DELETE_WINDOW") { x.emit(EV_WIN_CLOSE, 0, 0, 0, 0) }
+    if what != x.atom("_NET_WM_PING") { return }
+    let back = std.bytes.Bytes.from_vec(e.to_vec())
+    back.put_u32_le(4, x.setup.root)
+    x.send_event(x.setup.root, 0x180000, back)
+}
+
+/// Reads what the server sent, runs what is due, and sends what is queued. Call it after every poll, and whenever
+/// `next_due_ms` runs out. Events use the five integers `App.on_event` takes.
+pub fn X11.pump(mut x: X11, now: f64) -> Vec<[i32; 5]> needs { X11Os } {
+    x.now = now
+    x.receive()
+    if x.keys_stale && x.typist.is_none() && !x.closed { x.read_keys() }
+    for i in 0..2 {
+        if x.panes[i].frame_due == 0.0 || !x.panes[i].drawn || now < x.panes[i].frame_due { continue }
+        x.panes[i].frame_due = 0.0
+        x.emit(EV_FRAME, i.to_i32(), 0, 0, 0)
+    }
+    if x.holds() && now >= x.checked + X_CHECK_KEYS_MS {
+        x.checked = now
+        x.send_for(.Keys, XReq.new(X_QUERY_KEYMAP, 0u8))
+    }
+    if x.give_back > 0.0 && now >= x.give_back { x.return_keys() }
+    x.flush()
+    std.mem.take(mut x.events)
+}
+
+/// Creates a window with our visual. `free` keeps the window manager away from it.
+priv fn X11.create_window(mut x: X11, w: i32, h: i32, free: bool, events: u32) -> u32 {
+    let id = x.new_id()
+    let r = XReq.of(X_CREATE_WINDOW, x.setup.depth.to_u8(), [id, x.setup.root, 0])
+    for v in [bits(w), bits(h), 0u32, 1u32] { r.half(v) }
+    // Black back and border, contents stay at the top left, and our events and colors.
+    for v in [x.setup.visual, 0x2a1a, 0, 0, 1, if free { 1u32 } else { 0u32 }, events, x.colormap] { r.word(v) }
+    x.send(move r)
+    id
+}
+
+pub fn X11.set_property(mut x: X11, window: u32, name: u32, kind: u32, values: [u32]) {
+    let r = XReq.of(X_CHANGE_PROPERTY, 0u8, [window, name, kind, 32, values.len().to_u32()])
+    for v in values { r.word(v) }
+    x.send(move r)
+}
+
+/// Sets text of any length, in pieces the server takes.
+pub fn X11.set_text(mut x: X11, window: u32, name: u32, kind: u32, text: [u8]) {
+    let at: u64 = 0
+    loop {
+        let end = std.num.min(at + x.setup.max_request - 64, text.len())
+        let r = XReq.of(X_CHANGE_PROPERTY, if at == 0 { 0u8 } else { 2u8 }, [window, name, kind, 8, (end - at).to_u32()])
+        r.tail(text[at..end])
+        x.send(move r)
+        at = end
+        if at >= text.len() { break }
+    }
+}
+
+priv fn X11.property_request(x: X11, window: u32, name: u32, take: bool) -> XReq {
+    XReq.of(X_GET_PROPERTY, if take { 1u8 } else { 0u8 }, [window, name, 0, 0, 0x400000])
+}
+
+/// The type and contents of a property. `take` removes it as well.
+pub fn X11.property(mut x: X11, window: u32, name: u32, take: bool) -> (u32, Vec<u8>) needs { X11Os } {
+    let .Some(got) = x.ask(x.property_request(window, name, take)) else { return (0, []) }
+    x_property(got)
+}
+
+/// The type and contents in the answer to a property request.
+priv fn x_property(got: [u8]) -> (u32, Vec<u8>) {
+    let len = x_u32(got, 16).to_u64() * x_u8(got, 1).to_u64() / 8
+    (x_u32(got, 8), if X_PACKET + len <= got.len() { got[X_PACKET..X_PACKET + len].to_vec() } else { [] })
+}
+
+pub fn X11.send_event(mut x: X11, to: u32, mask: u32, event: [u8]) {
+    let r = XReq.of(X_SEND_EVENT, 0u8, [to, mask])
+    r.tail(event[..X_PACKET])
+    x.send(move r)
+}
+
+/// Asks the window manager for something, as its conventions say.
+priv fn X11.ask_manager(mut x: X11, name: str, window: u32, args: [u32; 5]) {
+    let e = std.bytes.Bytes.new()
+    for v in [X_EV_CLIENT | (32u32 << 8), window, x.atom(name)] { e.push_u32_le(v) }
+    for v in args { e.push_u32_le(v) }
+    x.send_event(x.setup.root, 0x180000, e)
+}
+
+/// The app hears its size in logical pixels, and whether it has focus.
+priv fn X11.tell_size(mut x: X11) {
+    let p = x.panes[0]
+    if p.id == 0 { return }
+    x.emit(EV_WIN_CONFIGURE, x.logical(p.w), x.logical(p.h), if x.focused { 1 } else { 0 }, 0)
+}
+
+priv fn X11.logical(x: X11, v: i32) -> i32 { std.f64.round(v.to_f64() / x.scale).to_i64().to_i32() }
+pub fn X11.pixels(x: X11, v: i32) -> i32 { std.f64.round(v.to_f64() * x.scale).to_i64().to_i32() }
+
+priv fn X11.tell_scale(mut x: X11, surface: i32) { x.emit(EV_SCALE, surface, std.f64.round(x.scale * 120.0).to_i64().to_i32(), 0, 0) }
+
+pub fn X11.win_open(mut x: X11, width: i32, height: i32) -> bool needs { X11Os } {
+    if x.closed { return false }
+    if x.panes[0].id != 0 { return true }
+    let (w, h) = (x.pixels(width), x.pixels(height))
+    let id = x.create_window(w, h, false, X_PANE_EVENTS)
+    x.open_pane(SURF_WINDOW, id, w, h)
+    x.set_property(id, x.atom("WM_PROTOCOLS"), X_ATOM, [x.atom("WM_DELETE_WINDOW"), x.atom("_NET_WM_PING")])
+    x.set_property(id, x.atom("_NET_WM_WINDOW_TYPE"), X_ATOM, [x.atom("_NET_WM_WINDOW_TYPE_NORMAL")])
+    // No title bar, because the window draws its own.
+    x.set_property(id, x.atom("_MOTIF_WM_HINTS"), x.atom("_MOTIF_WM_HINTS"), [2, 0, 0, 0, 0])
+    // It takes the keyboard, and never gets smaller than its layout.
+    x.set_property(id, X_ATOM_HINTS_PROPERTY, X_ATOM_HINTS, [1, 1, 0, 0, 0, 0, 0, 0, 0])
+    let sizes = Vec.filled<u32>(18, 0u32)
+    sizes[0] = 0x10
+    sizes[5] = bits(x.pixels(signed(MIN_WINDOW_W)))
+    sizes[6] = bits(x.pixels(signed(MIN_WINDOW_H)))
+    x.set_property(id, X_ATOM_SIZE_HINTS_PROPERTY, X_ATOM_SIZE_HINTS, sizes)
+    x.focused = false
+    x.send(XReq.of(X_MAP_WINDOW, 0u8, [id]))
+    x.win_raise()
+    x.tell_scale(SURF_WINDOW)
+    x.tell_size()
+    x.flush()
+    !x.closed
+}
+
+/// Brings the window to the front with focus.
+pub fn X11.win_raise(mut x: X11) needs { X11Os } {
+    let id = x.panes[0].id
+    if id == 0 { return }
+    x.stamp()
+    x.ask_manager("_NET_ACTIVE_WINDOW", id, [2, x.time, 0, 0, 0])
+    x.flush()
+}
+
+priv fn X11.open_pane(mut x: X11, surface: i32, id: u32, w: i32, h: i32) {
+    let gc = x.new_id()
+    x.send(XReq.of(X_CREATE_GC, 0u8, [gc, id, 0]))
+    x.panes[surface.to_u64()] = XPane { id, gc, w, h }
+    let title = std.bytes.of_str(if surface == SURF_WINDOW { "Murmur" } else { "Murmur recorder" })
+    x.set_text(id, X_ATOM_NAME, X_ATOM_STRING, title)
+    x.set_text(id, x.atom("_NET_WM_NAME"), x.atom("UTF8_STRING"), title)
+    x.set_text(id, X_ATOM_CLASS, X_ATOM_STRING, std.bytes.of_str("murmur\0murmur\0"))
+}
+
+priv fn X11.close_pane(mut x: X11, surface: i32) needs { std.sys.Net, std.sys.Stdio } {
+    let p = x.panes[surface.to_u64()]
+    if p.id == 0 { return }
+    x.panes[surface.to_u64()] = XPane {}
+    x.send(XReq.of(X_FREE_GC, 0u8, [p.gc]))
+    x.send(XReq.of(X_DESTROY_WINDOW, 0u8, [p.id]))
+    x.flush()
+}
+
+pub fn X11.win_close(mut x: X11) needs { std.sys.Net, std.sys.Stdio } { x.close_pane(SURF_WINDOW) }
+pub fn X11.rec_close(mut x: X11) needs { std.sys.Net, std.sys.Stdio } { x.close_pane(SURF_RECORDER) }
+
+/// Hands the drag to the window manager, which needs the pointer for itself.
+priv fn X11.drag(mut x: X11, how: u32) needs { std.sys.Net, std.sys.Stdio } {
+    if x.panes[0].id == 0 { return }
+    x.send(XReq.of(X_UNGRAB_POINTER, 0u8, [0]))
+    x.ask_manager("_NET_WM_MOVERESIZE", x.panes[0].id, [bits(x.press_at.0), bits(x.press_at.1), how, 1, 1])
+    x.flush()
+}
+
+pub fn X11.win_move(mut x: X11) needs { std.sys.Net, std.sys.Stdio } { x.drag(8) }
+
+/// Starts a resize. The edges are 1 for top, 2 for bottom, 4 for left, and 8 for right. A corner adds two of them.
+pub fn X11.win_resize(mut x: X11, edges: i32) needs { std.sys.Net, std.sys.Stdio } {
+    x.drag(match edges {
+        5 => 0,
+        1 => 1,
+        9 => 2,
+        8 => 3,
+        10 => 4,
+        2 => 5,
+        6 => 6,
+        _ => 7,
+    })
+}
+
+/// The recorder sits above the panel, at the bottom of the display with the active window.
+pub fn X11.rec_open(mut x: X11, width: i32, height: i32) -> bool needs { X11Os } {
+    if x.closed { return false }
+    if x.panes[1].id != 0 { return true }
+    let (w, h) = (x.pixels(width), x.pixels(height))
+    let id = x.create_window(w, h, true, X_PANE_EVENTS)
+    x.open_pane(SURF_RECORDER, id, w, h)
+    x.set_property(id, x.atom("_NET_WM_WINDOW_TYPE"), X_ATOM, [x.atom("_NET_WM_WINDOW_TYPE_NOTIFICATION")])
+    let area = x.active_display()
+    let r = XReq.of(X_CONFIGURE_WINDOW, 0u8, [id, 3, bits(area[0] + (area[2] - w) / 2), bits(area[1] + area[3] - h)])
+    x.send(move r)
+    x.send(XReq.of(X_MAP_WINDOW, 0u8, [id]))
+    x.tell_scale(SURF_RECORDER)
+    x.emit(EV_REC_CONFIGURE, width, height, 0, 0)
+    x.flush()
+    !x.closed
+}
+
+/// Left, top, width, and height of the display with the active window, without the panel below.
+priv fn X11.active_display(mut x: X11) -> [i32; 4] needs { X11Os } {
+    let root = x.setup.root
+    let area: [i32; 4] = [0, 0, x.setup.width, x.setup.height]
+    let (px, py) = x.active_point()
+    if x.exts.randr != 0 && x.ask(XReq.of(x.exts.randr.to_u8(), 42u8, [root, 1])) is .Some(got) {
+        let at = X_PACKET
+        for i in 0..x_u32(got, 12) {
+            let m: [i32; 4] = [x_i16(got, at + 8), x_i16(got, at + 10), x_u16(got, at + 12).to_i32(), x_u16(got, at + 14).to_i32()]
+            if i == 0 || (px >= m[0] && px < m[0] + m[2] && py >= m[1] && py < m[1] + m[3]) { area = m }
+            at += 24 + x_u16(got, at + 6).to_u64() * 4
+        }
+    }
+    let work = x.property(root, x.atom("_NET_WORKAREA"), false).1
+    let floor = signed(x_u32(work, 4)) + signed(x_u32(work, 12))
+    if floor > area[1] + area[3] / 2 && floor < area[1] + area[3] { area[3] = floor - area[1] }
+    area
+}
+
+/// The middle of the active window, or the pointer when there is none.
+priv fn X11.active_point(mut x: X11) -> (i32, i32) needs { X11Os } {
+    let root = x.setup.root
+    if x.active != 0 && x.ask(XReq.of(X_GET_GEOMETRY, 0u8, [x.active])) is .Some(size) {
+        let middle = (x_u16(size, 16) / 2) | ((x_u16(size, 18) / 2) << 16)
+        if x.ask(XReq.of(X_TRANSLATE, 0u8, [x.active, root, middle])) is .Some(at) { return (x_i16(at, 12), x_i16(at, 14)) }
+    }
+    if x.ask(XReq.of(X_QUERY_POINTER, 0u8, [root])) is .Some(at) { (x_i16(at, 16), x_i16(at, 18)) } else { (0, 0) }
+}
+
+/// Clicks outside this rectangle go to the app below.
+pub fn X11.rec_input(mut x: X11, px: i32, py: i32, width: i32, height: i32) needs { std.sys.Net, std.sys.Stdio } {
+    let id = x.panes[1].id
+    if id == 0 { return }
+    x.set_shape(id, X_SHAPE_INPUT, [[x.pixels(px), x.pixels(py), x.pixels(width), x.pixels(height)]])
+    x.flush()
+}
+
+priv fn X11.set_shape(mut x: X11, window: u32, kind: u32, rects: [[i32; 4]]) {
+    if x.exts.shape == 0 { return }
+    let r = XReq.of(x.exts.shape.to_u8(), 1u8, [kind << 8, window, 0])
+    for rect in rects { for v in rect { r.half(bits(v)) } }
+    x.send(move r)
+}
+
+/// Shows premultiplied ARGB pixels, `pw` by `ph`. The next EV_FRAME says when to draw again.
+pub fn X11.present(mut x: X11, surface: i32, px: [u32], pw: i32, ph: i32) -> bool needs { std.sys.Net, std.sys.Stdio, WayOs, std.Unsafe } {
+    if x.closed || surface < 0 || surface > SURF_RECORDER || pw <= 0 || ph <= 0 { return false }
+    let i = surface.to_u64()
+    let (w, h) = (pw.to_u64(), ph.to_u64())
+    let p = x.panes[i]
+    if p.id == 0 || w * h > px.len() { return false }
+    let own = px[..w * h].to_vec()
+    if surface == SURF_WINDOW { x_round(mut own, w, h, X_CORNER * x.scale) }
+    if !x.blended { x.set_shape(p.id, X_SHAPE_BOUNDS, x_solid(own, w)) }
+    let rows = (x.setup.max_request - 24) / (w * 4)
+    if rows == 0 { return false }
+    let y: u64 = 0
+    while y < h {
+        let n = std.num.min(rows, h - y)
+        let r = XReq.of(X_PUT_IMAGE, 2u8, [p.id, p.gc])
+        for v in [w, n, 0, y] { r.half(v.to_u32()) }
+        r.word(x.setup.depth << 8)
+        let at = r.bytes.len()
+        r.bytes.resize(at + n * w * 4, 0u8)
+        let _ = WayOs.copy_words(mut r.bytes.slice_mut(at, at + n * w * 4), own[y * w..(y + n) * w], n * w * 4)
+        x.send(move r)
+        y += n
+    }
+    x.panes[i].frame_due = x.now + X_FRAME_MS
+    x.panes[i].drawn = false
+    x.send_for(.Frame { surface: i }, XReq.new(X_GET_INPUT_FOCUS, 0u8))
+    x.flush()
+    true
+}
+
+/// Rounds the corners, which Hyprland does on its own.
+priv fn x_round(mut px: [u32], w: u64, h: u64, radius: f64) {
+    let n = std.f64.ceil(radius).to_u64()
+    if w < n * 2 || h < n * 2 { return }
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (radius - x.to_f64() - 0.5, radius - y.to_f64() - 0.5)
+            let cover = clamp01(radius - std.f64.sqrt(dx * dx + dy * dy) + 0.5)
+            if cover >= 1.0 || dx < 0.0 || dy < 0.0 { continue }
+            for at in [y * w + x, y * w + w - 1 - x, (h - 1 - y) * w + x, (h - 1 - y) * w + w - 1 - x] { px[at] = x_fade(px[at], cover) }
+        }
+    }
+}
+
+priv fn x_fade(c: u32, cover: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [0u32, 8u32, 16u32, 24u32] { out = out | ((((c >> shift) & 0xff).to_f64() * cover + 0.5).to_u64().to_u32() << shift) }
+    out
+}
+
+/// The rows of pixels that are more solid than clear. Without a compositor, the window takes this shape.
+priv fn x_solid(px: [u32], w: u64) -> Vec<[i32; 4]> {
+    let out: Vec<[i32; 4]> = []
+    for y in 0..px.len() / w {
+        let row = px[y * w..(y + 1) * w]
+        let (from, to) = (0u64, w)
+        while from < w && row[from] < 0x80000000 { from += 1 }
+        while to > from && row[to - 1] < 0x80000000 { to -= 1 }
+        if from == to { continue }
+        let rect: [i32; 4] = [from.to_i32(), y.to_i32(), (to - from).to_i32(), 1]
+        let last = out.len()
+        if last > 0 && out[last - 1][0] == rect[0] && out[last - 1][2] == rect[2] && out[last - 1][1] + out[last - 1][3] == rect[1] {
+            out[last - 1][3] += 1
+        } else {
+            out.push(rect)
+        }
+    }
+    out
+}
+
+priv fn X11.sixty_fourths(x: X11, v: i32) -> i32 { std.f64.round(v.to_f64() * 64.0 / x.scale).to_i64().to_i32() }
+
+priv fn X11.on_pointer(mut x: X11, kind: u32, e: [u8]) {
+    x.time = x_u32(e, 4)
+    let window = x_u32(e, 12)
+    if window == 0 { return }
+    let surface = if window == x.panes[0].id { SURF_WINDOW } else if window == x.panes[1].id { SURF_RECORDER } else { return }
+    let (px, py) = (x.sixty_fourths(x_i16(e, 24)), x.sixty_fourths(x_i16(e, 26)))
+    let button = x_u8(e, 1)
+    match kind {
+        X_EV_MOTION | X_EV_ENTER => x.emit(EV_MOTION, surface, px, py, 0),
+        X_EV_LEAVE => { if x_u8(e, 30) == 0 { x.emit(EV_LEAVE, surface, 0, 0, 0) } },
+        _ => {
+            let pressed = kind == X_EV_BUTTON_PRESS
+            if button == 1 {
+                if pressed { x.press_at = (x_i16(e, 20), x_i16(e, 22)) }
+                x.emit(EV_BUTTON, surface, if pressed { 1 } else { 0 }, px, py)
+            } else if pressed && (button == 4 || button == 5) {
+                x.emit(EV_AXIS, surface, if button == 4 { -960 } else { 960 }, 0, 0)
+            }
+        },
+    }
+}
+
+pub fn X11.set_cursor(mut x: X11, kind: i32) needs { std.sys.Net, std.sys.Stdio } {
+    if x.cursor == kind || x.closed { return }
+    x.cursor = kind
+    let cursor = x.cursor_for(kind)
+    for p in x.panes { if p.id != 0 { x.send(XReq.of(X_CHANGE_ATTRIBUTES, 0u8, [p.id, 0x4000, cursor])) } }
+    x.flush()
+}
+
+/// A cursor from the server's own font. The default is 0, which shows the desktop's.
+priv fn X11.cursor_for(mut x: X11, kind: i32) -> u32 {
+    let glyph: u32 = match kind {
+        CUR_POINTER => 60,
+        CUR_TEXT => 152,
+        CUR_NS => 116,
+        CUR_EW => 108,
+        CUR_NWSE => 14,
+        CUR_NESW => 12,
+        _ => return 0,
+    }
+    if x.cursors.get_cloned(kind) is .Some(made) { return made }
+    if x.cursor_font == 0 {
+        x.cursor_font = x.new_id()
+        let r = XReq.of(X_OPEN_FONT, 0u8, [x.cursor_font, 6])
+        r.tail(std.bytes.of_str("cursor"))
+        x.send(move r)
+    }
+    let id = x.new_id()
+    let r = XReq.of(X_CREATE_GLYPH_CURSOR, 0u8, [id, x.cursor_font, x.cursor_font])
+    // The glyph, its mask, black in front, and white behind.
+    for v in [glyph, glyph + 1, 0, 0, 0, 0xffff, 0xffff, 0xffff] { r.half(v) }
+    x.send(move r)
+    x.cursors.insert(kind, id)
+    id
+}

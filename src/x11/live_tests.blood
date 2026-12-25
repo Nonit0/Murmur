@@ -1,0 +1,285 @@
+/// Checks the X11 client against a real server. Run `tools/private_xorg.sh blood test -k x11`. Without that script
+/// every test here passes at once, so nothing ever opens on the desktop.
+namespace murmur
+
+priv bundle X11Live = { X11Os, WayOs, std.Unsafe, std.sys.Unix, std.sys.Fs, std.test.Asserts }
+
+priv const X_GET_IMAGE: u8 = 73
+priv const X_SET_FOCUS: u8 = 42
+priv const X_WARP_POINTER: u8 = 41
+priv const SYM_CONTROL_R: u32 = 0xffe4
+
+priv fn private_x11() -> Option<X11> needs { X11Os, std.sys.Unix, std.sys.Fs, std.test.Asserts } {
+    let .Some(display) = std.sys.Env.var("MURMUR_TEST_X11") else { return .None }
+    let opened = X11.open(display)
+    assert opened.is_some()
+    opened
+}
+
+/// Pumps until one of `kind` arrives, or `ms` pass.
+priv fn x_wait(mut x: X11, kind: i32, ms: f64) -> Vec<[i32; 5]> needs { X11Os } {
+    let all: Vec<[i32; 5]> = []
+    let end = now_ms() + ms
+    while now_ms() < end {
+        let found = false
+        for e in x.pump(now_ms()) {
+            if e[0] == kind { found = true }
+            all.push(e)
+        }
+        if found { return all }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    all
+}
+
+priv fn x_shortcuts(events: [[i32; 5]]) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for e in events { if e[0] == EV_SHORTCUT { out.push((e[1], e[2])) } }
+    out
+}
+
+/// Plays the user: presses or releases the key with this symbol.
+priv fn X11.play(mut x: X11, sym: u32, down: bool) needs { X11Live } {
+    x.fake_key(x.code_of([sym]), down)
+    x.sync()
+}
+
+/// Waits until the server has handled everything sent.
+priv fn X11.sync(mut x: X11) needs { X11Live } { let _ = x.ask(XReq.new(X_GET_INPUT_FOCUS, 0u8)) }
+
+priv fn X11.pixel(mut x: X11, px: i32, py: i32) -> u32 needs { X11Live } {
+    let r = XReq.of(X_GET_IMAGE, 2u8, [x.setup.root, bits(px) | (bits(py) << 16), 0x10001, 0xffffffff])
+    let got = x.ask(move r)
+    if got is .Some(image) { x_u32(image, 32) & 0xffffff } else { 0 }
+}
+
+/// Opens a second connection's window with focus, to receive text as an app does.
+priv fn x_app() -> Option<X11> needs { X11Live } {
+    let opened = private_x11()
+    let .Some(app) = move opened else { return .None }
+    assert app.win_open(400, 460)
+    app.sync()
+    app.send(XReq.of(X_SET_FOCUS, 1u8, [app.panes[0].id, 0]))
+    app.sync()
+    let _ = x_wait(mut app, -1, 30.0)
+    .Some(move app)
+}
+
+/// Murmur and an app with focus, on one server.
+priv linear struct XPair { x: X11, app: X11 }
+
+priv fn XPair.open() -> Option<XPair> needs { X11Live } {
+    let opened = private_x11()
+    let .Some(x) = move opened else { return .None }
+    let second = x_app()
+    match move second {
+        .Some(app) => .Some(XPair { x: move x, app: move app }),
+        .None => {
+            x.close()
+            .None
+        },
+    }
+}
+
+priv fn XPair.close(move p: XPair) needs { X11Live } {
+    let XPair { x, app } = move p
+    app.close()
+    x.close()
+}
+
+/// Types to the end and answers with what the app got.
+priv fn XPair.typed(mut p: XPair) -> str needs { X11Live } {
+    let events: Vec<[i32; 5]> = []
+    let end = now_ms() + 8000.0
+    while p.x.type_step() && now_ms() < end {
+        let _ = p.x.pump(now_ms())
+        events.append_move(p.app.pump(now_ms()))
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    events.append_move(x_wait(mut p.app, -1, 50.0))
+    typed(events)
+}
+
+priv fn x_chars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() { out.push(c) }
+    out
+}
+
+/// Any text reaches the focused app, and lent keys go back.
+priv fn text_story() needs { X11Live } {
+    let opened = XPair.open()
+    if move opened is .Some(p) {
+        let spare = if p.x.keys is .Some(k) { k.spares() } else { [] }
+        for text in ["Hello, World! 123", "¿Qué tal, señor Núñez? Área única.", "a@b.es [x] {y} \\ | € ~ ^ `", "日本 🙂 ÿ ß"] {
+            assert p.x.type_start(x_chars(text))
+            assert p.typed() == text
+        }
+        p.x.give_back = 1.0
+        let _ = x_wait(mut p.x, -1, 50.0)
+        assert p.x.lent.is_empty()
+        assert (if p.x.keys is .Some(k) { k.spares() } else { [] }) == spare
+        p.close()
+    }
+}
+
+/// The hold key, Escape, and the paste chord work from any app.
+priv fn keys_story() needs { X11Live } {
+    let opened = XPair.open()
+    if move opened is .Some(p) {
+        p.x.shortcuts_bind("Control_R", "SUPER + ALT + V")
+        p.x.sync()
+        p.app.play(SYM_CONTROL_R, true)
+        assert x_shortcuts(x_wait(mut p.x, EV_SHORTCUT, 1000.0)) == [(0, 1)]
+        // A key the server repeats, or checks while it is down, changes nothing.
+        p.app.play(SYM_CONTROL_R, true)
+        assert x_shortcuts(x_wait(mut p.x, -1, 700.0)).is_empty()
+        assert p.x.keys_held()
+        p.app.play(SYM_CONTROL_R, false)
+        assert x_shortcuts(x_wait(mut p.x, EV_SHORTCUT, 1000.0)) == [(0, 0)]
+        assert !p.x.keys_held()
+        let _ = p.app.pump(now_ms())
+
+        // Right Ctrl with another key is that app's shortcut.
+        p.app.play(SYM_CONTROL_R, true)
+        p.app.play('c', true)
+        p.app.play('c', false)
+        p.app.play(SYM_CONTROL_R, false)
+        assert x_shortcuts(x_wait(mut p.x, -1, 60.0)) == [(0, 1), (1, 1), (0, 0)]
+        assert x_keys(p.app.pump(now_ms())).contains((99, 1))
+
+        // Escape is the app's own, unless Murmur is busy.
+        p.app.play(SYM_ESCAPE, true)
+        p.app.play(SYM_ESCAPE, false)
+        assert x_shortcuts(x_wait(mut p.x, -1, 60.0)).is_empty()
+        assert !x_keys(x_wait(mut p.app, -1, 60.0)).is_empty()
+        p.x.escape(true)
+        p.x.sync()
+        p.app.play(SYM_ESCAPE, true)
+        p.app.play(SYM_ESCAPE, false)
+        assert x_shortcuts(x_wait(mut p.x, -1, 60.0)) == [(1, 1)]
+        assert x_keys(x_wait(mut p.app, -1, 60.0)).is_empty()
+        p.x.escape(false)
+
+        p.app.play(0xffeb, true)
+        p.app.play(0xffe9, true)
+        let _ = x_wait(mut p.app, -1, 60.0)
+        p.app.play('v', true)
+        p.app.play('v', false)
+        assert x_shortcuts(x_wait(mut p.x, -1, 60.0)) == [(2, 1)]
+        assert x_keys(x_wait(mut p.app, -1, 60.0)).is_empty()
+        assert p.x.keys_held()
+        p.app.play(0xffe9, false)
+        p.app.play(0xffeb, false)
+        assert !p.x.keys_held()
+
+        // F9 would do something in the app, so it is taken. Right Ctrl is free again.
+        p.x.shortcuts_bind("F9", "")
+        p.x.sync()
+        for sym: u32 in [0xffc6u32, 0xffc6u32, SYM_CONTROL_R] {
+            p.app.play(sym, true)
+            p.app.play(sym, false)
+        }
+        assert x_shortcuts(x_wait(mut p.x, -1, 60.0)) == [(0, 1), (0, 0), (0, 1), (0, 0)]
+        assert !x_keys(x_wait(mut p.app, -1, 60.0)).contains((0xffc6, 0))
+        p.close()
+    }
+}
+
+priv fn x_keys(events: [[i32; 5]]) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for e in events { if e[0] == EV_KEY { out.push((e[1], e[2])) } }
+    out
+}
+
+/// Typing waits for held modifiers and Caps Lock changes nothing.
+priv fn modifier_story() needs { X11Live } {
+    let opened = XPair.open()
+    if move opened is .Some(p) {
+        p.app.play(SYM_SHIFT_L, true)
+        assert p.x.type_start(x_chars("Ñu á 1"))
+        for _ in 0..20 { assert p.x.type_step() }
+        assert typed(x_wait(mut p.app, -1, 50.0)).is_empty()
+        p.app.play(SYM_SHIFT_L, false)
+        assert p.typed() == "Ñu á 1"
+
+        for down in [true, false] { p.app.play(0xffe5, down) }
+        assert p.x.type_start(x_chars("Caps ÁéÑñ ¿7?"))
+        assert p.typed() == "Caps ÁéÑñ ¿7?"
+        for down in [true, false] { p.app.play(0xffe5, down) }
+
+        // Text cut short leaves no key down.
+        assert p.x.type_start(x_chars("WWWWWWWWWWWW"))
+        for _ in 0..6 { let _ = p.x.type_step() }
+        p.x.type_stop()
+        assert !p.x.type_step() && !p.x.keys_held()
+        p.close()
+    }
+}
+
+/// Another app gets the copied text whole.
+priv fn copy_story() needs { X11Live } {
+    let opened = XPair.open()
+    let .Some(p) = move opened else { return }
+    assert p.x.paste().is_empty()
+    assert p.x.write_text("mine")
+    assert p.x.paste() == "mine"
+    let long = "España 🙂 ".repeat(40000)
+    assert p.app.write_text(long)
+    let _ = x_wait(mut p.x, -1, 30.0)
+    assert !p.x.owns_clipboard && p.x.clip.is_empty()
+    p.x.ask_for_clip()
+    p.x.sync()
+    let _ = x_wait(mut p.app, -1, 30.0)
+    assert p.x.receive_clip() == long
+    // An owner that never answers costs half a second.
+    assert p.x.paste().is_empty()
+    p.close()
+}
+
+/// The recorder shows on the screen, takes no focus, and lets clicks through.
+priv fn recorder_story() needs { X11Live } {
+    let opened = XPair.open()
+    if move opened is .Some(p) {
+        let (w, h) = (p.x.pixels(200), p.x.pixels(100))
+        assert p.x.rec_open(200, 100)
+        assert x_wait(mut p.x, EV_REC_CONFIGURE, 1000.0).contains([EV_REC_CONFIGURE, 200, 100, 0, 0])
+        p.x.rec_input(50, 40, 100, 40)
+        let px = Vec.filled<u32>((w * h).to_u64(), 0u32)
+        for y in h / 4..h { for x in 0..w { px[(y * w + x).to_u64()] = 0xff3366cc } }
+        assert p.x.present(SURF_RECORDER, px, w, h)
+        assert x_wait(mut p.x, EV_FRAME, 1000.0).contains([EV_FRAME, SURF_RECORDER, 0, 0, 0])
+        let (left, top) = ((p.x.setup.width - w) / 2, p.x.setup.height - h)
+        assert p.x.pixel(left + w / 2, top + h / 2) == 0x3366cc
+        // The clear quarter at the top shows what is behind it.
+        assert p.x.pixel(left + 2, top + 2) == 0
+        assert x_wait(mut p.app, -1, 50.0).is_empty()
+
+        p.app.click(left + w / 2, top + h / 2)
+        let seen = x_wait(mut p.x, -1, 60.0)
+        assert seen.contains([EV_BUTTON, SURF_RECORDER, 1, 100 * 64, 50 * 64]) && seen.contains([EV_BUTTON, SURF_RECORDER, 0, 100 * 64, 50 * 64])
+        p.app.click(left + 2, top + h / 2)
+        for e in x_wait(mut p.x, -1, 60.0) { assert e[0] != EV_BUTTON }
+        p.x.rec_close()
+        p.x.sync()
+        assert p.x.pixel(left + w / 2, top + h / 2) == 0
+        p.close()
+    }
+}
+
+priv fn X11.click(mut x: X11, px: i32, py: i32) needs { X11Live } {
+    x.send(XReq.of(X_WARP_POINTER, 0u8, [0, x.setup.root, 0, 0, bits(px) | (bits(py) << 16)]))
+    for kind in [X_EV_BUTTON_PRESS, X_EV_BUTTON_RELEASE] { x.send(XReq.of(x.exts.keys.to_u8(), 2u8, [kind | 0x100, 0, 0, 0, 0, 0, 0, 0])) }
+    x.sync()
+}
+
+/// One server has one keyboard, so the stories take turns.
+test "live x11: a private server runs the whole client" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        text_story()
+        keys_story()
+        modifier_story()
+        copy_story()
+        recorder_story()
+    }
+}
