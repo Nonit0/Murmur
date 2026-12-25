@@ -72,7 +72,7 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 | ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, and recording bar](docs/settings.png) |
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
-- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it.
+- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once.
 - **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU when the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off. Escape still cancels.

@@ -11,7 +11,12 @@ priv const TAIL_MS: f64 = 220.0
 priv const TAIL_QUIET_MS: f64 = 120.0
 priv const TAIL_MAX_MS: f64 = 450.0
 priv const TAIL_SPEECH_RMS: f64 = 0.012
-priv const DEAF_MS: f64 = 1500.0
+/// How long the microphone may take to open. A Bluetooth headset switches modes first, which takes a second or more.
+priv const DEAF_MS: f64 = 5000.0
+/// Plain silence for this long comes from a muted microphone, not from one that is still opening.
+priv const MUTED_MS: f64 = 2500.0
+/// Most microphones open within this time, so the recorder does not mention it.
+priv const OPENING_MS: f64 = 150.0
 priv const NOTICE_MS: f64 = 2100.0
 priv const RETRY_NOTICE_MS: f64 = 6000.0
 priv const FOCUS_RETURN_MS: f64 = 300.0
@@ -78,6 +83,8 @@ pub linear struct App {
     /// When the last tap of the hold key ended.
     tapped: f64
     began: f64
+    /// When the first sound came in, or zero while the microphone is still opening.
+    opened: f64
     ended: f64
     tail_speech: f64
     level: f64
@@ -191,6 +198,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         held: false,
         tapped: 0.0,
         began: 0.0,
+        opened: 0.0,
         ended: 0.0,
         tail_speech: 0.0,
         level: 0.0,
@@ -646,6 +654,7 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     a.phase = .Listening
     a.held = trigger is .Hold
     a.began = now_ms()
+    a.opened = 0.0
     a.level = 0.0
     a.pcm.clear()
     a.start_capsule(trigger, Capsule { still: a.still })
@@ -791,6 +800,11 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
             sum += s.to_f64() * s.to_f64()
             a.pcm.push(s)
         }
+        // A headset that is still opening gives plain zeros.
+        if a.opened == 0.0 && (sum > 0.0 || now - a.began >= MUTED_MS) {
+            debug("microphone opened after ${(now - a.began).to_i64()} ms")
+            a.opened = now
+        }
         let rms = std.f64.sqrt(sum / n.to_f64())
         if a.phase is .Ending {
             if rms >= TAIL_SPEECH_RMS { a.tail_speech = now }
@@ -894,7 +908,7 @@ pub fn App.transcribe(mut a: App) needs { Platform } {
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4")
     if peak < SPEECH_PEAK {
         a.settle()
-        a.notice(if a.pcm.is_empty() { "No microphone" } else { "No speech heard" })
+        a.notice(if a.opened == 0.0 { "No sound from the microphone yet" } else { "No speech heard" })
         return
     }
     if !a.take_early() { a.run_speech() }
@@ -1186,7 +1200,8 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
         return
     }
     if !a.rec_ready || now - a.rec_drawn < FRAME_MS { return }
-    if a.phase is .Listening { a.capsule.ms = now - a.began }
+    a.capsule.opening = a.phase is .Listening && a.opened == 0.0 && now - a.began >= OPENING_MS
+    if a.phase is .Listening { a.capsule.ms = if a.opened == 0.0 { 0.0 } else { now - a.opened } }
     if a.capsule.thinking { a.capsule.ripple = now - a.ended }
     let shown = if a.still { 1.0 } else if leaving { 1.0 - fade_in } else { fade_in }
     let risen = if a.still { 1.0 } else if leaving { 1.0 - rise } else { rise }

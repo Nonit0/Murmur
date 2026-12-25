@@ -15,12 +15,14 @@ pub const RISE_MS: f64 = 260.0
 pub enum RecTarget { None, Cancel, Accept }
 
 pub struct Capsule {
-    /// Milliseconds since dictation began, and where the clock stopped once it ended.
+    /// Milliseconds since the microphone opened, and where the clock stopped once dictation ended.
     pub ms: f64 = 0.0
     /// Milliseconds since the engine took over.
     pub ripple: f64 = 0.0
     /// Loudness from 0 to 1, already smoothed.
     pub level: f64 = 0.0
+    /// No sound has come in yet, so words spoken now are lost.
+    pub opening: bool = false
     /// The microphone is off and the engine is working.
     pub thinking: bool = false
     pub hover: RecTarget = .None
@@ -151,11 +153,11 @@ priv fn draw_pill(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, drop: f64) 
         let reach = bar_reach(q, j) * unit
         let half = 3.5 * unit
         let r = Rect { x: x - half, y: p.cy() - reach - half, w: half * 2.0, h: (reach + half) * 2.0 }
-        c.fill(r, half, if j % 8 == 0 { 0xff8986ffu32 } else { 0xff2946ffu32 })
+        c.fill(r, half, if q.opening { 0x8c1a2affu32 } else if j % 8 == 0 { 0xff8986ffu32 } else { 0xff2946ffu32 })
     }
 
     let t = Type { face: FACE_MONO, size: e * 1.04 }
-    let text = clock_text(q.ms)
+    let text = if q.opening { "wait" } else { clock_text(q.ms) }
     let left = x0 + e * 11.12
     let room = accept.x - e * 1.12 - left
     let _ = k.fonts.put(mut c, t, text, left + (room - k.fonts.width(t, text)) * 0.5, p.cy(), 0xffe5e5ffu32)

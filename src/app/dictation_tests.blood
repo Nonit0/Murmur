@@ -265,6 +265,61 @@ priv fn early_story(root: str) needs { DictationTest } fails { std.sys.IoError }
     r.close()
 }
 
+/// Hands `samples` to a dictation that began `ms` ago, and draws one frame of the recorder.
+priv fn Rig.listen_for(mut r: Rig, ms: f64, move samples: Vec<f32>) needs { DictationTest } {
+    let now = now_ms()
+    r.a.phase = .Listening
+    r.a.began = now - ms
+    r.a.rec_open = true
+    r.a.rec_ready = true
+    r.a.rec_drawn = 0.0
+    std.sync.Shared.with_mutex(r.a.mic.heard) { mut h => h.samples.append_move(samples) }
+    r.a.tick(now, 16.0)
+}
+
+priv fn opening_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // A headset sends nothing or plain zeros until it has switched modes.
+    r.listen_for(100.0, [])
+    assert !r.a.capsule.opening
+    r.listen_for(2000.0, [])
+    assert r.a.phase is .Listening
+    assert r.a.capsule.opening
+    r.listen_for(2000.0, square_wave(1600, 0.0))
+    assert r.a.capsule.opening
+    assert r.a.capsule.ms == 0.0
+
+    // The clock starts with the first sound, however quiet.
+    r.listen_for(2100.0, square_wave(1600, 0.0001))
+    assert !r.a.capsule.opening
+    assert r.a.capsule.ms < 100.0
+    r.a.cancel()
+
+    // Words spoken before that are lost, so the message says why there is no text.
+    r.a.opened = 0.0
+    r.listen_for(1000.0, square_wave(1600, 0.0))
+    r.a.accept()
+    r.a.transcribe()
+    assert r.a.capsule.notice == "No sound from the microphone yet"
+
+    // A muted microphone sends zeros for good, and the recorder stops waiting for it.
+    r.a.pcm.clear()
+    r.listen_for(2600.0, square_wave(1600, 0.0))
+    assert !r.a.capsule.opening
+    r.a.cancel()
+
+    r.a.opened = 0.0
+    r.listen_for(4900.0, [])
+    assert r.a.phase is .Listening
+    r.listen_for(5100.0, [])
+    assert r.a.phase is .Idle
+    assert r.a.capsule.notice == "No microphone"
+    r.close()
+}
+
 priv fn paste_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let listener = std.sys.Unix.listen(std.path.join(root, ".socket.sock"), 8)?
     let opened: Option<Option<Rig>> = try Rig.open(root)
@@ -608,6 +663,19 @@ test "a lost model or microphone keeps finished speech, and clear drops it" {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try loss_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "the recorder waits for a microphone that opens slowly" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try opening_story(dir.path())
                 dir.close()?
                 ran?
             }
