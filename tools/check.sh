@@ -6,22 +6,23 @@
 # Bandage compares with BANDAGE_BASE, or origin/main when that is unset, and fails only on new findings.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-# Git sets these for hooks, and they would point the Bandage clone at this repository.
+# Git sets these for hooks, and they would mislead the Git commands that Blood and Bandage run.
 unset $(git rev-parse --local-env-vars)
 export PATH="$HOME/.blood/bin:$PATH"
 
-bandage_rev=2ebdeb69a04d80cc66ac1bede258b6f5dc120fa0
-bandage=${XDG_CACHE_HOME:-$HOME/.cache}/murmur-tools/bandage-$bandage_rev
+bandage_version=0.1.2
+bandage_sha256=09efd6f4408c7a9888292c993a381c4e69b997b4be6cbd62038189fed4df1ac6
+bandage=${XDG_CACHE_HOME:-$HOME/.cache}/murmur-tools/bandage-$bandage_version
 
 if [ ! -x "$bandage" ]; then
-	echo "==> build Bandage ${bandage_rev:0:7}"
-	src=$(mktemp -d)
-	trap 'rm -rf -- "$src"' EXIT
-	git -C "$src" init -q
-	git -C "$src" fetch -q --depth 1 https://github.com/anveld-dev/bandage.git "$bandage_rev"
-	git -C "$src" checkout -q FETCH_HEAD
-	(cd "$src" && blood pkg fetch && blood build --release -o "$src/bandage")
-	install -D "$src/bandage" "$bandage"
+	echo "==> download Bandage $bandage_version"
+	tmp=$(mktemp -d)
+	trap 'rm -rf -- "$tmp"' EXIT
+	curl --fail --silent --show-error --location --retry 3 -o "$tmp/bandage.tar.gz" \
+		"https://github.com/anveld-dev/bandage/releases/download/v$bandage_version/bandage-linux-x86_64.tar.gz"
+	echo "$bandage_sha256  $tmp/bandage.tar.gz" | sha256sum --check --quiet
+	tar -xzf "$tmp/bandage.tar.gz" -C "$tmp" bandage
+	install -D "$tmp/bandage" "$bandage"
 fi
 
 echo "==> blood pkg fetch"

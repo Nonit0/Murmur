@@ -31,4 +31,6 @@ SWAYSOCK=$(cat "$dir/sock")
 MURMUR_TEST_SWAY=$dir/$(cat "$dir/display")
 WAYLAND_DISPLAY=$(cat "$dir/display")
 export SWAYSOCK MURMUR_TEST_SWAY WAYLAND_DISPLAY
+# Only one window has the keyboard at a time, so the tests take turns.
+export BLOOD_JOBS=1
 "$@"
