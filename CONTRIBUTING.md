@@ -40,7 +40,7 @@ Turn on the pre-push hook once per clone.
 
 	git config core.hooksPath .githooks
 
-The hook runs `tools/check.sh`, and CI runs the same script on every pull request. It needs `jq`. [Bandage](https://github.com/anveld-dev/bandage) finds dead code, repeated code, and overly complex functions, and fails only on problems your change adds. The first run downloads and builds it.
+The hook runs `tools/check.sh`, and CI runs the same script on every pull request. It needs `jq` and `curl`. [Bandage](https://github.com/anveld-dev/bandage) finds dead code, repeated code, and overly complex functions, and fails only on problems your change adds. The first run downloads it.
 
 To see whether a change makes dictation faster, run `tools/bench.sh` with a speech recording before and after it. It needs `foot`, `jq`, PipeWire, Sway, and WirePlumber.
 
