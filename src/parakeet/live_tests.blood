@@ -72,7 +72,7 @@ priv fn pk_check_backend(live: ParakeetLive, place: str, note: str) -> str needs
             assert m.transcribe([], go) == .Ok("")
             assert m.transcribe(Vec.filled<f32>(16000, 0.0f32), go) == .Ok("")
             assert m.transcribe(live.pcm, stop) == .Err("cancelled")
-            assert pk_interrupt(mut m, pk_repeat(live.pcm, 8), 100) == .Err("cancelled")
+            assert pk_interrupt(mut m, pk_repeat(live.pcm, 32), 50) == .Err("cancelled")
             assert m.transcribe(live.pcm, go) == .Ok(first.clone())
             go.close()
             stop.close()
