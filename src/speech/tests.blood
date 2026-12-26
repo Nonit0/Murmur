@@ -284,6 +284,13 @@ test "a missing or full card falls back to the CPU" {
     assert memory_needed(1000) == 1500 + 268435456
 }
 
+test "sleep shows as a gap between the two clocks" {
+    assert slept("100.50 380.11\n", 100500000000) == 0.0
+    assert slept("160.50 380.11\n", 100500000000) == 60000.0
+    // Without that file, it never looks as if the computer slept.
+    assert slept("", 2000000000) < slept("", 1000000000)
+}
+
 test "request ids wrap to one" {
     assert next_request(0) == 1
     assert next_request(std.i32.MAX) == 1

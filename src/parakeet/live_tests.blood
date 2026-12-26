@@ -87,7 +87,7 @@ priv fn pk_check_backend(live: ParakeetLive, place: str, note: str) -> str needs
 }
 
 test "live parakeet hears the same words on the card and on the processor" {
-    provide { std.Unsafe } { provide { ParakeetCudaOs, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { ParakeetCudaOs, CudaOs, std.sys.Host, std.tasks.PoolTasks } {
         for place in ["cpu", "auto"] { assert pk_load_complaint("/nonexistent/model.bin", place).starts_with("cannot open /nonexistent/model.bin") }
         let .Some(live) = pk_live() else { return }
         let heard = pk_check_backend(live, live.gpu, "")

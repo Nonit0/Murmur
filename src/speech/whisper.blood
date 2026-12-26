@@ -140,6 +140,11 @@ pub fn Whisper.open(move map: std.ReadMap, api: Option<CudaApi>, card: Option<Cu
 
 pub fn Whisper.on_gpu(w: Whisper) -> bool { w.cuda.is_some() }
 
+/// Why the model has to leave the card, or nothing when it may stay. `resting` means nobody has dictated for a while.
+pub fn Whisper.must_go(w: Whisper, resting: bool) -> Option<str> needs { SpeechHost, std.sys.Clock } {
+    if w.cuda is .Some(net) { net.must_go(resting) } else { .None }
+}
+
 /// Learns how silence looks to the model from `pcm`, which must be shorter than four seconds. After that, only the part of a
 /// window with sound in it is encoded. Returns false when there is no room for it.
 pub fn Whisper.learn_silence(mut w: Whisper, pcm: [f32], abort: AbortFlag) -> bool needs { SpeechHost } fails { SpeechError } {

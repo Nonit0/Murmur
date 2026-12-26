@@ -510,9 +510,9 @@ test "parakeet weights keep their values on the way to the card" {
 }
 
 test "Parakeet runs without the NVIDIA driver" {
-    provide { std.Unsafe } { provide { ParakeetCudaOs } { assert ParakeetCudaApi.open_library(c"libmurmur-missing.so").is_none() } }
+    provide { std.Unsafe } { provide { ParakeetCudaOs, CudaOs } { assert ParakeetCudaApi.open_library(c"libmurmur-missing.so").is_none() } }
 }
 
 test "Parakeet turns down a library that lacks the driver's functions" {
-    provide { std.Unsafe } { provide { ParakeetCudaOs } { assert ParakeetCudaApi.open_library(c"libc.so.6").is_none() } }
+    provide { std.Unsafe } { provide { ParakeetCudaOs, CudaOs } { assert ParakeetCudaApi.open_library(c"libc.so.6").is_none() } }
 }

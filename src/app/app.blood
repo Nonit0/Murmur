@@ -46,7 +46,10 @@ priv const CLOSE_MS: f64 = 200.0
 priv const BLOOM_MS: f64 = 600.0
 priv const COPIED_MS: f64 = 1350.0
 priv const FRAME_MS: f64 = 15.0
-priv const UNLOAD_MS: f64 = 600000.0
+/// After this long without a dictation, the speech worker decides whether the model may stay.
+priv const REST_AFTER_MS: f64 = 600000.0
+/// How often it decides again.
+priv const REST_CHECK_MS: f64 = 60000.0
 priv const LONGEST_MS: f64 = 600000.0
 
 @derive(Copy, Eq)
@@ -98,7 +101,8 @@ pub linear struct App {
     /// The audio of the last failed dictation. It stays in memory until a dictation succeeds.
     failed: Vec<f32>
     job: i32
-    engine_used: f64
+    /// When to ask whether an unused model may stay loaded.
+    rest_at: f64
     engine_loaded: bool
     engine_warm: bool
     load_request: i32
@@ -231,7 +235,7 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         chunk: Vec.filled<f32>(65536, 0.0),
         failed: [],
         job: 0,
-        engine_used: 0.0,
+        rest_at: 0.0,
         engine_loaded: false,
         engine_warm: false,
         load_request: 0,
@@ -649,7 +653,7 @@ pub fn App.load_engine(mut a: App) needs { Platform } {
     a.last_error = ""
     a.load_request = a.speech.load(path, m.engine, a.settings.gpu)
     a.engine_loaded = true
-    a.engine_used = now_ms()
+    a.rest_at = now_ms() + REST_AFTER_MS
 }
 
 priv fn App.report_error(mut a: App, text: str) needs { Platform } {
@@ -957,7 +961,7 @@ priv fn App.settle(mut a: App) needs { Platform } {
     a.keys_checked = false
     a.escape(false)
     if a.reload_pending { a.reload_engine() }
-    a.engine_used = now_ms()
+    a.rest_at = now_ms() + REST_AFTER_MS
     a.win_dirty = true
     a.tell_tray()
 }
@@ -1262,6 +1266,14 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
             a.tell_tray()
         },
         .LoadFailed { request } => a.on_load_failed(request),
+        // A key that came down meanwhile has already asked for the model again.
+        .Unloaded => {
+            a.engine_loaded = false
+            a.engine_warm = false
+            a.active_device = ""
+            a.win_dirty = true
+            a.tell_tray()
+        },
         .RunFailed { job, .. } => {
             if a.bg_job != 0 && job == a.bg_job {
                 a.finish_bg_job(.None)
@@ -2135,13 +2147,9 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
     }
     if a.phase is .Typing { a.step_typing() } else if a.way.is_typing() { let _ = a.way.type_step() }
     if a.fetch.is_some() { a.step_fetch() }
-    if a.engine_loaded && a.phase is .Idle && now - a.engine_used > UNLOAD_MS {
-        a.engine_loaded = false
-        a.engine_warm = false
-        a.active_device = ""
-        a.load_request = 0
-        a.speech.unload()
-        a.tell_tray()
+    if a.engine_loaded && a.phase is .Idle && now >= a.rest_at {
+        a.rest_at = now + REST_CHECK_MS
+        a.speech.rest()
     }
     if a.rec_open { a.draw_capsule(now) }
     if a.win_open { a.draw_window(now) }
@@ -2180,7 +2188,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
     if a.way.next_repeat_ms(now) is .Some(ms) { sooner = std.f64.min(sooner, ms) }
-    if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
+    if a.engine_loaded && a.phase is .Idle { sooner = std.f64.min(sooner, std.f64.max(1.0, a.rest_at - now)) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait
 }

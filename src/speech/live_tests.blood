@@ -1,13 +1,15 @@
 /// Runs a real model. Set `MURMUR_TEST_MODEL` to a Whisper file, `MURMUR_TEST_PCM` to raw 16 kHz mono f32 speech,
-/// `MURMUR_TEST_WORD` to a word in it, and `MURMUR_TEST_GPU` to a PCI address. Without them these tests pass at once.
+/// `MURMUR_TEST_WORD` to a word in it, and `MURMUR_TEST_GPU` to a PCI address. `MURMUR_TEST_PARAKEET` adds a Parakeet file.
+/// Without them these tests pass at once.
 namespace murmur
 
 priv bundle LiveSpeech = { std.sys.Host, std.os.Libc, std.tasks.Tasks, CudaOs, std.Unsafe }
 
 priv struct LiveSetup { model: str, pcm: Vec<f32>, word: str, gpu: str }
 
-priv fn live_setup() -> Option<LiveSetup> needs { std.sys.Env, std.sys.Fs } {
-    let model = std.sys.Env.var("MURMUR_TEST_MODEL")?
+/// `name` is the variable that names the model file.
+priv fn live_setup(name: str) -> Option<LiveSetup> needs { std.sys.Env, std.sys.Fs } {
+    let model = std.sys.Env.var(name)?
     let path = std.sys.Env.var("MURMUR_TEST_PCM")?
     let raw = std.sys.Fs.read(path) ?? []
     let pcm = Vec.filled<f32>(raw.len() / 4, 0.0f32)
@@ -94,7 +96,7 @@ priv fn check_engine(mut s: Speech, live: LiveSetup) needs { LiveSpeech, std.tes
 test "live engine loads, transcribes, cancels, switches and recovers" {
     provide { std.Unsafe } { provide { CudaOs, ParakeetCudaOs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         assert Speech.parakeet_ok()
-        let .Some(live) = live_setup() else { return }
+        let .Some(live) = live_setup("MURMUR_TEST_MODEL") else { return }
         let s = Speech.start(SpeechOptions { verbose: true })?
         let jobs = s.jobs()
         let checked = scope {
@@ -108,6 +110,90 @@ test "live engine loads, transcribes, cancels, switches and recovers" {
         }
         std.sync.Receiver.release(move jobs)
         checked?
+    } }
+}
+
+/// Memory on a card that another program would hold.
+priv struct Rival { api: CudaApi, device: u64, memory: CardMemory, block: CardBlock }
+
+/// Takes 512 MB more than the card at `gpu` has free.
+priv fn Rival.open(gpu: str) -> Option<Rival> needs { CudaOs } {
+    let api = CudaApi.open()?
+    for card in api.cards() {
+        if card.id != gpu { continue }
+        let context: [u64; 1] = [0]
+        if CudaOs.read_word_of(api.context_retain, mut context, card.device) != 0 { return .None }
+        let _ = CudaOs.call_one(api.context_use, context[0])
+        let free: [u64; 1] = [0]
+        let total: [u64; 1] = [0]
+        let _ = CudaOs.read_memory(api.memory_info, mut free, mut total)
+        let r = Rival { api, device: card.device, memory: CardMemory { give_way: 0, ..api.memory }, block: CardBlock {} }
+        return if r.memory.take(mut r.block, free[0] + 536870912) == 0 { .Some(r) } else { .None }
+    }
+    .None
+}
+
+priv fn Rival.close(r: Rival) needs { CudaOs } {
+    let _ = r.memory.free(r.block)
+    let _ = CudaOs.call_one(r.api.context_use, 0)
+    let _ = CudaOs.call_one(r.api.context_release, r.device)
+    r.api.close()
+}
+
+priv fn check_resting(mut s: Speech, live: LiveSetup, engine: i32) needs { LiveSpeech, std.test.Asserts } fails { std.sys.IoError } {
+    let seen: Vec<SpeechEvent> = []
+    assert next_event(mut s, mut seen)? is .Some(.Gpus { .. })
+
+    // While the card has room, a resting model stays, and the next run needs no load.
+    let first = s.load(live.model, engine, live.gpu)
+    assert loads(next_event(mut s, mut seen)?, first, true)
+    s.rest()
+    std.sys.Clock.sleep(std.time.millis(300))
+    assert s.run(live.pcm, "", "en", 1)
+    assert hears(next_event(mut s, mut seen)?, live.word, 1)
+
+    // Another program can still have the memory. The model leaves the next time it is asked, and a run brings it back.
+    let filled = Rival.open(live.gpu)
+    assert filled.is_some()
+    s.rest()
+    assert next_event(mut s, mut seen)? is .Some(.Unloaded)
+    if filled is .Some(rival) { rival.close() }
+    assert s.run(live.pcm, "", "en", 2)
+    assert loads(next_event(mut s, mut seen)?, first, true)
+    assert hears(next_event(mut s, mut seen)?, live.word, 2)
+
+    // A key press while the card is full moves the model to the CPU, and a later one moves it back.
+    let filled = Rival.open(live.gpu)
+    assert filled.is_some()
+    let crowded = s.load(live.model, engine, live.gpu)
+    assert loads(next_event(mut s, mut seen)?, crowded, false)
+    if filled is .Some(rival) { rival.close() }
+    let back = s.load(live.model, engine, live.gpu)
+    assert loads(next_event(mut s, mut seen)?, back, true)
+    assert s.run(live.pcm, "", "en", 3)
+    assert hears(next_event(mut s, mut seen)?, live.word, 3)
+}
+
+/// Fills the card for a few seconds.
+test "live model stays loaded until another program needs the card" {
+    provide { std.Unsafe } { provide { CudaOs, ParakeetCudaOs, std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        for (name, engine) in [("MURMUR_TEST_MODEL", ENGINE_WHISPER), ("MURMUR_TEST_PARAKEET", ENGINE_PARAKEET)] {
+            let setup = live_setup(name)
+            // A model file needs the other settings too.
+            assert setup.is_some() == std.sys.Env.var(name).is_some()
+            let .Some(live) = move setup else { continue }
+            let s = Speech.start(SpeechOptions { verbose: true })?
+            let jobs = s.jobs()
+            let result = scope {
+                let worker = fork { run_speech_worker(jobs) }
+                let checked = try check_resting(mut s, live, engine)
+                s.close()
+                std.tasks.Task.join_ok(move worker)
+                checked
+            }
+            std.sync.Receiver.release(move jobs)
+            result?
+        }
     } }
 }
 
