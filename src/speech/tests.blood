@@ -291,6 +291,21 @@ test "sleep shows as a gap between the two clocks" {
     assert slept("", 2000000000) < slept("", 1000000000)
 }
 
+test "a voice without text gets a second try with a quiet end, and noise does not" {
+    let voice: Vec<f32> = []
+    for i in 0..8000 { voice.push(if i < 1600 { 0.0005f32 } else if i % 160 < 53 { 0.05f32 } else { -0.03f32 }) }
+    assert missed_voice("", voice)
+    assert missed_voice(" \n", voice)
+    assert !missed_voice("hello", voice)
+    assert !missed_voice("", hiss(8000))
+    assert !missed_voice("", [])
+
+    let longer = with_quiet_end(voice)
+    assert longer.len() == 12800
+    assert longer[..8000] == voice
+    assert loudest(longer[8000..]) == 0.0
+}
+
 test "request ids wrap to one" {
     assert next_request(0) == 1
     assert next_request(std.i32.MAX) == 1

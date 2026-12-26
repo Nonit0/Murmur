@@ -6,6 +6,8 @@ pub bundle SpeechPlatform = { SpeechHost, std.sys.Stdio, std.sys.Clock, std.sys.
 
 /// A longer gap between the two clocks means that the computer slept.
 priv const NAP_MS: f64 = 1000.0
+/// 0.3 seconds
+priv const QUIET_END: u64 = SAMPLE_RATE * 3 / 10
 
 /// What the worker reports. `gpu` is an index into the last `Gpus` list, or -1 for the CPU.
 pub enum SpeechEvent {
@@ -540,6 +542,16 @@ priv fn SpeechWorker.warm_up(mut w: SpeechWorker, closing: AbortFlag) needs { Sp
     }
 }
 
+/// Whether the engine wrote nothing although `pcm` holds a voice.
+pub fn missed_voice(text: str, pcm: [f32]) -> bool { text.trim().is_empty() && has_voice(pcm, quiet_limit(pcm)) }
+
+/// Parakeet can stay silent on speech that stops in the middle of a sentence. A little quiet after it helps.
+pub fn with_quiet_end(pcm: [f32]) -> Vec<f32> {
+    let out = pcm.to_vec()
+    for _ in 0..QUIET_END { out.push(0.0f32) }
+    out
+}
+
 priv fn SpeechWorker.transcribe(mut w: SpeechWorker, port: SpeechPort, run: SpeechRun) needs { SpeechPlatform } {
     let start = std.sys.Clock.now()
     let tenths = run.pcm.len() * 10 / SAMPLE_RATE
@@ -547,6 +559,10 @@ priv fn SpeechWorker.transcribe(mut w: SpeechWorker, port: SpeechPort, run: Spee
     if port.verbose { log("transcription ${run.job} starts on $length of audio") }
     let device_lost = false
     let heard = w.hear(run.pcm, run.prompt, run.lang, run.abort)
+    if w.engine is .Some(.Parakeet { .. }) && heard is .Some(.Ok(text)) && missed_voice(text, run.pcm) {
+        log("a voice but no text, so trying again with a quiet end")
+        heard = w.hear(with_quiet_end(run.pcm), run.prompt, run.lang, run.abort)
+    }
     if move heard is .Some(ran) {
         let ms = since(start)
         match move ran {
