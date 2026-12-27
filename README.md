@@ -74,7 +74,7 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
 - **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once.
 - **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
-- **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU when the card is missing or too full.
+- **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off. Escape still cancels.
 
 If you switch windows on Hyprland after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation.
@@ -93,7 +93,9 @@ A new setup downloads Whisper large-v3 when an NVIDIA card has enough free memor
 | Parakeet | 669 MB | 31 ms |
 | Whisper small | 190 MB | 37 ms |
 
-Murmur checks every download against a pinned SHA-256 hash. It frees the model after 10 idle minutes.
+Murmur checks every download against a pinned SHA-256 hash.
+
+The model stays on the card between dictations, so the next one starts at once. When another program needs that memory, the driver moves the model out of the way. After 10 idle minutes, Murmur frees the model if less than a quarter of the card is free, if the card can power down, as in most laptops, or if the model runs on the CPU.
 
 ## Files
 

@@ -666,6 +666,82 @@ priv fn correction_story(root: str) needs { DictationTest } fails { std.sys.IoEr
     r.close()
 }
 
+/// Counts how often the app asked whether the model may stay, and how often it asked for the model.
+priv fn Rig.asked(r: Rig) -> (u64, u64) needs { DictationTest } {
+    let rests: u64 = 0
+    let loads: u64 = 0
+    while r.jobs.try_recv() is .Ok(job) {
+        if job is .Rest { rests += 1 }
+        if job is .Load { .. } { loads += 1 }
+        drop_speech_job(move job)
+    }
+    (rests, loads)
+}
+
+priv fn rest_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.load_engine()
+    r.a.on_speech_event(.Loaded { request: r.a.load_request, ms: 1, gpu: -1 })
+    assert r.asked() == (0, 1)
+
+    // After ten idle minutes, the app asks once a minute whether the model may stay.
+    let due = r.a.rest_at
+    assert due - now_ms() > 599000.0 && due - now_ms() <= 600000.0
+    assert r.a.patience(due - 5000.0) == .Some(5000.0)
+    r.a.tick(due - 1.0, 16.0)
+    assert r.asked() == (0, 0)
+    r.a.tick(due, 16.0)
+    assert r.asked() == (1, 0)
+    assert r.a.patience(due) == .Some(60000.0)
+    r.a.tick(due + 59999.0, 16.0)
+    assert r.asked() == (0, 0)
+    r.a.tick(due + 60000.0, 16.0)
+    assert r.asked() == (1, 0)
+
+    // A dictation starts the ten minutes over, and nobody asks while it goes on.
+    r.dictate(0.1)
+    let _ = r.sent()
+    r.a.tick(due + 200000.0, 16.0)
+    assert r.asked() == (0, 0)
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+    r.a.cancel()
+    assert r.a.rest_at - now_ms() > 599000.0
+
+    // Once the model had to go, there is nothing left to ask about.
+    r.a.on_speech_event(.Unloaded)
+    assert !r.a.engine_loaded && !r.a.engine_warm
+    assert r.a.active_device == ""
+    assert r.a.patience(now_ms()) == .None
+    r.a.tick(now_ms() + 700000.0, 16.0)
+    assert r.asked() == (0, 0)
+
+    // A key can come down while the model is leaving. The load it asked for still counts.
+    r.a.load_engine()
+    r.a.on_speech_event(.Unloaded)
+    r.a.on_speech_event(.Loaded { request: r.a.load_request, ms: 1, gpu: -1 })
+    assert r.a.engine_loaded && r.a.engine_warm
+    let _ = r.asked()
+    r.a.tick(r.a.rest_at, 16.0)
+    assert r.asked() == (1, 0)
+    r.close()
+}
+
+test "an idle model may stay, and the app keeps asking" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try rest_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 test "a failed dictation is kept until a retry succeeds" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {

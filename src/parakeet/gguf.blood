@@ -4,6 +4,7 @@ namespace murmur
 pub enum ParakeetError {
     Malformed { what: str }
     Device { call: str, code: i32 }
+    CardFull
     Cancelled
 }
 
@@ -11,6 +12,7 @@ pub fn ParakeetError.message(e: ParakeetError) -> str {
     match e {
         .Malformed(what) => "bad model file: $what",
         .Device { call, code } => "$call failed with CUDA error $code",
+        .CardFull => "not enough free memory on the card",
         .Cancelled => "cancelled",
     }
 }
