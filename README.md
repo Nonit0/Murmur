@@ -19,8 +19,18 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 ## Requirements
 
 - Linux with Wayland and PipeWire 1.2 or later
-- Hyprland for the hold key, or a desktop portal that supports `org.freedesktop.portal.GlobalShortcuts`, as on KDE, GNOME, and Niri
+- One of the desktops below
 - An NVIDIA driver and a GPU with compute capability 7.5 or newer for the fastest results. Murmur runs on the CPU without them.
+
+| Desktop | Dictation key | How the text gets into the app |
+|---|---|---|
+| Hyprland 0.57 | Hold Right Ctrl | Typed |
+| KDE Plasma 6.3 or newer | Hold F9 | Typed from Plasma 6.7 on, pasted before |
+| GNOME 48 or newer | Hold F9 | Typed through IBus |
+| Sway and Wayfire | Hold the key you bind | Typed |
+| Niri, COSMIC, and labwc | Press the key you bind to start and again to finish | Typed |
+
+KDE and GNOME ask you to allow the keys when Murmur starts for the first time. [Desktops](docs/desktops.md) shows how to bind the keys on the others, and what is different on each desktop.
 
 ## Install on Omarchy or Arch Linux
 
@@ -35,7 +45,7 @@ On Omarchy, select Murmur.
 
 	omarchy default dictation murmur
 
-On other Arch desktops, start the service.
+On other Arch desktops, start the service. Sway, Wayfire, and labwc start Murmur from [their own config](docs/desktops.md) instead.
 
 	systemctl --user enable --now murmur.service
 
@@ -45,23 +55,30 @@ To remove Murmur from Omarchy and keep your models, settings, and history, run `
 
 ## Install on other distributions
 
-Download the archive from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest), extract it, and run `murmur`. It links only `libc.so.6`.
+Download the archive from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest) and install it for your user. It links only `libc.so.6` and needs glibc 2.36 or newer.
 
-To start it with Hyprland, add this line to `~/.config/hypr/hyprland.lua` with the full path to your copy.
+	tar -xzf murmur-v*-linux-x86_64.tar.gz
+	cd murmur-v*-linux-x86_64
+	sed -i "s|/usr/bin|$HOME/.local/bin|" murmur.service io.github.mattmartinez.Murmur.desktop
+	install -Dm755 -t ~/.local/bin murmur
+	install -Dm644 -t ~/.local/share/systemd/user murmur.service
+	install -Dm644 -t ~/.local/share/applications io.github.mattmartinez.Murmur.desktop
+	install -Dm644 -t ~/.local/share/icons/hicolor/scalable/apps murmur.svg
+	systemctl --user enable --now murmur.service
 
-	hl.on("hyprland.start", function() hl.exec_cmd("/path/to/murmur") end)
+KDE and GNOME give the keys only to an app with a desktop file, so do not skip it there. On Sway, Wayfire, and labwc, leave out the last command and start Murmur from [their own config](docs/desktops.md).
 
 ## Use
 
-1. Hold Right Ctrl and speak.
+1. Hold the dictation key and speak. It is Right Ctrl on Hyprland, and F9 on KDE and GNOME.
 2. Release the key. Murmur types the text into the focused app.
    To talk without holding the key, tap it twice quickly, speak, and press it once to finish.
-3. Press Escape to cancel.
+3. To cancel, press Escape on Hyprland and GNOME. Elsewhere, click the X on the recorder.
 4. Press Super+Alt+V to type your last dictation again.
 
 The first run downloads a speech model. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
 
-A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap, and Escape cancels the recording. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
+A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
 
 Click the tray drop to open the window. Rest the pointer on a setting to see what it does. In Dictionary, pair what Murmur hears with what you want it to write.
 
@@ -75,13 +92,13 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 - **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once.
 - **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
-- **Show recording bar** hides the recorder when it is off. Escape still cancels.
+- **Show recording bar** hides the recorder when it is off.
 
-If you switch windows on Hyprland after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation.
+If you switch windows on Hyprland after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation. On GNOME, copy it from History.
 
 If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
 
-Run `murmur status` to see the loaded model and device, and `murmur help` for every command. If your desktop has no global shortcuts, bind keys to `murmur toggle` and `murmur paste-last`.
+Run `murmur status` to see the loaded model and device, and `murmur help` for every command.
 
 ## Models
 
@@ -112,10 +129,10 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 ## Limits
 
-- The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is.
+- The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is. GNOME allows no recorder, so Murmur writes a line at the text cursor there.
 - The text fields in the Murmur window do not support input methods.
 - Model downloads use IPv4 only and ignore `HTTPS_PROXY`.
-- Murmur is tested on Hyprland 0.57. Protocol tests cover the desktop portal, but nobody has confirmed it on a real desktop.
+- I use Murmur on Hyprland 0.57. The other desktops are tested in virtual machines, with the versions listed in [Desktops](docs/desktops.md).
 
 ## Build from source
 
