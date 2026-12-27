@@ -502,8 +502,9 @@ test "release tail waits for delayed speech and caps on noise" {
     assert !tail_done(1000.0, 0.0, TAIL_MS, 1150.0)
     assert tail_done(1000.0, 0.0, TAIL_MS, 1220.0)
     assert !tail_done(1000.0, 1210.0, TAIL_MS, 1220.0)
-    assert !tail_done(1000.0, 1260.0, TAIL_MS, 1350.0)
-    assert tail_done(1000.0, 1260.0, TAIL_MS, 1380.0)
+    assert !tail_done(1000.0, 1100.0, TAIL_MS, 1349.0)
+    assert tail_done(1000.0, 1100.0, TAIL_MS, 1350.0)
+    assert !tail_done(1000.0, 1440.0, TAIL_MS, 1449.0)
     assert tail_done(1000.0, 1440.0, TAIL_MS, 1450.0)
     assert tail_wait_ms(TailHint {}) == 220.0
     assert tail_wait_ms(TailHint { mic_latency: .Some(21.0), slow_open: true }) == 220.0
@@ -513,13 +514,17 @@ test "release tail waits for delayed speech and caps on noise" {
     assert tail_wait_ms(TailHint { mic_latency: .Some(250.0) }) == 220.0
     assert tail_remaining_ms(1000.0, 0.0, 60.0, 1020.0) == 40.0
     assert tail_remaining_ms(1000.0, 0.0, 60.0, 1060.0) == 0.0
-    assert tail_remaining_ms(1000.0, 1050.0, 60.0, 1060.0) == 110.0
+    assert tail_remaining_ms(1000.0, 1050.0, 60.0, 1060.0) == 240.0
+    assert tail_remaining_ms(1000.0, 980.0, 60.0, 1000.0) == 100.0
+    assert tail_remaining_ms(1000.0, 900.0, 60.0, 1000.0) == 60.0
 
-    // Quiet is twice the lowest level of the room, but never as loud as speech.
+    // Quiet is twice the lowest level of the room, but never as loud as speech. For a quiet voice, everything shrinks alike.
     for (room, limit) in [(0.001f32, 0.003f64), (0.004f32, 0.008f64), (0.2f32, 0.012f64)] {
         let pcm: Vec<f32> = []
         for i in 0..8160 { pcm.push(if i < 1920 { 0.0f32 } else if i < 4800 { room } else { 0.2f32 }) }
         assert std.f64.abs(quiet_limit(pcm) - limit) < 0.0001
+        for i in 0..pcm.len() { pcm[i] = pcm[i] * 0.05f32 }
+        assert std.f64.abs(quiet_limit(pcm) - std.f64.clamp(room.to_f64() * 0.1, 0.0003, 0.0012)) < 0.00001
     }
 }
 
