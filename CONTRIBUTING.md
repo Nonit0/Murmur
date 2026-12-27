@@ -1,5 +1,7 @@
 # Contributing to Murmur
 
+Murmur runs on Linux only. Pull requests for macOS, Windows, or phones will not be merged.
+
 Follow these standards for code, docs, and commits in this repository.
 
 ## Code and comments
