@@ -1,4 +1,4 @@
-/// Murmur's window, recorder, input, shortcuts, and virtual keyboard, spoken to the compositor over the Wayland socket.
+/// Murmur's window, recorder, input, shortcuts, and typing, spoken to the compositor over the Wayland socket.
 /// The recorder never takes keyboard focus, so the text cursor stays where it is.
 namespace murmur
 
@@ -59,6 +59,18 @@ priv const VIRTUAL_KEYBOARD_KEYMAP: u32 = 0
 priv const VIRTUAL_KEYBOARD_KEY: u32 = 1
 priv const VIRTUAL_KEYBOARD_MODIFIERS: u32 = 2
 priv const VIRTUAL_KEYBOARD_DESTROY: u32 = 3
+priv const FAKE_INPUT_AUTHENTICATE: u32 = 0
+priv const FAKE_INPUT_KEY: u32 = 10
+priv const FAKE_INPUT_KEYSYM: u32 = 12
+priv const KEY_STATE_FETCH: u32 = 0
+priv const KEY_STATE_DESTROY: u32 = 1
+priv const DATA_CREATE_SOURCE: u32 = 0
+priv const DATA_GET_DEVICE: u32 = 1
+priv const DEVICE_SET_SELECTION: u32 = 1
+priv const SOURCE_OFFER: u32 = 0
+priv const SOURCE_DESTROY: u32 = 1
+priv const OFFER_RECEIVE: u32 = 1
+priv const OFFER_DESTROY: u32 = 2
 
 priv const SHM_ARGB8888: u32 = 0
 priv const KEYMAP_XKB_V1: u32 = 1
@@ -69,6 +81,16 @@ priv const SEAT_POINTER: u32 = 1
 priv const SEAT_KEYBOARD: u32 = 2
 priv const BUTTON_LEFT: u32 = 0x110
 priv const SHIFT_MASK: u32 = 1
+/// How KWin numbers Caps Lock, and Alt, Control, Shift, Meta, and AltGr after each other.
+priv const STATE_CAPS: u32 = 0
+priv const STATE_ALT: u32 = 3
+priv const STATE_ALTGR: u32 = 7
+priv const STATE_LOCKED: u32 = 2
+priv const STATE_PRESSED: u32 = 3
+/// The first version that reports keys which are only held.
+priv const KEY_STATES_VERSION: u32 = 5
+/// What Murmur takes KWin for until it tells its version. Typing and shortcuts both work this way on every version.
+priv const KWIN_UNKNOWN: (u32, u32) = (6, 4)
 /// Keys per step. Apps kept up with 32 in tests, and a smaller burst leaves time to cancel a long text.
 priv const TYPE_BURST: u64 = 32
 
@@ -115,6 +137,10 @@ priv enum Obj {
     Toplevel
     LayerSurface
     Shortcut { index: i32 }
+    KeyState
+    DataDevice
+    DataSource
+    DataOffer
 }
 
 @derive(Copy)
@@ -138,6 +164,25 @@ priv struct Globals {
     shapes: u32 = 0
     keyboards: u32 = 0
     shortcuts: u32 = 0
+    /// KWin's own way to type, for a compositor without virtual keyboards.
+    fake_input: u32 = 0
+    /// The registry name of KWin's key states. They stay unbound while nobody waits for keys.
+    key_states: u32 = 0
+    /// Whether apps may use the clipboard without focus.
+    data_control: bool = false
+    /// The registry name of the clipboard for the app in use.
+    data_devices: u32 = 0
+}
+
+/// How the compositor lets Murmur put text into the focused app.
+@derive(Copy, Eq)
+pub enum TypeWay {
+    /// Neither keys nor a paste.
+    None
+    /// Every character, one by one.
+    Keys
+    /// Shift+Insert. Some characters would go missing or arrive in the wrong case.
+    PasteOnly
 }
 
 @derive(Copy)
@@ -172,6 +217,26 @@ priv struct Repeat {
     at: f64
 }
 
+/// Something the user copied or drags, and the formats it comes in.
+priv struct DataOffer {
+    id: u32
+    mimes: Vec<str>
+}
+
+/// The clipboard as only the app in use sees it. It serves Murmur's own window on desktops like GNOME.
+priv struct WindowClipboard {
+    manager: u32 = 0
+    device: u32 = 0
+    /// What the user copied in Murmur, and the object that stands for it, or 0 once something else was copied.
+    text: str = ""
+    source: u32 = 0
+    offers: Vec<DataOffer> = []
+    /// The offer on the clipboard, or 0.
+    current: u32 = 0
+    /// Pipes of the apps that asked for the text.
+    asked: Vec<i32> = []
+}
+
 /// A live connection to the compositor.
 pub linear struct Wayland {
     sock: std.os.Fd
@@ -202,6 +267,10 @@ pub linear struct Wayland {
     py: i32
     enter_serial: u32
     press_serial: u32
+    /// The last key or click in the window, which the compositor wants to know with a copy.
+    input_serial: u32
+    /// Whether the window gets the keys.
+    has_keys: bool
     cursor: i32
     keymap: Option<XkbKeymap>
     mods: u32
@@ -214,7 +283,15 @@ pub linear struct Wayland {
     virtual_keyboard: u32
     /// The time that goes with the keys Murmur types.
     key_ms: u32
+    /// The major and minor version of KWin, if this is KWin.
+    kwin: (u32, u32)
+    /// KWin's key states while Murmur waits for the keys of a shortcut to come up, or 0.
+    key_state: u32
+    /// One bit for each modifier key that is down, or that KWin has not reported yet.
+    held_keys: u32
+    caps_lock: bool
     shortcuts_ready: bool
+    clip: WindowClipboard
     events: Vec<[i32; 5]>
     closed: bool
 }
@@ -287,6 +364,8 @@ pub fn Wayland.connect_fd(move sock: std.os.Fd) -> Option<Wayland> needs { std.s
         py: 0,
         enter_serial: 0,
         press_serial: 0,
+        input_serial: 0,
+        has_keys: false,
         cursor: CUR_DEFAULT,
         keymap: .None,
         mods: 0,
@@ -298,7 +377,12 @@ pub fn Wayland.connect_fd(move sock: std.os.Fd) -> Option<Wayland> needs { std.s
         typist: .None,
         key_ms: 0,
         virtual_keyboard: 0,
+        kwin: KWIN_UNKNOWN,
+        key_state: 0,
+        held_keys: 0,
+        caps_lock: false,
         shortcuts_ready: false,
+        clip: WindowClipboard {},
         events: [],
         closed: false,
     }
@@ -309,7 +393,8 @@ pub fn Wayland.connect_fd(move sock: std.os.Fd) -> Option<Wayland> needs { std.s
         w.close()
         return .None
     }
-    if g.layer == 0 { log("no layer-shell support, so the recorder cannot appear") }
+    if g.layer == 0 { log("no layer-shell support, so there is no recorder at the bottom of the screen") }
+    w.clip_open()
     if !w.roundtrip() {
         log("the compositor did not finish the Wayland handshake")
         w.close()
@@ -345,9 +430,10 @@ pub fn Wayland.close(move w: Wayland) needs { std.sys.Net, std.sys.Stdio, ClipOs
 
 /// Reads what the compositor sent, repeats a held key, and sends what is queued. Call it after every poll, and whenever
 /// `next_repeat_ms` runs out. Events use the five integers `App.on_event` takes.
-pub fn Wayland.pump(mut w: Wayland, now_ms: f64) -> Vec<[i32; 5]> needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+pub fn Wayland.pump(mut w: Wayland, now_ms: f64) -> Vec<[i32; 5]> needs { std.sys.Process, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
     w.now = now_ms
     w.receive()
+    w.hand_out()
     w.repeat_due()
     w.flush()
     std.mem.take(mut w.events)
@@ -609,6 +695,10 @@ priv fn Wayland.handle(mut w: Wayland, id: u32, opcode: u32, data: [u8]) needs {
             }
         },
         .Shortcut { index } => { if opcode <= 1 { w.emit(EV_SHORTCUT, index, if opcode == 0 { 1 } else { 0 }, 0, 0) } },
+        .KeyState => w.on_key_state(arg(data, 0), arg(data, 1)),
+        .DataDevice => w.on_data_device(opcode, data),
+        .DataSource => w.on_data_source(id, opcode),
+        .DataOffer => w.on_data_offer(id, data),
     }
 }
 
@@ -645,8 +735,22 @@ priv fn Wayland.on_global(mut w: Wayland, data: [u8]) {
         "wp_cursor_shape_manager_v1" => { if w.globals.shapes == 0 { w.globals.shapes = w.bind(name, iface, version, 1, .Quiet) } },
         "zwp_virtual_keyboard_manager_v1" => { if w.globals.keyboards == 0 { w.globals.keyboards = w.bind(name, iface, version, 1, .Quiet) } },
         "hyprland_global_shortcuts_manager_v1" => { if w.globals.shortcuts == 0 { w.globals.shortcuts = w.bind(name, iface, version, 1, .Quiet) } },
+        "org_kde_kwin_fake_input" => w.bind_fake_input(name, version),
+        "org_kde_kwin_keystate" => { if version >= KEY_STATES_VERSION { w.globals.key_states = name } },
+        "ext_data_control_manager_v1" | "zwlr_data_control_manager_v1" => w.globals.data_control = true,
+        "wl_data_device_manager" => w.globals.data_devices = name,
         _ => (),
     }
+}
+
+/// Asks KWin for the right to type.
+priv fn Wayland.bind_fake_input(mut w: Wayland, name: u32, version: u32) {
+    if w.globals.fake_input != 0 { return }
+    w.globals.fake_input = w.bind(name, "org_kde_kwin_fake_input", version, 6, .Quiet)
+    let m = WlMsg.new(w.globals.fake_input, FAKE_INPUT_AUTHENTICATE.to_u16())
+    m.put_str("Murmur")
+    m.put_str("Types what you dictate")
+    w.queue(move m)
 }
 
 priv fn Wayland.bind(mut w: Wayland, name: u32, iface: str, offered: u32, newest: u32, what: Obj) -> u32 {
@@ -785,7 +889,8 @@ pub fn Wayland.win_open(mut w: Wayland, width: i32, height: i32) -> bool needs {
     title.put_str("Murmur")
     w.queue(move title)
     let app_id = WlMsg.new(w.toplevel, TOPLEVEL_SET_APP_ID.to_u16())
-    app_id.put_str("murmur")
+    // KDE finds the icon by the name of the desktop file. Window rules elsewhere know the short name.
+    app_id.put_str(if w.is_kwin() { PORTAL_APP_ID } else { "murmur" })
     w.queue(move app_id)
     w.request(w.toplevel, TOPLEVEL_SET_MIN_SIZE, [bits(width), bits(height)])
     w.request(w.toplevel, TOPLEVEL_SET_MAX_SIZE, [bits(width), bits(height)])
@@ -947,7 +1052,10 @@ priv fn Wayland.on_pointer(mut w: Wayland, opcode: u32, data: [u8]) {
         3 => {
             if arg(data, 2) != BUTTON_LEFT || w.hover < 0 { return }
             let pressed = arg(data, 3) == 1
-            if pressed { w.press_serial = arg(data, 0) }
+            if pressed {
+                w.press_serial = arg(data, 0)
+                w.input_serial = w.press_serial
+            }
             w.emit(EV_BUTTON, w.hover, if pressed { 1 } else { 0 }, w.px, w.py)
         },
         4 => { if arg(data, 1) == 0 && w.hover >= 0 { w.emit(EV_AXIS, w.hover, sixty_fourths(arg(data, 2)), 0, 0) } },
@@ -973,8 +1081,15 @@ priv fn Wayland.on_keyboard(mut w: Wayland, opcode: u32, data: [u8]) needs { std
             if arg(data, 0) == KEYMAP_XKB_V1 { w.read_keymap(w.rx_fds[0], arg(data, 1).to_u64()) }
             w.drop_fd()
         },
-        2 => w.repeat = .None,
-        3 => w.on_key(arg(data, 2) + 8, arg(data, 3) == 1),
+        1 => w.has_keys = true,
+        2 => {
+            w.repeat = .None
+            w.has_keys = false
+        },
+        3 => {
+            w.input_serial = arg(data, 0)
+            w.on_key(arg(data, 2) + 8, arg(data, 3) == 1)
+        },
         4 => {
             w.mods = arg(data, 1) | arg(data, 2) | arg(data, 3)
             w.layout = arg(data, 4)
@@ -1054,9 +1169,69 @@ pub fn Wayland.shortcuts_register(mut w: Wayland) -> bool needs { std.sys.Stdio,
     !w.closed
 }
 
-/// Begins typing. Returns false when the compositor has no virtual keyboards.
+/// Whether this is KWin, which types for the apps it trusts.
+pub fn Wayland.is_kwin(w: Wayland) -> bool { w.globals.fake_input != 0 }
+
+/// Whether the clipboard works without focus, through `Clipboard`.
+pub fn Wayland.has_data_control(w: Wayland) -> bool { w.globals.data_control }
+
+/// Records the version KWin told.
+pub fn Wayland.set_kwin_version(mut w: Wayland, major: u32, minor: u32) { w.kwin = (major, minor) }
+
+pub fn Wayland.kwin_before(w: Wayland, major: u32, minor: u32) -> bool {
+    w.is_kwin() && (w.kwin.0 < major || (w.kwin.0 == major && w.kwin.1 < minor))
+}
+
+/// How `text` can reach the focused app.
+pub fn Wayland.type_way(w: Wayland, text: [u32]) -> TypeWay {
+    if w.closed { return .None }
+    if w.globals.keyboards != 0 { return .Keys }
+    if w.globals.fake_input == 0 { return .None }
+    if w.symbols(text).is_some() { .Keys } else { .PasteOnly }
+}
+
+/// The keysyms KWin can type `text` with. It takes characters that no key has too, but changes the keymap for each one, and
+/// X11 apps and some terminals then read the wrong key. Caps Lock would flip the letters.
+priv fn Wayland.symbols(w: Wayland, text: [u32]) -> Option<Vec<u32>> {
+    // Version 6.6 presses keys as if the first layout were on, and older ones know even less.
+    if w.kwin_before(6, 7) || w.caps_lock { return .None }
+    if w.keymap is .Some(m) { m.symbols(text) } else { .None }
+}
+
+/// Asks KWin which modifier keys are down, because it mixes them into what Murmur types. Returns false on compositors that
+/// keep them apart or do not tell.
+pub fn Wayland.watch_keys(mut w: Wayland) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    w.forget_keys()
+    if w.closed || w.globals.key_states == 0 || w.globals.fake_input == 0 { return false }
+    w.key_state = w.bind(w.globals.key_states, "org_kde_kwin_keystate", KEY_STATES_VERSION, KEY_STATES_VERSION, .KeyState)
+    for key in STATE_ALT..STATE_ALTGR + 1 { w.held_keys |= 1u32 << key }
+    w.request(w.key_state, KEY_STATE_FETCH, [])
+    w.flush()
+    !w.closed
+}
+
+/// Whether a modifier key is down. True until KWin has answered.
+pub fn Wayland.keys_down(w: Wayland) -> bool { w.held_keys != 0 }
+
+priv fn Wayland.on_key_state(mut w: Wayland, key: u32, state: u32) {
+    if key == STATE_CAPS { w.caps_lock = state == STATE_LOCKED }
+    if key < STATE_ALT || key > STATE_ALTGR { return }
+    let bit = 1u32 << key
+    w.held_keys = if state == STATE_PRESSED { w.held_keys | bit } else { w.held_keys & ~bit }
+}
+
+/// Stops KWin from reporting keys. What it said about Caps Lock still counts for the text that follows.
+priv fn Wayland.forget_keys(mut w: Wayland) {
+    w.destroy(w.key_state, KEY_STATE_DESTROY)
+    w.key_state = 0
+    w.held_keys = 0
+}
+
+/// Begins typing. Returns false when the compositor lets nobody type.
 pub fn Wayland.type_start(mut w: Wayland, text: [u32]) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
-    w.start_typist(Typist.of_text(text))
+    if w.globals.keyboards != 0 { return w.start_typist(Typist.of_text(text)) }
+    let .Some(syms) = w.symbols(text) else { return false }
+    w.start_typist(Typist.of_symbols(text, syms))
 }
 
 /// Begins a paste of the clipboard into the focused app.
@@ -1066,7 +1241,11 @@ pub fn Wayland.type_paste(mut w: Wayland) -> bool needs { std.sys.Stdio, ClipOs,
 
 priv fn Wayland.start_typist(mut w: Wayland, move t: Typist) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
     w.type_stop()
-    if w.closed || w.globals.keyboards == 0 { return false }
+    if w.closed || (w.globals.keyboards == 0 && w.globals.fake_input == 0) { return false }
+    if w.globals.keyboards == 0 {
+        w.typist = .Some(move t)
+        return true
+    }
     w.virtual_keyboard = w.new_id(.Quiet)
     w.request(w.globals.keyboards, KEYBOARDS_CREATE, [w.globals.seat, w.virtual_keyboard])
     if !w.send_keymap(t.keymap()) {
@@ -1090,6 +1269,11 @@ pub fn Wayland.type_step(mut w: Wayland) -> bool needs { std.sys.Clock, std.sys.
             .Key { code, shift, turn } => {
                 if turn { w.hold_shift(shift) }
                 w.tap(code)
+                continue
+            },
+            .Symbol { sym } => {
+                w.request(w.globals.fake_input, FAKE_INPUT_KEYSYM, [sym, 1])
+                w.request(w.globals.fake_input, FAKE_INPUT_KEYSYM, [sym, 0])
                 continue
             },
             .Wait => (),
@@ -1125,6 +1309,7 @@ pub fn Wayland.type_cut(mut w: Wayland) -> TypeCut needs { std.sys.Stdio, ClipOs
 }
 
 pub fn Wayland.type_stop(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    w.forget_keys()
     let taken = std.mem.replace(mut w.typist, .None)
     if w.virtual_keyboard == 0 { return }
     if move taken is .Some(t) && t.holds_shift() { w.hold_shift(false) }
@@ -1134,10 +1319,10 @@ pub fn Wayland.type_stop(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, s
 }
 
 /// Presses Shift or lets it go. The key comes first, because COSMIC takes in a new keymap with a key and then forgets which
-/// modifiers it was told about. wlroots and Hyprland need to be told.
+/// modifiers it was told about. wlroots and Hyprland need to be told, and KWin works it out from the key.
 priv fn Wayland.hold_shift(mut w: Wayland, down: bool) {
     w.send_key(KEY_LEFT_SHIFT, if down { 1 } else { 0 })
-    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_MODIFIERS, [if down { SHIFT_MASK } else { 0 }, 0, 0, 0])
+    if w.virtual_keyboard != 0 { w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_MODIFIERS, [if down { SHIFT_MASK } else { 0 }, 0, 0, 0]) }
 }
 
 priv fn Wayland.tap(mut w: Wayland, code: u32) {
@@ -1147,7 +1332,11 @@ priv fn Wayland.tap(mut w: Wayland, code: u32) {
 
 /// Presses a key when `state` is 1, and lets it go when it is 0.
 priv fn Wayland.send_key(mut w: Wayland, code: u32, state: u32) {
-    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [w.key_ms, code, state])
+    if w.virtual_keyboard != 0 {
+        w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [w.key_ms, code, state])
+    } else {
+        w.request(w.globals.fake_input, FAKE_INPUT_KEY, [code, state])
+    }
 }
 
 /// Hands the compositor a keymap for the virtual keyboard. The size counts a closing zero byte.
@@ -1166,4 +1355,110 @@ priv fn Wayland.send_keymap(mut w: Wayland, map: [u8]) -> bool needs { std.sys.S
     }
     w.request_fd(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEYMAP, [KEYMAP_XKB_V1, whole.len().to_u32()], fd)
     true
+}
+
+/// Connects the window to the clipboard, unless the desktop has the better way that `Clipboard` uses.
+priv fn Wayland.clip_open(mut w: Wayland) {
+    if w.globals.data_control || w.globals.data_devices == 0 { return }
+    w.clip.manager = w.bind(w.globals.data_devices, "wl_data_device_manager", 1, 1, .Quiet)
+    w.clip.device = w.new_id(.DataDevice)
+    w.request(w.clip.manager, DATA_GET_DEVICE, [w.clip.device, w.globals.seat])
+}
+
+/// Copies `text`. Returns false while another app is in use, because the desktop would ignore it.
+pub fn Wayland.clip_copy(mut w: Wayland, text: str) -> bool needs { std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.closed || w.clip.device == 0 || !w.has_keys { return false }
+    let source = w.new_id(.DataSource)
+    w.request(w.clip.manager, DATA_CREATE_SOURCE, [source])
+    for mime in TEXT_MIMES {
+        let m = WlMsg.new(source, SOURCE_OFFER.to_u16())
+        m.put_str(mime)
+        w.queue(move m)
+    }
+    w.request(w.clip.device, DEVICE_SET_SELECTION, [source, w.input_serial])
+    w.clip.source = source
+    w.clip.text = text.clone()
+    w.flush()
+    !w.closed
+}
+
+/// The text on the clipboard as one line, or nothing while another app is in use.
+pub fn Wayland.clip_paste(mut w: Wayland) -> str needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, ClipOs, WayOs, std.Unsafe } {
+    if w.closed || !w.has_keys { return "" }
+    if w.clip.source != 0 { return pasted_line(std.bytes.of_str(w.clip.text)) }
+    let found: Option<str> = .None
+    for o in w.clip.offers { if o.id == w.clip.current { found = pick_text_mime(o.mimes) } }
+    let .Some(mime) = found else { return "" }
+    let .Some(pipe) = open_pipe() else { return "" }
+    w.tx_fds.push(OutFd { fd: pipe.w, at: w.tx.len() })
+    let m = WlMsg.new(w.clip.current, OFFER_RECEIVE.to_u16())
+    m.put_str(mime)
+    w.queue(move m)
+    w.flush()
+    let got = read_pipe(pipe.r, std.sys.Clock.now() + PASTE_NS, MAX_PASTE_BYTES)
+    let _ = ClipOs.close_fd(pipe.r)
+    if got.is_none() { log("the app with the clipboard did not send its text in time") }
+    pasted_line(got ?? [])
+}
+
+priv fn Wayland.on_data_device(mut w: Wayland, opcode: u32, data: [u8]) {
+    match opcode {
+        0 => {
+            let id = arg(data, 0)
+            w.objects.insert(id, .DataOffer)
+            w.clip.offers.push(DataOffer { id, mimes: [] })
+        },
+        // Something was dragged over the window and is gone again.
+        2 | 4 => w.drop_offers(),
+        5 => {
+            w.clip.current = arg(data, 0)
+            w.drop_offers()
+        },
+        _ => (),
+    }
+}
+
+/// Forgets every offer except the one on the clipboard. The compositor made their IDs, so they do not go back into use here.
+priv fn Wayland.drop_offers(mut w: Wayland) {
+    let kept: Vec<DataOffer> = []
+    let offers = std.mem.take(mut w.clip.offers)
+    for o in move offers {
+        if o.id == w.clip.current {
+            kept.push(move o)
+        } else {
+            w.request(o.id, OFFER_DESTROY, [])
+            let _ = w.objects.remove(o.id)
+        }
+    }
+    w.clip.offers = move kept
+}
+
+priv fn Wayland.on_data_offer(mut w: Wayland, id: u32, data: [u8]) {
+    let at: u64 = 0
+    let mime = wl_str(data, mut at) ?? ""
+    for i in 0..w.clip.offers.len() { if w.clip.offers[i].id == id { w.clip.offers[i].mimes.push(mime.clone()) } }
+}
+
+priv fn Wayland.on_data_source(mut w: Wayland, id: u32, opcode: u32) needs { ClipOs } {
+    if opcode == 1 {
+        if id == w.clip.source { w.clip.asked.push(w.rx_fds.try_remove(0) ?? -1) } else { w.drop_fd() }
+    } else if opcode == 2 {
+        w.destroy(id, SOURCE_DESTROY)
+        if id != w.clip.source { return }
+        w.clip.source = 0
+        // An app can have asked for the text just before.
+        if w.clip.asked.is_empty() { w.clip.text = "" }
+    }
+}
+
+/// Gives the copied text to the apps that asked for it.
+priv fn Wayland.hand_out(mut w: Wayland) needs { std.sys.Process, std.sys.Stdio, ClipOs } {
+    let asked = std.mem.take(mut w.clip.asked)
+    let text = std.bytes.of_str(w.clip.text)
+    for fd in asked {
+        if fd < 0 { continue }
+        // A pipe holds 64 KB, and no dictation comes near that.
+        if !set_nonblocking(fd) || try_write_nonblock(fd, text, 0).is_some() { log("an app did not take all of the copied text") }
+        let _ = ClipOs.close_fd(fd)
+    }
 }

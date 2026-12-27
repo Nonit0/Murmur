@@ -19,7 +19,7 @@ if [ "$(printf '%s\n' "$glibc" 2.36 | sort -V | tail -1)" != 2.36 ]; then
   exit 1
 fi
 echo "==> newest glibc version it asks for: $glibc"
-install -m644 LICENSE assets/fonts/*-OFL.txt packaging/murmur.{service,desktop} "$stage/$name/"
+install -m644 LICENSE assets/fonts/*-OFL.txt packaging/murmur.service packaging/*.desktop "$stage/$name/"
 install -m644 assets/art/drop.svg "$stage/$name/murmur.svg"
 install -Dm755 -t "$stage/$name/omarchy" packaging/omarchy/omarchy-*
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \

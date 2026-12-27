@@ -7,6 +7,8 @@ priv const MOD_CTRL: u32 = 4
 priv const REAL_MODS: u32 = 255
 priv const SYM_UNKNOWN: u32 = 0xffffffff
 priv const SYM_UNICODE: u32 = 0x01000000
+/// X11 apps never hear of keys above this one.
+priv const LAST_X11_KEY: u32 = 255
 
 @derive(Copy, Eq)
 priv enum TokKind { Word, Text, Key, Mark }
@@ -80,6 +82,8 @@ priv struct Reader {
     toks: Vec<Tok>
     at: u64
     names: Map<str, XkbSym>
+    /// The character behind each keysym, for keymaps that give numbers instead of names.
+    chars: Map<u32, u32>
     codes: Map<str, u32>
     /// Virtual modifiers hold bits 8 and up in the order the keymap names them.
     mod_bits: Map<str, u32>
@@ -202,11 +206,15 @@ priv fn Reader.new(source: [u8]) -> Reader {
     let mod_bits = Map.new<str, u32>()
     let real: [str; 8] = ["Shift", "Lock", "Control", "Mod1", "Mod2", "Mod3", "Mod4", "Mod5"]
     for i in 0..8 { mod_bits.insert(real[i].clone(), 1u32 << i.to_u32()) }
+    let names = load_names()
+    let chars: Map<u32, u32> = Map.with_capacity<u32, u32>(2200)
+    for s in names.values_view() { if s.cp != 0 { chars.insert(s.sym, s.cp) } }
     Reader {
         toks: tokenize(source),
         src: source.to_vec(),
         at: 0,
-        names: load_names(),
+        names: move names,
+        chars: move chars,
         codes: Map.new<str, u32>(),
         mod_bits: move mod_bits,
         mapped: Map.new<u32, u32>(),
@@ -312,7 +320,7 @@ priv fn Reader.sym(mut r: Reader) -> XkbSym {
         let sym = sym_of_char(cp)
         return XkbSym { sym, cp: char_of_sym(sym) }
     }
-    if name.starts_with("0x") && hex_value(name[2..]) is .Some(sym) { return XkbSym { sym, cp: char_of_sym(sym) } }
+    if name.starts_with("0x") && hex_value(name[2..]) is .Some(sym) { return XkbSym { sym, cp: r.chars.get(sym) ?? char_of_sym(sym) } }
     XkbSym { sym: SYM_UNKNOWN, cp: 0 }
 }
 
@@ -626,6 +634,35 @@ pub fn XkbKeymap.parse(source: [u8]) -> Option<XkbKeymap> {
 
 pub fn XkbKeymap.repeats(m: XkbKeymap, code: u32) -> bool {
     if m.keys.get_view(code) is .Some(k) { k.repeats } else { false }
+}
+
+/// The keysym of each character that has a key in one layout.
+priv fn XkbKeymap.typed_in(m: XkbKeymap, layout: u64) -> Map<u32, u32> {
+    let typed: Map<u32, u32> = Map.new()
+    for code in m.keys.keys_view() {
+        if code > LAST_X11_KEY { continue }
+        let .Some(k) = m.keys.get_view(code) else { continue }
+        if k.groups.is_empty() { continue }
+        for s in k.groups[layout % k.groups.len()].syms { if s.cp != 0 && !is_keypad_sym(s) { typed.insert(s.cp, s.sym) } }
+    }
+    typed
+}
+
+/// The keysym for each character of `text`. Returns nothing unless every layout of the user has a key for each of them, because
+/// only the app with the focus learns which layout is on.
+pub fn XkbKeymap.symbols(m: XkbKeymap, text: [u32]) -> Option<Vec<u32>> {
+    let layouts: u64 = 1
+    for k in m.keys.values_view() { layouts = std.num.max(layouts, k.groups.len()) }
+    let out: Vec<u32> = []
+    for layout in 0..layouts {
+        let typed = m.typed_in(layout)
+        for i in 0..text.len() {
+            let sym = typed.get(text[i]) ?? 0
+            if sym == 0 || (layout > 0 && out[i] != sym) { return .None }
+            if layout == 0 { out.push(sym) }
+        }
+    }
+    .Some(move out)
 }
 
 /// What key `code` means under the modifier mask and layout the compositor last sent.

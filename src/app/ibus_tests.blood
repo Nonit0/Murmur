@@ -1,0 +1,289 @@
+/// Tests for Murmur as an input method, against a scripted IBus.
+namespace murmur
+
+priv const TEST_ENGINE: str = "/org/freedesktop/IBus/Engine/Murmur/1"
+priv const TEST_FACTORY: str = "/org/freedesktop/IBus/Factory"
+priv const TEST_FIELD: str = "/org/freedesktop/IBus/InputContext_5"
+
+/// Plays IBus for a test. Everything it says waits in the socket before Murmur asks.
+priv linear struct FakeIbus { peer: std.os.Fd, serial: u32 }
+
+priv fn FakeIbus.send(mut f: FakeIbus, move m: BusMsg) needs { std.sys.Net } {
+    f.serial += 1
+    m.serial = f.serial
+    m.sender = IBUS_DEST
+    let _ = try std.sys.Net.send(f.peer, m.encode())
+}
+
+/// Answers the call with serial `to`.
+priv fn FakeIbus.answer(mut f: FakeIbus, to: u32, sig: str, move body: Vec<u8>) needs { std.sys.Net } {
+    f.send(BusMsg { kind: DBUS_RETURN, reply_to: to, sig: sig.clone(), body: move body })
+}
+
+/// Says that the text field in use is `path`.
+priv fn FakeIbus.answer_field(mut f: FakeIbus, to: u32, path: str) needs { std.sys.Net } {
+    let w = BusWriter.new()
+    w.put_sig("o")
+    w.put_str(path)
+    f.answer(to, "v", w.finish())
+}
+
+/// Asks the engine something, and returns the answer.
+priv fn FakeIbus.ask(mut f: FakeIbus, mut i: Ibus, path: str, member: str, sig: str, move body: Vec<u8>) -> (BusMsg, bool) needs { std.sys.Net, std.sys.Stdio } {
+    let _ = bus_inbox(f.peer)
+    f.send(BusMsg { kind: DBUS_CALL, path: path.clone(), iface: IBUS_ENGINE_IFACE, member: member.clone(), sig: sig.clone(), body: move body })
+    let escaped = i.pump()
+    let got = bus_inbox(f.peer)
+    assert got.len() == 1
+    let reply = got.pop() ?? BusMsg { kind: 0 }
+    assert reply.kind == DBUS_RETURN && reply.reply_to == f.serial && reply.dest == IBUS_DEST
+    assert bus_fits(reply.sig, reply.body)
+    (move reply, escaped)
+}
+
+/// Tells the engine something. IBus wants no answer to these.
+priv fn FakeIbus.tell(mut f: FakeIbus, member: str, sig: str, move body: Vec<u8>) needs { std.sys.Net } {
+    f.send(BusMsg { kind: DBUS_CALL, flags: DBUS_NO_REPLY, path: TEST_ENGINE, iface: IBUS_ENGINE_IFACE, member: member.clone(), sig: sig.clone(), body: move body })
+}
+
+/// Signs in and becomes the input method. `ready` says whether IBus has asked for the engine too.
+priv fn fake_ibus(ready: bool) -> (FakeIbus, Option<Ibus>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+    let f = FakeIbus { peer: move peer, serial: 0 }
+    let _ = try std.sys.Net.send(f.peer, std.bytes.of_str("OK 0123456789abcdef\r\n"))
+    f.answer(1, "s", bus_strings([":1.9"]))
+    let bus = BusClient.open(move sock, std.sys.Clock.now() + 1000000000, "test IBus")
+    let opened = if move bus is .Some(b) {
+        let i = Ibus.open_on(move b, [])
+        if ready { let _ = f.ask(mut i, TEST_FACTORY, "CreateEngine", "s", bus_strings([IBUS_NAME])) }
+        Option<Ibus>.Some(move i)
+    } else { Option<Ibus>.None }
+    (move f, move opened)
+}
+
+priv fn FakeIbus.finish(move f: FakeIbus) needs { std.sys.Net } {
+    let FakeIbus { peer, .. } = move f
+    std.sys.Net.close(move peer) ?? ()
+}
+
+/// An engine description as IBus answers with it, inside `wraps` variants.
+priv fn engine_answer(name: str, wraps: u64) -> Vec<u8> {
+    let w = BusWriter.new()
+    for _ in 1..wraps { w.put_sig("v") }
+    put_ibus_head(mut w, "(sa{sv}ss)", "IBusEngineDesc")
+    w.put_str(name)
+    w.put_str("Its long name")
+    w.finish()
+}
+
+priv fn key_press(key: u32, state: u32) -> Vec<u8> {
+    let w = BusWriter.new()
+    for v in [key, 1u32, state] { w.put_u32(v) }
+    w.finish()
+}
+
+/// The text in a `CommitText` or `UpdateAuxiliaryText` signal.
+priv fn text_of(m: BusMsg) -> str {
+    assert bus_fits(m.sig, m.body)
+    let r = std.bytes.Reader.new(m.body)
+    let _ = bus_sig(mut r)
+    let _ = bus_align(mut r, 8)
+    let _ = bus_str(mut r)
+    let _ = bus_skip(mut r, std.bytes.of_str("a{sv}"), 0, 0)
+    bus_str(mut r) ?? "nothing"
+}
+
+test "Murmur takes over as the input method, and the one before comes back" {
+    provide { std.sys.Host, std.os.Libc } {
+        // The input method before, the one at the end, and the one that has to stay.
+        for case in [("anthy", IBUS_NAME, "anthy"), ("xkb:de::ger", IBUS_NAME, "xkb:de::ger"), ("anthy", "hangul", "hangul"), (IBUS_NAME, IBUS_NAME, IBUS_PLAIN)] {
+            let (f, opened) = fake_ibus(false)?
+            let ok = false
+            if move opened is .Some(i) {
+                ok = true
+                let first = bus_inbox(f.peer)
+                let names = first.map { m => m.member.clone() }
+                assert names == ["Hello", "RegisterComponent", "Get", "SetGlobalEngine"]
+                for m in first { assert bus_fits(m.sig, m.body) }
+                f.answer(3, "v", engine_answer(case.0, 2))
+                let (made, _) = f.ask(mut i, TEST_FACTORY, "CreateEngine", "s", bus_strings([IBUS_NAME]))
+                assert made.sig == "o" && made.body == bus_strings([TEST_ENGINE])
+
+                // 5 went to the answer above. 6 asks for the input method now, and 7 sets it.
+                f.answer(6, "v", engine_answer(case.1, 2))
+                f.answer(7, "", [])
+                i.close()
+                let last = bus_inbox(f.peer)
+                assert last.len() == 2
+                assert last[1].member == "SetGlobalEngine" && last[1].body == bus_strings([case.2.clone()])
+            }
+            f.finish()
+            assert ok
+        }
+    }
+}
+
+test "the name of an input method is found in one variant or two" {
+    for wraps in [1u64, 2u64] {
+        assert engine_name(BusMsg { kind: DBUS_RETURN, sig: "v", body: engine_answer("anthy", wraps) }) == .Some("anthy")
+    }
+    assert engine_name(BusMsg { kind: DBUS_ERROR, error: "org.freedesktop.DBus.Error.Failed" }).is_none()
+    assert engine_name(BusMsg { kind: DBUS_RETURN, sig: "v", body: bus_strings(["nonsense"]) }).is_none()
+}
+
+test "Escape cancels a dictation and otherwise reaches the app" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (f, opened) = fake_ibus(true)?
+        let ok = false
+        if move opened is .Some(i) {
+            ok = true
+            let up = IBUS_ESCAPE
+            // The key, its state, whether Murmur keeps it, and whether it cancels.
+            for on in [false, true] {
+                i.take_escape(on)
+                for case in [(0x61u32, 0u32, false, false), (up, 4u32, false, false), (up, 0u32, on, on), (up, IBUS_RELEASE, on, false), (up, IBUS_RELEASE, false, false)] {
+                    let (reply, escaped) = f.ask(mut i, TEST_ENGINE, "ProcessKeyEvent", "uuu", key_press(case.0, case.1))
+                    assert reply.sig == "b" && (reply.body[0] == 1u8) == case.2
+                    assert escaped == case.3
+                }
+            }
+            // The app must not see a release without its press, so the release stays with Murmur after the dictation.
+            let (_, escaped) = f.ask(mut i, TEST_ENGINE, "ProcessKeyEvent", "uuu", key_press(IBUS_ESCAPE, 0))
+            i.take_escape(false)
+            let (reply, _) = f.ask(mut i, TEST_ENGINE, "ProcessKeyEvent", "uuu", key_press(IBUS_ESCAPE, IBUS_RELEASE))
+            assert escaped && reply.body[0] == 1u8
+            f.answer(0, "", [])
+            i.close()
+        }
+        f.finish()
+        assert ok
+    }
+}
+
+test "the line at the cursor waits for a text field and follows it to the next" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (f, opened) = fake_ibus(true)?
+        let ok = false
+        if move opened is .Some(i) {
+            ok = true
+            let _ = bus_inbox(f.peer)
+            i.show("● 0:01")
+            assert bus_inbox(f.peer).is_empty()
+            f.tell("FocusInId", "ss", bus_strings([TEST_FIELD, "gtk4-im"]))
+            let _ = i.pump()
+            let shown = bus_inbox(f.peer)
+            assert shown.len() == 1
+            assert shown[0].path == TEST_ENGINE && shown[0].member == "UpdateAuxiliaryText" && text_of(shown[0]) == "● 0:01"
+
+            // The same line again changes nothing. Another text field needs it once more.
+            i.show("● 0:01")
+            assert bus_inbox(f.peer).is_empty()
+            f.tell("FocusOutId", "s", bus_strings([TEST_FIELD]))
+            f.tell("FocusInId", "ss", bus_strings([TEST_FIELD, "gtk4-im"]))
+            let _ = i.pump()
+            assert (bus_inbox(f.peer).map { m => text_of(m) }) == ["● 0:01"]
+
+            i.show("")
+            let gone = bus_inbox(f.peer)
+            assert gone.len() == 1 && text_of(gone[0]) == "" && gone[0].body[gone[0].body.len() - 4] == 0u8
+            i.close()
+        }
+        f.finish()
+        assert ok
+    }
+}
+
+test "text is written in parts, and what finds no text field comes back" {
+    provide { std.sys.Host, std.os.Libc } {
+        let text = "Straße über ".repeat(300).trim()
+        for case in [("gtk4-im", TEST_FIELD), ("gtk4-im", "/org/freedesktop/IBus/InputContext_1"), ("xim", TEST_FIELD)] {
+            let (f, opened) = fake_ibus(true)?
+            let ok = false
+            if move opened is .Some(i) {
+                ok = true
+                f.tell("FocusInId", "ss", bus_strings([TEST_FIELD, case.0.clone()]))
+                let most: u64 = if case.0 == "xim" { 400 } else { 3000 }
+                let parts = text_parts(text, most)
+                let _ = bus_inbox(f.peer)
+                // The answer to CreateEngine was 5. Before each part Murmur asks for the text field, so every other number is a question.
+                f.answer_field(6, TEST_FIELD)
+                let state = IbusTyping.Busy
+                provide { std.sys.Clock.Test } {
+                    assert i.type_text(text)
+                    assert i.type_step() is .Busy
+                    let asked: u32 = 6
+                    while state is .Busy {
+                        std.sys.Clock.sleep(std.time.millis(if case.0 == "xim" { 11 } else { 101 }))
+                        asked += 2
+                        f.answer_field(asked, case.1)
+                        state = i.type_step()
+                    }
+                }
+                let written = (bus_inbox(f.peer).filter { m => m.member == "CommitText" }).map { m => text_of(m) }
+                if case.1 == TEST_FIELD {
+                    assert state is .Done
+                    assert written == parts
+                    assert i.type_cut() == ""
+                } else {
+                    assert state is .Lost
+                    assert written == [parts[0].clone()]
+                    assert "${parts[0]}${i.type_cut()}" == text
+                }
+                i.close()
+            }
+            f.finish()
+            assert ok
+        }
+    }
+}
+
+test "text stays out when no text field takes focus" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (f, opened) = fake_ibus(true)?
+        let ok = false
+        if move opened is .Some(i) {
+            ok = true
+            let _ = bus_inbox(f.peer)
+            f.answer_field(6, "/org/freedesktop/IBus/InputContext_1")
+            assert !i.type_text("hello")
+            assert (bus_inbox(f.peer).filter { m => m.member == "CommitText" }).is_empty()
+            i.close()
+        }
+        f.finish()
+        assert ok
+    }
+}
+
+test "long text splits between words and never inside a character" {
+    assert text_parts("", 10).is_empty()
+    assert text_parts("short", 10) == ["short"]
+    assert text_parts("one two three", 8) == ["one two ", "three"]
+    // A word longer than a part has to break somewhere.
+    assert text_parts("abcdefghij", 4) == ["abcd", "efgh", "ij"]
+    assert text_parts("ääääää", 5) == ["ää", "ää", "ää"]
+    for most in [4u64, 7u64, 50u64] {
+        let text = "Der Fluß 東京都 and 🩸 flows, Straße für Straße."
+        let whole = ""
+        for part in text_parts(text, most) {
+            assert part.len() <= most
+            whole.push(part)
+        }
+        assert whole == text
+    }
+}
+
+test "the address of IBus comes from the file it leaves" {
+    let file = "# This file is created by ibus-daemon.\n# Do not change it.\nIBUS_ADDRESS=unix:path=/home/x/.cache/ibus/dbus-Ab1,guid=5\nIBUS_DAEMON_PID=812\n"
+    assert ibus_addresses(file) == [BusAddress.Path { path: "/home/x/.cache/ibus/dbus-Ab1" }]
+    assert ibus_addresses("IBUS_DAEMON_PID=812\n").is_empty()
+}
+
+test "the recorder reads as one line of text" {
+    assert capsule_text(Capsule { ms: 65000.0, level: 0.0 }).starts_with("● 1:05 ")
+    assert capsule_text(Capsule { ms: 65000.0, thinking: true }).starts_with("○ 1:05 ")
+    assert capsule_text(Capsule { opening: true }) == "○ wait"
+    assert capsule_text(Capsule { notice: "No speech heard", opening: true }) == "No speech heard"
+    let quiet = capsule_text(Capsule { ms: 1000.0, level: 0.0, still: true })
+    let loud = capsule_text(Capsule { ms: 1000.0, level: 1.0, still: true })
+    assert std.text.char_count(quiet) == std.text.char_count(loud) && quiet != loud
+}

@@ -9,6 +9,7 @@ priv const T_CONTROL: u64 = 5
 priv const T_HYPR: u64 = 6
 priv const T_CLIPBOARD: u64 = 7
 priv const T_PORTAL: u64 = 8
+priv const T_IBUS: u64 = 9
 priv const T_CLIP_WRITE_BASE: u64 = 1000
 
 priv fn usage() -> str {
@@ -222,6 +223,22 @@ priv fn sync_portal_poll(
     }
 }
 
+/// Watches the socket to IBus. The app opens and closes it by itself, and a closed one leaves the poller on its own.
+priv fn sync_ibus_poll(mut p: std.sys.Poller, mut seen: u64, mut a: App) needs { Platform } fails { std.sys.IoError } {
+    a.pump_ibus()
+    let (opened, fd, writes) = a.ibus_poll()
+    if fd < 0 { return }
+    let want = std.sys.Interest.of(.Readable)
+    if writes { want = want.with(.Writable) }
+    let token = std.sys.Token { raw: T_IBUS }
+    if opened == seen {
+        std.sys.Poll.modify(mut p, fd, token, want)?
+    } else {
+        std.sys.Poll.register(mut p, fd, token, want)?
+        seen = opened
+    }
+}
+
 priv fn sync_way_poll(
     mut p: std.sys.Poller,
     mut way_fd: i32,
@@ -286,6 +303,7 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     let bus_fd = a.tray_fd()
     if bus_fd >= 0 { std.sys.Poll.register(mut p, bus_fd, std.sys.Token { raw: T_BUS }, read)? }
     let portal_fd = -1
+    let ibus_seen: u64 = 0
     if std.sys.Signals.poll_fd(watcher) is .Some(fd) { std.sys.Poll.register(mut p, fd.raw_fd(), std.sys.Token { raw: T_SIGNAL }, read)? }
     std.sys.Poll.register(mut p, control.borrow().raw_fd(), std.sys.Token { raw: T_CONTROL }, read)?
     if hypr is .Some(fd) { std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: T_HYPR }, read)? }
@@ -303,6 +321,7 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
         if a.quit { break }
         sync_portal_poll(mut p, mut portal_fd, mut a)?
         if a.quit { break }
+        sync_ibus_poll(mut p, mut ibus_seen, mut a)?
         sync_clip_poll(mut p, mut clip_fd, mut clip_write_fds, mut a)?
         sync_way_poll(mut p, mut way_fd, a)?
         let wait = a.patience(now_ms())
