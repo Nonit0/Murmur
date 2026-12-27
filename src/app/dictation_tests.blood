@@ -401,7 +401,16 @@ priv fn opening_story(root: str) needs { DictationTest } fails { std.sys.IoError
     r.a.pcm.clear()
     r.listen_for(2600.0, square_wave(1600, 0.0))
     assert !r.a.capsule.opening
-    r.a.cancel()
+    r.a.accept()
+    r.a.transcribe()
+    assert r.a.capsule.notice == "The microphone sends no sound"
+
+    // The faintest noise shows that the microphone works.
+    r.a.pcm.clear()
+    r.listen_for(1000.0, square_wave(1600, 0.0001))
+    r.a.accept()
+    r.a.transcribe()
+    assert r.a.capsule.notice == "No speech heard"
 
     r.a.opened = 0.0
     r.listen_for(4900.0, [])

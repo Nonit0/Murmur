@@ -1375,9 +1375,16 @@ pub fn App.transcribe(mut a: App) needs { Platform } {
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(loudest(a.pcm) * 10000.0)}e-4, until ${std.f64.round(now_ms() - a.ended)} ms after key up")
     if !holds_speech(a.pcm) {
         if a.resume_carried() { return }
+        let why = if a.opened == 0.0 {
+            "No sound from the microphone yet"
+        } else if a.pcm.all({ s => s == 0.0 }) {
+            "The microphone sends no sound"
+        } else {
+            "No speech heard"
+        }
         a.clear_carried()
         a.settle()
-        a.notice(if a.opened == 0.0 { "No sound from the microphone yet" } else { "No speech heard" })
+        a.notice(why)
         return
     }
     if a.bg_job != 0 {
