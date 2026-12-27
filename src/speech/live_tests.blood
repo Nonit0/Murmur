@@ -116,7 +116,7 @@ test "live engine loads, transcribes, cancels, switches and recovers" {
 /// Memory on a card that another program would hold.
 priv struct Rival { api: CudaApi, device: u64, memory: CardMemory, block: CardBlock }
 
-/// Takes 512 MB more than the card at `gpu` has free.
+/// Takes all the memory that programs on the card at `gpu` can give up. That includes the model of a Murmur that runs next to the test.
 priv fn Rival.open(gpu: str) -> Option<Rival> needs { CudaOs } {
     let api = CudaApi.open()?
     for card in api.cards() {
@@ -128,7 +128,12 @@ priv fn Rival.open(gpu: str) -> Option<Rival> needs { CudaOs } {
         let total: [u64; 1] = [0]
         let _ = CudaOs.read_memory(api.memory_info, mut free, mut total)
         let r = Rival { api, device: card.device, memory: CardMemory { give_way: 0, ..api.memory }, block: CardBlock {} }
-        return if r.memory.take(mut r.block, free[0] + 536870912) == 0 { .Some(r) } else { .None }
+        let size = total[0]
+        while size > free[0] {
+            if r.memory.take(mut r.block, size) == 0 { return .Some(r) }
+            size -= 268435456
+        }
+        return .None
     }
     .None
 }
