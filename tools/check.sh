@@ -10,8 +10,8 @@ cd "$(dirname "$0")/.."
 unset $(git rev-parse --local-env-vars)
 export PATH="$HOME/.blood/bin:$PATH"
 
-bandage_version=0.1.2
-bandage_sha256=09efd6f4408c7a9888292c993a381c4e69b997b4be6cbd62038189fed4df1ac6
+bandage_version=0.2.0
+bandage_sha256=43d508a6e057efebcef180f60c52d5eec6c434164974324547af03bab940138d
 bandage=${XDG_CACHE_HOME:-$HOME/.cache}/murmur-tools/bandage-$bandage_version
 
 if [ ! -x "$bandage" ]; then
@@ -42,4 +42,5 @@ if [ -n "$findings$lint_failed" ]; then
 fi
 echo "ok: lint"
 echo "==> bandage audit"
-"$bandage" audit --base "${BANDAGE_BASE:-origin/main}" --fail-on warn ${GITHUB_ACTIONS:+--format github}
+"$bandage" audit --base "${BANDAGE_BASE:-origin/main}" --fail-on warn ${GITHUB_ACTIONS:+--format github} \
+	--config <(printf 'rules.%s = "warn"\n' new-access missing-suppression-reason)
