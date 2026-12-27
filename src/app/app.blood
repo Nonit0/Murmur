@@ -25,8 +25,12 @@ priv const RETRY_NOTICE_MS: f64 = 6000.0
 priv const FOCUS_RETURN_MS: f64 = 300.0
 /// How long pasting waits for the shortcut keys to come up.
 priv const KEYS_UP_MS: f64 = 3000.0
-/// A recording whose loudest 30 ms stay below this holds no speech.
+/// A recording whose loudest 30 ms reach this holds speech.
 priv const SPEECH_PEAK: f64 = 0.003
+/// Below that, which a quiet microphone never leaves, a voice has to be this many times as loud as the room.
+priv const VOICE_OVER_ROOM: f64 = 4.0
+/// Nothing under this is a voice.
+priv const FAINTEST: f64 = 0.0002
 /// Sound above this is a voice, even in a loud room.
 priv const ROOM_PEAK: f64 = 0.012
 /// The voice limit lies between the two levels above when the voice is at least this loud. For a quieter voice both shrink.
@@ -715,7 +719,7 @@ priv fn App.carry_ending(mut a: App) needs { Platform } {
         },
         _ => false,
     }
-    if !handled && loudest(a.pcm) >= SPEECH_PEAK && a.send_run() {
+    if !handled && holds_speech(a.pcm) && a.send_run() {
         a.bg_job = a.job
         a.bg_focus_changed = a.focus_changed
     }
@@ -846,7 +850,7 @@ priv fn App.fail_dictation(mut a: App, why: str) needs { Platform } {
     let audio = std.mem.replace(mut a.pcm, [])
     a.settle()
     a.report_error(why)
-    if loudest(audio) < SPEECH_PEAK { return }
+    if !holds_speech(audio) { return }
     a.failed = move audio
     log("kept ${a.failed.len() / RATE} s of audio for a retry")
     a.capsule.notice = "$why. Click to retry"
@@ -1113,17 +1117,29 @@ pub fn voice_limit(quietest: f64, peak: f64) -> f64 {
 /// The voice limit for all of `pcm`.
 pub fn quiet_limit(pcm: [f32]) -> f64 {
     let clean = without_rumble(pcm)
-    let quietest = ROOM_PEAK
+    voice_limit(quietest(clean), loudest(clean))
+}
+
+/// The quietest 30 ms, which is the room without a voice.
+priv fn quietest(clean: [f32]) -> f64 {
+    let least = ROOM_PEAK
     let open = false
     let i: u64 = 0
     while i + LEVEL_STEP <= clean.len() {
         let level = loudest(clean[i..i + LEVEL_STEP])
         // A microphone that is still opening gives plain zeros.
         open = open || level > 0.0
-        if open { quietest = std.f64.min(quietest, level) }
+        if open { least = std.f64.min(least, level) }
         i += LEVEL_STEP
     }
-    voice_limit(quietest, loudest(clean))
+    least
+}
+
+/// Whether a recording holds speech, also from a quiet microphone.
+pub fn holds_speech(pcm: [f32]) -> bool {
+    let peak = loudest(pcm)
+    if peak >= SPEECH_PEAK { return true }
+    peak >= FAINTEST && has_voice(pcm, std.f64.max(quietest(without_rumble(pcm)) * VOICE_OVER_ROOM, FAINTEST))
 }
 
 /// Whether the audio repeats itself at the pitch of a voice. Clicks rarely do.
@@ -1162,7 +1178,7 @@ pub fn since_voice(pcm: [f32], room: f64) -> Option<u64> {
 pub fn App.start_early(mut a: App) needs { Platform } {
     let samples = a.pcm.len()
     if a.bg_job != 0 || !(a.early is .Waiting) || samples < WORD_GAP { return }
-    if loudest(without_rumble(a.pcm[samples - WORD_GAP..])) >= a.room || loudest(a.pcm) < SPEECH_PEAK { return }
+    if loudest(without_rumble(a.pcm[samples - WORD_GAP..])) >= a.room || !holds_speech(a.pcm) { return }
     debug("transcribing ${(now_ms() - a.ended).to_i64()} ms after the key came up")
     a.early = if a.send_run() { .Running { samples } } else { .Failed }
 }
@@ -1186,9 +1202,8 @@ priv fn App.take_early(mut a: App) -> bool needs { Platform } {
 
 pub fn App.transcribe(mut a: App) needs { Platform } {
     a.mic.stop()
-    let peak = loudest(a.pcm)
-    debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4, until ${std.f64.round(now_ms() - a.ended)} ms after key up")
-    if peak < SPEECH_PEAK {
+    debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(loudest(a.pcm) * 10000.0)}e-4, until ${std.f64.round(now_ms() - a.ended)} ms after key up")
+    if !holds_speech(a.pcm) {
         if a.resume_carried() { return }
         a.clear_carried()
         a.settle()
