@@ -23,7 +23,7 @@ priv fn pk_dot_blocks(row: [u8], x: [f32]) -> f32 {
         let (q2, q3) = pk_widen(row, at0 + 18)
         let s0 = std.simd.f32x8.fma(q1, std.simd.f32x8.load_slice(x, f0 + 8), q0 * std.simd.f32x8.load_slice(x, f0))
         let s1 = std.simd.f32x8.fma(q3, std.simd.f32x8.load_slice(x, f0 + 24), q2 * std.simd.f32x8.load_slice(x, f0 + 16))
-        sum0 = std.simd.f32x8.fma(s0 + s1, std.simd.f32x8.splat(pk_f16(row, at0)), sum0)
+        sum0 = std.simd.f32x8.fma(s0 + s1, std.simd.f32x8.splat(f16_at(row, at0)), sum0)
 
         let at1 = (b + 1) * PK_BLOCK_BYTES
         let f1 = (b + 1) * PK_BLOCK
@@ -31,7 +31,7 @@ priv fn pk_dot_blocks(row: [u8], x: [f32]) -> f32 {
         let (r2, r3) = pk_widen(row, at1 + 18)
         let t0 = std.simd.f32x8.fma(r1, std.simd.f32x8.load_slice(x, f1 + 8), r0 * std.simd.f32x8.load_slice(x, f1))
         let t1 = std.simd.f32x8.fma(r3, std.simd.f32x8.load_slice(x, f1 + 24), r2 * std.simd.f32x8.load_slice(x, f1 + 16))
-        sum1 = std.simd.f32x8.fma(t0 + t1, std.simd.f32x8.splat(pk_f16(row, at1)), sum1)
+        sum1 = std.simd.f32x8.fma(t0 + t1, std.simd.f32x8.splat(f16_at(row, at1)), sum1)
         b += 2
     }
     while b < blocks {
@@ -41,7 +41,7 @@ priv fn pk_dot_blocks(row: [u8], x: [f32]) -> f32 {
         let (q2, q3) = pk_widen(row, at + 18)
         let s0 = std.simd.f32x8.fma(q1, std.simd.f32x8.load_slice(x, from + 8), q0 * std.simd.f32x8.load_slice(x, from))
         let s1 = std.simd.f32x8.fma(q3, std.simd.f32x8.load_slice(x, from + 24), q2 * std.simd.f32x8.load_slice(x, from + 16))
-        sum0 = std.simd.f32x8.fma(s0 + s1, std.simd.f32x8.splat(pk_f16(row, at)), sum0)
+        sum0 = std.simd.f32x8.fma(s0 + s1, std.simd.f32x8.splat(f16_at(row, at)), sum0)
         b += 1
     }
     std.simd.f32x8.reduce_add(sum0 + sum1)
