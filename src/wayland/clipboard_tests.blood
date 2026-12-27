@@ -1,0 +1,142 @@
+/// Drives the clipboard against a compositor on which the user has copied a text and a picture, and marked a text.
+namespace murmur
+
+priv const COPIED: u32 = 0xff000001
+priv const MARKED: u32 = 0xff000002
+
+priv fn clip_event(id: u32, opcode: u16, args: [u32], text: str) -> Vec<u8> {
+    let m = WlMsg.new(id, opcode)
+    for a in args { m.put_u32(a) }
+    if !text.is_empty() { m.put_str(text) }
+    m.finish()
+}
+
+priv struct Handout {
+    label: str
+    pipe: i32
+}
+
+/// Answers the client until it leaves. Returns every selection it set, along with the text, the picture, and the mark for
+/// password managers that it handed out.
+priv fn play_compositor(sock: i32) -> Vec<str> needs { ClipOs, std.Unsafe } {
+    let io = ClipOs.malloc(16384)
+    let cmsg = ClipOs.malloc(256)
+    let iov = ClipOs.malloc(16)
+    let rx: Vec<u8> = []
+    let fds: Vec<i32> = []
+    let manager: u32 = 0
+    let device: u32 = 0
+    let asked: Vec<Handout> = []
+    while wl_recv_raw(sock, io, cmsg, iov, false, mut rx, mut fds) > 0 {
+        let at: u64 = 0
+        while at + 8 <= rx.len() {
+            let id = wl_u32(rx, at)
+            let word = wl_u32(rx, at + 4)
+            let opcode = word & 0xffff
+            let size = (word >> 16).to_u64()
+            if at + size > rx.len() { break }
+            let data = rx[at + 8..at + size].to_vec()
+            at += size
+            let out: Vec<Vec<u8>> = []
+            if id == 1 && opcode == 0 { out.push(clip_event(wl_u32(data, 0), 0, [1], "")) }
+            if id == 1 && opcode == 1 {
+                for (name, iface) in [(1u32, "wl_seat"), (2u32, "ext_data_control_manager_v1")] {
+                    let m = WlMsg.new(2, 0)
+                    m.put_u32(name)
+                    m.put_str(iface)
+                    m.put_u32(1)
+                    out.push(m.finish())
+                }
+            }
+            if id == 2 && wl_u32(data, 0) == 2 { manager = wl_u32(data, data.len() - 4) }
+            if id == manager && opcode == 1 {
+                device = wl_u32(data, 0)
+                out.push(clip_event(device, 0, [COPIED], ""))
+                for mime in ["text/plain;charset=utf-8", "image/png", "application/x-other"] { out.push(clip_event(COPIED, 0, [], mime)) }
+                out.push(clip_event(device, 1, [COPIED], ""))
+                out.push(clip_event(device, 0, [MARKED], ""))
+                out.push(clip_event(MARKED, 0, [], "UTF8_STRING"))
+                out.push(clip_event(device, 3, [MARKED], ""))
+            }
+            if (id == COPIED || id == MARKED) && opcode == 0 {
+                let fd = fds.try_remove(0) ?? -1
+                let from: u64 = 0
+                let mime = wl_str(data, mut from) ?? ""
+                let text = if id == MARKED { "marked" } else if mime == "image/png" { "picture" } else { "copied" }
+                let _ = ClipOs.write_fd(fd, std.bytes.of_str(text)) ?? 0
+                let _ = ClipOs.close_fd(fd)
+            }
+            for m in out { let _ = wl_send_raw(sock, io, cmsg, iov, m, -1) }
+            if id == device && device != 0 && (opcode == 0 || opcode == 2) {
+                let place = if opcode == 0 { "clipboard" } else { "primary" }
+                for mime in ["text/plain;charset=utf-8", "image/png", "x-kde-passwordManagerHint"] {
+                    let p = PipeFds { r: -1, w: -1 }
+                    let _ = ClipOs.pipe2(mut p, 0x80000) ?? 0
+                    let _ = wl_send_raw(sock, io, cmsg, iov, clip_event(wl_u32(data, 0), 0, [], mime), p.w)
+                    let _ = ClipOs.close_fd(p.w)
+                    asked.push(Handout { label: if mime.starts_with("text") { place.clone() } else { "" }, pipe: p.r })
+                }
+            }
+        }
+        rx = rx[at..].to_vec()
+    }
+    let sets: Vec<str> = []
+    let line = ""
+    for h in asked {
+        let raw = Vec.filled<u8>(256, 0u8)
+        let n = ClipOs.read_fd(h.pipe, mut raw) ?? 0
+        let _ = ClipOs.close_fd(h.pipe)
+        if !h.label.is_empty() {
+            if !line.is_empty() { sets.push(line.clone()) }
+            line = "${h.label}:"
+        }
+        if n > 0 { line.push(" ${std.text.from_utf8_slice(raw[..n.to_u64()]) ?? ""}") }
+    }
+    if !line.is_empty() { sets.push(move line) }
+    ClipOs.free(io)
+    ClipOs.free(cmsg)
+    ClipOs.free(iov)
+    sets
+}
+
+test "a borrowed clipboard comes back with its text, picture, and marked text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, std.Unsafe } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        let raw = theirs.borrow().raw_fd()
+        let sets = scope {
+            let server = fork { play_compositor(raw) }
+            if Clipboard.connect_fd(move ours) is .Some(c) {
+                assert c.lend("hello", true)
+                assert c.read_at() > 0
+                c.give_back()
+                // Nothing is on loan now.
+                c.give_back()
+
+                // Something the user copies meanwhile stays.
+                assert c.lend("again", true)
+                assert c.write_text("wanted")
+                c.give_back()
+
+                // Without `keep` the text stays, and everyone may remember it.
+                assert c.lend("last", false)
+                c.give_back()
+                assert c.write_text("end")
+                c.close()
+            }
+            std.tasks.Task.join_ok(move server)
+        }
+        std.sys.Net.close(move theirs) ?? ()
+        assert sets == [
+            "clipboard: hello secret",
+            "primary: hello secret",
+            "clipboard: copied picture",
+            "primary: marked",
+            "clipboard: again secret",
+            "primary: again secret",
+            "clipboard: wanted",
+            "clipboard: last",
+            "primary: last",
+            "clipboard: end",
+        ]
+    }
+}

@@ -70,6 +70,18 @@ pub fn clock_text(ms: f64) -> str {
     if r < 10 { "${s / 60}:0$r" } else { "${s / 60}:$r" }
 }
 
+/// The capsule as a line of text, for a desktop that lets no app draw over the others.
+pub fn capsule_text(q: Capsule) -> str {
+    if !q.notice.is_empty() { return q.notice.clone() }
+    if q.opening { return "○ wait" }
+    let heights: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let line = if q.thinking { "○ " } else { "● " }
+    line.push(clock_text(q.ms))
+    line.push(" ")
+    for j in 1..8 { line.push(heights[std.num.min(7, ((bar_reach(q, j * 4) - 5.0) / 6.0).to_u64())]) }
+    line
+}
+
 /// Draws one frame. `shown` runs from 0 to 1 as the capsule fades in, `risen` as it moves up.
 pub fn draw_recorder(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, shown: f64, risen: f64) needs { FontHost } {
     let w = std.f64.round(REC_W.to_f64() * scale).to_i64()

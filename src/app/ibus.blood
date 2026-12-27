@@ -1,0 +1,419 @@
+/// Typing on GNOME, which lets no app press keys for another. Its input methods may write into the text field in use, so
+/// Murmur becomes one through IBus for as long as a dictation takes.
+namespace murmur
+
+priv const IBUS_DEST: str = "org.freedesktop.IBus"
+priv const IBUS_PATH: str = "/org/freedesktop/IBus"
+priv const IBUS_ENGINE_IFACE: str = "org.freedesktop.IBus.Engine"
+priv const IBUS_ENGINE_PATH: str = "/org/freedesktop/IBus/Engine/Murmur"
+priv const IBUS_NAME: str = "murmur"
+/// The input method GNOME sets for every layout that needs none.
+priv const IBUS_PLAIN: str = "xkb:us::eng"
+/// Stands in for a text field while no app has one in focus.
+priv const IBUS_NO_FIELD: str = "/InputContext_1"
+/// How long to wait for IBus itself, and for a text field to take focus.
+priv const IBUS_ANSWER_NS: u64 = 300000000
+/// How much text to write at once, and how long to wait before the next part. An app closes when one Wayland message brings
+/// it more than 4096 bytes, and GNOME drops a part that comes before it has passed on the last one.
+priv const IBUS_PART: (u64, u64) = (3000, 100000000)
+/// The same for apps that take text the old X11 way. xterm keeps only 500 bytes of each part.
+priv const IBUS_PART_X11: (u64, u64) = (400, 10000000)
+priv const IBUS_ESCAPE: u32 = 0xff1b
+priv const IBUS_RELEASE: u32 = 0x40000000
+/// Shift, Control, Alt, and Super.
+priv const IBUS_MODIFIERS: u32 = 0x4d
+
+@derive(Copy, Eq)
+pub enum IbusTyping {
+    Done
+    Busy
+    /// No text field had focus when the next part was due.
+    Lost
+}
+
+/// Murmur as the input method of the desktop.
+pub linear struct Ibus {
+    bus: BusClient
+    places: Vec<BusAddress>
+    /// The input method to go back to. Empty until IBus names it.
+    before: str
+    before_serial: u32
+    /// How many engines IBus has asked for. Each gets a path of its own.
+    made: u32
+    /// The path of our engine. Empty while IBus uses another one.
+    engine: str
+    focused: bool
+    /// The app with focus takes text the old X11 way.
+    x11: bool
+    /// What the app shows at the cursor.
+    line: str
+    rest: Vec<str>
+    next_part: u64
+    /// Escape belongs to Murmur while it dictates.
+    takes_escape: bool
+    escape_down: bool
+    escaped: bool
+    awaited: u32
+    answer: Option<BusMsg>
+}
+
+/// Where IBus listens, with the one for this desktop first.
+priv fn ibus_places() -> Vec<BusAddress> needs { std.sys.Env, std.sys.Fs } {
+    let dir = std.path.join(config_root(), "ibus/bus")
+    let own = "-unix-${std.sys.Env.var("WAYLAND_DISPLAY") ?? ""}"
+    let first: Vec<BusAddress> = []
+    let others: Vec<BusAddress> = []
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        let text = std.sys.Fs.read_text(std.path.join(dir, entry.name)) ?? ""
+        let found = ibus_addresses(text)
+        for place in move found { if entry.name.ends_with(own) { first.push(move place) } else { others.push(move place) } }
+    }
+    for place in move others { first.push(move place) }
+    first
+}
+
+/// Reads the addresses in the file IBus leaves for its clients.
+pub fn ibus_addresses(text: str) -> Vec<BusAddress> {
+    let head = "IBUS_ADDRESS="
+    for line in text.lines() { if line.starts_with(head) { return bus_addresses(line[head.len()..]) } }
+    []
+}
+
+/// Splits `text` into parts of at most `most` bytes, between words where it can.
+pub fn text_parts(text: str, most: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let bytes = std.bytes.of_str(text)
+    let from: u64 = 0
+    while bytes.len() - from > most {
+        let cut = from + most
+        // The later bytes of a character all begin with the bits 10.
+        while (bytes[cut] & 0xc0) == 0x80 { cut -= 1 }
+        let word = cut
+        while word > from && bytes[word - 1] != ' ' { word -= 1 }
+        if word > from { cut = word }
+        parts.push(text[from..cut].clone())
+        from = cut
+    }
+    if from < bytes.len() { parts.push(text[from..].clone()) }
+    parts
+}
+
+/// Encodes the attachments and attributes that every IBus object carries, both empty.
+priv fn put_ibus_head(mut w: BusWriter, sig: str, name: str) {
+    w.put_sig(sig)
+    w.align(8)
+    w.put_str(name)
+    w.put_str_dict([])
+}
+
+priv fn put_ibus_text(mut w: BusWriter, text: str) {
+    put_ibus_head(mut w, "(sa{sv}sv)", "IBusText")
+    w.put_str(text)
+    put_ibus_head(mut w, "(sa{sv}av)", "IBusAttrList")
+    let none = w.open_array(1)
+    w.close_array(none)
+}
+
+/// Describes Murmur and its one engine to IBus.
+priv fn ibus_component() -> Vec<u8> {
+    let w = BusWriter.new()
+    put_ibus_head(mut w, "(sa{sv}ssssssssavav)", "IBusComponent")
+    // The name, description, version, license, author, homepage, command, and translations.
+    for s in ["org.freedesktop.IBus.Murmur", "Murmur dictation", "", "MIT", "", "", "", IBUS_NAME] { w.put_str(s) }
+    let paths = w.open_array(1)
+    w.close_array(paths)
+    let engines = w.open_array(1)
+    put_ibus_head(mut w, "(sa{sv}ssssssssusssssss)", "IBusEngineDesc")
+    // The name, its long form, description, language, license, author, icon, and layout.
+    for s in [IBUS_NAME, "Murmur", "Dictation", "", "MIT", "", IBUS_NAME, "default"] { w.put_str(s) }
+    w.put_u32(0)
+    for _ in 0..7 { w.put_str("") }
+    w.close_array(engines)
+    w.finish()
+}
+
+/// Reads the name in an engine description, the answer to `GlobalEngine`.
+priv fn engine_name(m: BusMsg) -> Option<str> {
+    if m.kind != DBUS_RETURN || m.sig != "v" { return .None }
+    let r = std.bytes.Reader.new(m.body)
+    // The property is a variant itself, so the description sits in two of them.
+    let sig = bus_sig(mut r)?
+    if sig == "v" { sig = bus_sig(mut r)? }
+    let types = std.bytes.of_str(sig)
+    // The class name and attachments come first.
+    if types.len() < 8 || types[0] != '(' { return .None }
+    bus_align(mut r, 8)?
+    let at = bus_skip(mut r, types, 1, 0)?
+    let next = bus_skip(mut r, types, at, 0)?
+    if types[next] != 's' { return .None }
+    bus_str(mut r)
+}
+
+/// Becomes the input method of the desktop. Returns `None` where IBus does not run.
+pub fn Ibus.open() -> Option<Ibus> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let places = ibus_places()
+    let sock = connect_first(places)?
+    let bus = BusClient.open(move sock, std.sys.Clock.now() + IBUS_ANSWER_NS, "IBus")?
+    .Some(Ibus.open_on(move bus, move places))
+}
+
+/// Does the same on a connection that has signed in. `places` is where to connect again at the end.
+pub fn Ibus.open_on(move bus: BusClient, move places: Vec<BusAddress>) -> Ibus needs { std.sys.Net, std.sys.Stdio } {
+    let i = Ibus.wrap(move bus, move places)
+    let _ = i.call("RegisterComponent", "v", ibus_component())
+    i.take_over()
+    i.bus.flush()
+    i
+}
+
+priv fn Ibus.wrap(move bus: BusClient, move places: Vec<BusAddress>) -> Ibus {
+    Ibus {
+        bus: move bus,
+        places: move places,
+        before: "",
+        before_serial: 0,
+        made: 0,
+        engine: "",
+        focused: false,
+        x11: false,
+        line: "",
+        rest: [],
+        next_part: 0,
+        takes_escape: false,
+        escape_down: false,
+        escaped: false,
+        awaited: 0,
+        answer: .None,
+    }
+}
+
+pub fn Ibus.fd(i: Ibus) -> i32 { i.bus.fd() }
+pub fn Ibus.is_open(i: Ibus) -> bool { i.bus.is_open() }
+pub fn Ibus.has_pending_writes(i: Ibus) -> bool { i.bus.has_pending_writes() }
+
+priv fn Ibus.call(mut i: Ibus, member: str, sig: str, move body: Vec<u8>) -> u32 needs { std.sys.Stdio } {
+    i.bus.post(BusMsg { kind: DBUS_CALL, path: IBUS_PATH, iface: IBUS_DEST, member: member.clone(), dest: IBUS_DEST, sig: sig.clone(), body: move body })
+}
+
+/// Asks for a property of IBus.
+priv fn Ibus.ask(mut i: Ibus, name: str) -> u32 needs { std.sys.Stdio } {
+    let w = BusWriter.new()
+    w.put_str(IBUS_DEST)
+    w.put_str(name)
+    i.bus.post(BusMsg { kind: DBUS_CALL, path: IBUS_PATH, iface: PROPS_IFACE, member: "Get", dest: IBUS_DEST, sig: "ss", body: w.finish() })
+}
+
+priv fn Ibus.set_engine(mut i: Ibus, name: str) -> u32 needs { std.sys.Stdio } {
+    let w = BusWriter.new()
+    w.put_str(name)
+    i.call("SetGlobalEngine", "s", w.finish())
+}
+
+/// Notes the current input method and takes its place.
+priv fn Ibus.take_over(mut i: Ibus) needs { std.sys.Stdio } {
+    i.before_serial = i.ask("GlobalEngine")
+    let _ = i.set_engine(IBUS_NAME)
+}
+
+priv fn Ibus.emit(mut i: Ibus, member: str, sig: str, move body: Vec<u8>) needs { std.sys.Stdio } {
+    let _ = i.bus.post(BusMsg { kind: DBUS_SIGNAL, path: i.engine.clone(), iface: IBUS_ENGINE_IFACE, member: member.clone(), sig: sig.clone(), body: move body })
+}
+
+/// Handles whatever came in and sends what is queued, without blocking. Returns true when the user pressed Escape to cancel.
+pub fn Ibus.pump(mut i: Ibus) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    i.bus.fill()
+    while i.bus.next_msg() is .Some(m) { i.receive(move m) }
+    i.bus.flush()
+    std.mem.replace(mut i.escaped, false)
+}
+
+/// Waits for the reply to the message with `serial`.
+priv fn Ibus.reply_by(mut i: Ibus, serial: u32, deadline: u64) -> Option<BusMsg> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    i.awaited = serial
+    i.answer = .None
+    loop {
+        let escaped = i.pump()
+        i.escaped = escaped
+        if i.answer.is_some() || !i.bus.is_open() || !i.bus.wait(deadline) { break }
+    }
+    i.awaited = 0
+    std.mem.replace(mut i.answer, .None)
+}
+
+priv fn Ibus.receive(mut i: Ibus, move m: BusMsg) needs { std.sys.Stdio } {
+    if m.kind == DBUS_CALL {
+        let (sig, body) = i.answer_call(m)
+        if (m.flags & DBUS_NO_REPLY) == 0 {
+            let _ = i.bus.post(BusMsg { kind: DBUS_RETURN, flags: DBUS_NO_REPLY, reply_to: m.serial, dest: m.sender.clone(), sig: move sig, body: move body })
+        }
+        // IBus puts the line away whenever the text field changes.
+        if m.member.starts_with("FocusIn") && !i.line.is_empty() { i.send_line() }
+        return
+    }
+    if m.kind != DBUS_RETURN && m.kind != DBUS_ERROR { return }
+    if m.reply_to == i.before_serial {
+        let name = engine_name(m) ?? ""
+        if name != IBUS_NAME { i.before = move name }
+    } else if m.kind == DBUS_ERROR && m.reply_to != i.awaited {
+        log("IBus answered with ${m.error}")
+    }
+    if m.reply_to == i.awaited { i.answer = .Some(move m) }
+}
+
+/// Answers IBus, which asks the engine about every key and tells it about the text field.
+priv fn Ibus.answer_call(mut i: Ibus, m: BusMsg) -> (str, Vec<u8>) {
+    let w = BusWriter.new()
+    let ours = m.path == i.engine
+    match m.member {
+        "CreateEngine" => {
+            i.made += 1
+            i.engine = "$IBUS_ENGINE_PATH/${i.made}"
+            i.focused = false
+            w.put_str(i.engine)
+            return ("o", w.finish())
+        },
+        "ProcessKeyEvent" => {
+            w.put_bool(i.take_key(m.body) ?? false)
+            return ("b", w.finish())
+        },
+        // Whether to name the text field and its app, and whether to send the text around the cursor.
+        "Get" => {
+            let r = std.bytes.Reader.new(m.body)
+            let _ = bus_str(mut r)
+            w.put_sig("b")
+            w.put_bool(bus_str(mut r) == .Some("FocusId"))
+            return ("v", w.finish())
+        },
+        "FocusIn" if ours => i.focused = true,
+        "FocusInId" if ours => {
+            let r = std.bytes.Reader.new(m.body)
+            let _ = bus_str(mut r)
+            i.x11 = bus_str(mut r) == .Some("xim")
+            i.focused = true
+        },
+        "FocusOut" | "FocusOutId" | "Disable" if ours => i.focused = false,
+        "Destroy" if ours => {
+            i.engine = ""
+            i.focused = false
+        },
+        _ => (),
+    }
+    ("", [])
+}
+
+/// Whether a key stops here instead of reaching the app. Only Escape does, while it cancels a dictation.
+priv fn Ibus.take_key(mut i: Ibus, body: [u8]) -> Option<bool> {
+    let r = std.bytes.Reader.new(body)
+    let key = bus_u32(mut r)?
+    let _ = bus_u32(mut r)?
+    let state = bus_u32(mut r)?
+    if key != IBUS_ESCAPE { return .Some(false) }
+    if (state & IBUS_RELEASE) != 0 { return .Some(std.mem.replace(mut i.escape_down, false)) }
+    if !i.takes_escape || (state & IBUS_MODIFIERS) != 0 { return .Some(false) }
+    i.escape_down = true
+    i.escaped = true
+    .Some(true)
+}
+
+/// Whether Escape cancels, or goes to the app like any other key.
+pub fn Ibus.take_escape(mut i: Ibus, on: bool) { i.takes_escape = on }
+
+/// Shows a line of text at the cursor, or takes it away when it is empty.
+pub fn Ibus.show(mut i: Ibus, line: str) needs { std.sys.Net, std.sys.Stdio } {
+    if line == i.line { return }
+    i.line = line.clone()
+    i.send_line()
+    i.bus.flush()
+}
+
+priv fn Ibus.send_line(mut i: Ibus) needs { std.sys.Stdio } {
+    if !i.focused { return }
+    let w = BusWriter.new()
+    put_ibus_text(mut w, i.line)
+    w.put_bool(!i.line.is_empty())
+    i.emit("UpdateAuxiliaryText", "vb", w.finish())
+}
+
+/// Whether the user is in a text field now.
+priv fn Ibus.in_field(mut i: Ibus) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let serial = i.ask("CurrentInputContext")
+    let .Some(m) = i.reply_by(serial, std.sys.Clock.now() + IBUS_ANSWER_NS) else { return false }
+    if m.kind != DBUS_RETURN || !i.focused { return false }
+    let r = std.bytes.Reader.new(m.body)
+    bus_sig(mut r) == .Some("o") && bus_str(mut r) is .Some(path) && !path.ends_with(IBUS_NO_FIELD)
+}
+
+/// Begins writing `text` where the user's cursor is. Returns false when no text field takes focus in time.
+pub fn Ibus.type_text(mut i: Ibus, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let deadline = std.sys.Clock.now() + IBUS_ANSWER_NS
+    // The user can have switched to another input method since the dictation began.
+    if i.made > 0 && i.engine.is_empty() { i.take_over() }
+    while !i.in_field() { if !i.bus.is_open() || !i.bus.wait(deadline) { return false } }
+    i.show("")
+    let (most, _) = if i.x11 { IBUS_PART_X11 } else { IBUS_PART }
+    i.rest = text_parts(text, most)
+    i.type_part()
+    true
+}
+
+priv fn Ibus.type_part(mut i: Ibus) needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let part = i.rest.remove(0) ?? ""
+    if part.is_empty() { return }
+    let w = BusWriter.new()
+    put_ibus_text(mut w, part)
+    i.emit("CommitText", "v", w.finish())
+    i.bus.flush()
+    let (_, gap) = if i.x11 { IBUS_PART_X11 } else { IBUS_PART }
+    i.next_part = std.sys.Clock.now() + gap
+}
+
+/// Writes the next part of a long text once it is due.
+pub fn Ibus.type_step(mut i: Ibus) -> IbusTyping needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    if i.rest.is_empty() { return .Done }
+    if std.sys.Clock.now() < i.next_part { return .Busy }
+    if !i.in_field() { return .Lost }
+    i.type_part()
+    if i.rest.is_empty() { .Done } else { .Busy }
+}
+
+/// Stops writing and returns what is left.
+pub fn Ibus.type_cut(mut i: Ibus) -> str {
+    let left = ""
+    for part in std.mem.replace(mut i.rest, []) { left.push(part) }
+    left
+}
+
+/// The name of the current input method, or nothing when there is none.
+priv fn Ibus.current(mut i: Ibus, deadline: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let serial = i.ask("GlobalEngine")
+    engine_name(i.reply_by(serial, deadline)?)
+}
+
+/// Gives the desktop its input method back and leaves.
+pub fn Ibus.close(move i: Ibus) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let deadline = std.sys.Clock.now() + IBUS_ANSWER_NS
+    i.show("")
+    // The user can have switched to another one meanwhile, and keeps it.
+    let back = i.current(deadline) ?? ""
+    if back.is_empty() || back == IBUS_NAME { back = if i.before.is_empty() { IBUS_PLAIN.clone() } else { i.before.clone() } }
+    let restored = i.set_engine(back)
+    let _ = i.reply_by(restored, deadline)
+    // IBus drops the current input method, whichever it is, when an app leaves that brought one. So another connection
+    // stays behind and sets it once more.
+    let again = connect_first(i.places)
+    let Ibus { bus, .. } = move i
+    let second = if move again is .Some(sock) { BusClient.open(move sock, deadline, "IBus") } else { Option<BusClient>.None }
+    bus.close()
+    let .Some(b) = move second else {
+        log("cannot reach IBus again to restore $back")
+        return
+    }
+    let last = Ibus.wrap(move b, [])
+    while last.current(deadline).is_some() && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(1)) }
+    let set = last.set_engine(back)
+    let done = last.reply_by(set, deadline)
+    let ok = if done is .Some(m) { m.kind == DBUS_RETURN } else { false }
+    if !ok { log("IBus did not take $back back") }
+    let Ibus { bus: b, .. } = move last
+    b.close()
+}

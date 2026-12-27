@@ -1,4 +1,4 @@
-/// Global shortcuts over `org.freedesktop.portal.GlobalShortcuts` (KDE, GNOME, Niri).
+/// Global shortcuts over `org.freedesktop.portal.GlobalShortcuts` (KDE and GNOME).
 namespace murmur
 
 priv const PORTAL_DEST: str = "org.freedesktop.portal.Desktop"
@@ -6,11 +6,16 @@ priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
 priv const PORTAL_GS_IFACE: str = "org.freedesktop.portal.GlobalShortcuts"
 priv const PORTAL_REQ_IFACE: str = "org.freedesktop.portal.Request"
 priv const PORTAL_SES_IFACE: str = "org.freedesktop.portal.Session"
+priv const PORTAL_APP_IFACE: str = "org.freedesktop.host.portal.Registry"
+/// The name of the installed desktop file. GNOME 48 refuses a name without a dot.
+pub const PORTAL_APP_ID: str = "io.github.mattmartinez.Murmur"
 pub const PORTAL_DICTATE: str = "dictate"
 pub const PORTAL_PASTE: str = "paste-last"
 priv const PORTAL_CONNECT_NS: u64 = 1500000000
 priv const PORTAL_CALL_NS: u64 = 1000000000
 priv const PORTAL_PROBE_NS: u64 = 500000000
+/// The first call may have to start the portal, which takes seconds at login. Without a portal the bus answers at once.
+priv const PORTAL_START_NS: u64 = 10000000000
 
 @derive(Copy, Eq)
 pub enum PortalEvent {
@@ -18,6 +23,8 @@ pub enum PortalEvent {
     Released
     PasteLast
     TriggerChanged
+    /// The desktop has answered, and there is no shortcut to dictate.
+    NoKey
 }
 
 /// The shortcuts to ask the desktop for, as Settings stores them. An empty `paste` leaves that one out.
@@ -33,8 +40,12 @@ pub fn portal_request_path(unique_name: str, token: str) -> str {
     "/org/freedesktop/portal/desktop/request/${portal_sender_token(unique_name)}/$token"
 }
 
-/// Translates a configured shortcut into an XDG shortcuts `preferred_trigger` string, such as `LOGO+ALT+v`.
-pub fn portal_trigger(key: str) -> str { key.replace(" ", "").replace("SUPER", "LOGO").replace("+V", "+v") }
+/// Translates a configured shortcut into an XDG shortcuts `preferred_trigger` string, such as `LOGO+ALT+v`. No key like
+/// Right Ctrl works here, because GNOME never reports its release and KDE reports only that. F9 takes its place.
+pub fn portal_trigger(key: str) -> str {
+    if key == "Control_R" || key == "Alt_R" || key == "Super_R" { return "F9" }
+    key.replace(" ", "").replace("SUPER", "LOGO").replace("+V", "+v")
+}
 
 priv fn put_shortcut(mut w: BusWriter, id: str, description: str, key: str) {
     w.align(8)
@@ -104,7 +115,7 @@ pub fn decode_create_session_response(body: [u8]) -> Option<str> {
 }
 
 /// Decodes a `ListShortcuts` or `BindShortcuts` `Request::Response` (`u a{sv}`).
-/// Returns `Some(Some(desc))` when `want` is bound, `Some(None)` when unbound, and `None` on failure.
+/// Returns `Some(Some(desc))` when the desktop keeps `want`, `Some(None)` when it does not, and `None` on failure.
 pub fn decode_shortcuts_response(body: [u8], want: str) -> Option<Option<str>> {
     let r = std.bytes.Reader.new(body)
     if bus_u32(mut r)? != 0 { return .None }
@@ -132,17 +143,23 @@ pub fn decode_shortcuts_changed(body: [u8], session: str, want: str) -> Option<O
     read_shortcuts_list(mut r, want)
 }
 
-/// Decodes `GlobalShortcuts::Activated` or `Deactivated` (`o s t a{sv}`) for `session`.
-pub fn decode_portal_activation(member: str, body: [u8], session: str) -> Option<PortalEvent> {
-    if member != "Activated" && member != "Deactivated" { return .None }
+/// Decodes `GlobalShortcuts::Activated` or `Deactivated` (`o s t a{sv}`) for `session` into the name of the shortcut.
+pub fn decode_portal_activation(body: [u8], session: str) -> Option<str> {
     let r = std.bytes.Reader.new(body)
     let sess = bus_str(mut r)?
     let id = bus_str(mut r)?
     let _ = bus_u64(mut r)?
-    if sess != session { return .None }
-    if id == PORTAL_PASTE { return if member == "Activated" { .Some(.PasteLast) } else { .None } }
-    if id != PORTAL_DICTATE { return .None }
-    .Some(if member == "Activated" { .Pressed } else { .Released })
+    if sess == session && (id == PORTAL_DICTATE || id == PORTAL_PASTE) { .Some(move id) } else { .None }
+}
+
+/// The key in a desktop's description of a trigger. GNOME writes "Press F9" and "Press <Alt><Super>v".
+pub fn trigger_key(desc: str) -> str {
+    let head = "Press "
+    let key = if desc.starts_with(head) { desc[head.len()..].clone() } else { desc.clone() }
+    if !key.starts_with("<") { return key }
+    let plain = key.replace("<", "").replace(">", "+").replace("Control", "Ctrl").replace("Primary", "Ctrl")
+    let end = plain.len() - 1
+    if plain[..end].ends_with("+") { "${plain[..end]}${plain[end..].upper()}" } else { plain }
 }
 
 /// Live `org.freedesktop.portal.GlobalShortcuts` session over D-Bus.
@@ -150,36 +167,42 @@ pub linear struct PortalShortcuts {
     bus: BusClient
     version: u32
     session: str
+    /// True once the desktop keeps the shortcut to dictate. It can be there without a key.
+    known: bool
+    /// The keys to dictate and to paste the last dictation as the desktop describes them. Empty while there is none.
     trigger: str
-    bound: bool
-    /// The paste shortcut as the desktop describes it, or nothing when it is not bound.
-    paste: Option<str>
+    paste: str
+    /// The shortcuts whose key is down.
+    down: Vec<str>
     token_seq: u64
     pending_bind_serial: u32
     pending_bind_req: str
     events: Vec<PortalEvent>
 }
 
-/// Starts a GlobalShortcuts portal session on the user's session bus. Returns `None` when the portal is absent.
-pub fn PortalShortcuts.start(keys: ShortcutKeys) -> Option<PortalShortcuts> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+/// Starts a GlobalShortcuts portal session on the user's session bus. Returns `None` when the portal is absent. With `reuse` it
+/// asks for keys only when the desktop does not know them yet.
+pub fn PortalShortcuts.start(keys: ShortcutKeys, reuse: bool) -> Option<PortalShortcuts> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.os.Libc } {
     let bus = BusClient.connect(std.sys.Clock.now() + PORTAL_CONNECT_NS, "shortcuts portal")?
-    PortalShortcuts.open_on(move bus, keys)
+    PortalShortcuts.open_on(move bus, keys, reuse)
 }
 
 /// Runs the portal handshake on an already signed-in `BusClient`.
-pub fn PortalShortcuts.open_on(move bus: BusClient, keys: ShortcutKeys) -> Option<PortalShortcuts> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+pub fn PortalShortcuts.open_on(move bus: BusClient, keys: ShortcutKeys, reuse: bool) -> Option<PortalShortcuts> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
     let p = PortalShortcuts {
         bus: move bus,
         version: 0,
         session: "",
+        known: false,
         trigger: "",
-        bound: false,
-        paste: .None,
+        paste: "",
+        down: [],
         token_seq: 0,
         pending_bind_serial: 0,
         pending_bind_req: "",
         events: [],
     }
+    p.register_app()
     p.subscribe()
     let .Some(ver) = p.probe_version() else {
         p.close()
@@ -192,10 +215,9 @@ pub fn PortalShortcuts.open_on(move bus: BusClient, keys: ShortcutKeys) -> Optio
         return .None
     }
     p.session = move sess
-    if p.list_shortcuts() is .Some(body) { p.take_bound(body) }
-    if p.bound && (p.paste.is_some() || keys.paste.is_empty()) {
-        log("using desktop portal shortcut (${p.display_shortcut()})")
-    } else {
+    if reuse && p.list_shortcuts() is .Some(body) { p.take_response(body) }
+    if !p.known {
+        // Every session has to ask, or KDE leaves the keys off. Neither KDE nor GNOME shows a dialog for keys it knows.
         p.start_bind(keys)
         log("requested global shortcuts through the desktop portal")
     }
@@ -205,31 +227,34 @@ pub fn PortalShortcuts.open_on(move bus: BusClient, keys: ShortcutKeys) -> Optio
 pub fn PortalShortcuts.fd(p: PortalShortcuts) -> i32 { p.bus.fd() }
 pub fn PortalShortcuts.is_open(p: PortalShortcuts) -> bool { p.bus.is_open() }
 pub fn PortalShortcuts.has_pending_writes(p: PortalShortcuts) -> bool { p.bus.has_pending_writes() }
-pub fn PortalShortcuts.can_configure(p: PortalShortcuts) -> bool { p.version >= 2 && p.bus.is_open() && !p.session.is_empty() }
+pub fn PortalShortcuts.is_known(p: PortalShortcuts) -> bool { p.known }
 
-/// Human-readable trigger shown in the window and tray.
-pub fn PortalShortcuts.display_shortcut(p: PortalShortcuts) -> str {
-    if !p.trigger.is_empty() { return p.trigger.clone() }
-    if p.bound { "Portal shortcut" } else { "Configure shortcut" }
+/// The key to hold, in the desktop's words. Empty when there is none.
+pub fn PortalShortcuts.hold_key(p: PortalShortcuts) -> str { trigger_key(p.trigger) }
+
+/// The key that pastes the last dictation. Empty when there is none.
+pub fn PortalShortcuts.paste_key(p: PortalShortcuts) -> str { trigger_key(p.paste) }
+
+priv fn PortalShortcuts.take_response(mut p: PortalShortcuts, body: [u8]) needs { std.sys.Stdio } {
+    let found = decode_shortcuts_response(body, PORTAL_DICTATE)
+    // GNOME 48 calls a request failed that it has granted. It has told the keys by then.
+    if found.is_none() && p.known { return }
+    p.take_keys(move found ?? .None, move decode_shortcuts_response(body, PORTAL_PASTE) ?? .None)
 }
 
-pub fn PortalShortcuts.display_paste(p: PortalShortcuts) -> str {
-    let .Some(desc) = p.paste else { return "Configure shortcut" }
-    if desc.is_empty() { "Portal shortcut" } else { desc.clone() }
+/// Records which shortcuts the desktop keeps, and their keys.
+priv fn PortalShortcuts.take_keys(mut p: PortalShortcuts, move dictate: Option<str>, move paste: Option<str>) needs { std.sys.Stdio } {
+    p.known = dictate.is_some()
+    p.trigger = dictate ?? ""
+    p.paste = paste ?? ""
+    p.events.push(.TriggerChanged)
+    let key = p.hold_key()
+    log(if key.is_empty() { "the desktop has no key to dictate" } else { "the desktop has bound $key to dictate" })
 }
 
-/// Records what a `ListShortcuts` or `BindShortcuts` response says is bound.
-priv fn PortalShortcuts.take_bound(mut p: PortalShortcuts, body: [u8]) {
-    if decode_shortcuts_response(body, PORTAL_DICTATE) is .Some(.Some(desc)) {
-        p.bound = true
-        p.trigger = desc.clone()
-    }
-    if decode_shortcuts_response(body, PORTAL_PASTE) is .Some(found) { p.paste = found.clone() }
-}
-
-/// Opens the desktop's shortcut configuration dialog (portal version 2+).
+/// Opens the desktop's shortcut configuration dialog. Returns false on a portal before version 2, which has none.
 pub fn PortalShortcuts.configure(mut p: PortalShortcuts) -> bool needs { std.sys.Net, std.sys.Stdio } {
-    if !p.can_configure() { return false }
+    if p.version < 2 || !p.bus.is_open() { return false }
     let w = BusWriter.new()
     w.put_str(p.session)
     w.put_str("")
@@ -275,6 +300,29 @@ pub fn PortalShortcuts.pump(mut p: PortalShortcuts) -> Vec<PortalEvent> needs { 
 priv fn PortalShortcuts.next_token(mut p: PortalShortcuts, prefix: str) -> str needs { std.sys.Process } {
     p.token_seq += 1
     "murmur_${prefix}_${std.sys.Process.pid()}_${p.token_seq}"
+}
+
+/// Tells the portal which app this is, ahead of every other call. GNOME refuses shortcuts to an app without a name, and it
+/// looks the name up among the installed desktop files. Older portals do not have this call.
+priv fn PortalShortcuts.register_app(mut p: PortalShortcuts) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let w = BusWriter.new()
+    w.put_str(PORTAL_APP_ID)
+    w.put_str_dict([])
+    let serial = p.bus.post(BusMsg {
+        kind: DBUS_CALL,
+        path: PORTAL_PATH,
+        iface: PORTAL_APP_IFACE,
+        member: "Register",
+        dest: PORTAL_DEST,
+        sig: "sa{sv}",
+        body: w.finish(),
+    })
+    p.bus.flush()
+    match p.wait_reply(serial, std.sys.Clock.now() + PORTAL_START_NS) {
+        .Some(m) if m.kind == DBUS_ERROR => log("the desktop portal did not take the name of the app: ${m.error}"),
+        .Some(_) => (),
+        .None => log("no answer from the desktop portal"),
+    }
 }
 
 priv fn PortalShortcuts.subscribe(mut p: PortalShortcuts) needs { std.sys.Net, std.sys.Stdio } {
@@ -405,6 +453,7 @@ priv fn PortalShortcuts.handle_msg(mut p: PortalShortcuts, move m: BusMsg) needs
         log("desktop portal refused BindShortcuts: ${m.error}")
         p.pending_bind_serial = 0
         p.pending_bind_req = ""
+        p.events.push(.NoKey)
         return
     }
     if m.kind == DBUS_SIGNAL { p.handle_signal(move m) }
@@ -413,11 +462,8 @@ priv fn PortalShortcuts.handle_msg(mut p: PortalShortcuts, move m: BusMsg) needs
 priv fn PortalShortcuts.handle_signal(mut p: PortalShortcuts, move m: BusMsg) needs { std.sys.Stdio } {
     if m.iface == PORTAL_REQ_IFACE && m.member == "Response" && !p.pending_bind_req.is_empty() && m.path == p.pending_bind_req {
         p.pending_bind_req = ""
-        p.take_bound(m.body)
-        if p.bound {
-            p.events.push(.TriggerChanged)
-            log("desktop portal bound shortcut (${p.display_shortcut()})")
-        }
+        p.take_response(m.body)
+        if !p.known { p.events.push(.NoKey) }
         return
     }
     if m.iface == PORTAL_GS_IFACE && m.member == "ShortcutsChanged" {
@@ -425,7 +471,7 @@ priv fn PortalShortcuts.handle_signal(mut p: PortalShortcuts, move m: BusMsg) ne
         return
     }
     if m.iface == PORTAL_GS_IFACE && (m.member == "Activated" || m.member == "Deactivated") {
-        if decode_portal_activation(m.member, m.body, p.session) is .Some(ev) { p.events.push(ev) }
+        if decode_portal_activation(m.body, p.session) is .Some(id) { p.key_moved(id, m.member == "Activated") }
         return
     }
     if m.iface == PORTAL_SES_IFACE && m.member == "Closed" && m.path == p.session {
@@ -433,18 +479,18 @@ priv fn PortalShortcuts.handle_signal(mut p: PortalShortcuts, move m: BusMsg) ne
     }
 }
 
-priv fn PortalShortcuts.apply_shortcuts_changed(mut p: PortalShortcuts, body: [u8]) {
-    let .Some(found) = decode_shortcuts_changed(body, p.session, PORTAL_DICTATE) else { return }
-    match move found {
-        .Some(desc) => {
-            p.bound = true
-            p.trigger = move desc
-        },
-        .None => {
-            p.bound = false
-            p.trigger = ""
-        },
+/// GNOME sends `Activated` again and again while a key stays down, so only a change counts.
+priv fn PortalShortcuts.key_moved(mut p: PortalShortcuts, id: str, down: bool) {
+    if p.down.contains(id) == down { return }
+    if down { p.down.push(id.clone()) } else { p.down.retain(|x| x != id) }
+    if id == PORTAL_DICTATE {
+        p.events.push(if down { .Pressed } else { .Released })
+    } else if down {
+        p.events.push(.PasteLast)
     }
-    p.paste = decode_shortcuts_changed(body, p.session, PORTAL_PASTE) ?? .None
-    p.events.push(.TriggerChanged)
+}
+
+priv fn PortalShortcuts.apply_shortcuts_changed(mut p: PortalShortcuts, body: [u8]) needs { std.sys.Stdio } {
+    let .Some(found) = decode_shortcuts_changed(body, p.session, PORTAL_DICTATE) else { return }
+    p.take_keys(move found, move decode_shortcuts_changed(body, p.session, PORTAL_PASTE) ?? .None)
 }

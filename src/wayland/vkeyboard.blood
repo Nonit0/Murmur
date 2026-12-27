@@ -1,5 +1,5 @@
 /// Plans what a virtual keyboard pastes or types. Apps look at which key was pressed as well as what it means, so "f"
-/// has to come from the F key of a US layout.
+/// has to come from the F key of a US layout. KWin finds the keys itself and takes characters.
 namespace murmur
 
 pub const KEY_LEFT_SHIFT: u32 = 42
@@ -93,26 +93,24 @@ priv fn us_slot(c: u32) -> u64 {
     NO_SLOT
 }
 
-/// A keymap that types the characters in `slots`, plain keys first and shifted ones after.
-priv fn typing_keymap(slots: [u32]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(4096)
-    out.push_str("xkb_keymap {\nxkb_keycodes \"murmur\" {\nminimum = 8;\nmaximum = 255;\n")
-    for i in 0..KEYS {
-        let code = key_code(i)
-        out.push_str("<K$code> = ${code + 8};\n")
-    }
-    out.push_str("};\nxkb_types \"murmur\" { include \"complete\" };\nxkb_compatibility \"murmur\" { include \"complete\" };\nxkb_symbols \"murmur\" {\n")
-    for i in 0..KEYS {
-        out.push_str("key <K${key_code(i)}> { type = \"TWO_LEVEL\", [ ${keysym_name(slots[i])}, ${keysym_name(slots[KEYS + i])} ] };\n")
-    }
-    out.push_str("};\n};\n")
-    std.bytes.Bytes.into_vec(move out)
+/// A keymap with the given keys and Shift. X11 apps get their US layout instead of a keymap that has no modifier key.
+priv fn keymap_of(codes: str, symbols: str) -> Vec<u8> {
+    std.bytes.of_str("xkb_keymap {\nxkb_keycodes \"murmur\" {\nminimum = 8;\nmaximum = 255;\n<LFSH> = 50;\n$codes};\nxkb_types \"murmur\" { include \"complete\" };\nxkb_compatibility \"murmur\" { include \"complete\" };\nxkb_symbols \"murmur\" {\nkey <LFSH> { [ Shift_L ] };\nmodifier_map Shift { <LFSH> };\n$symbols};\n};\n")
 }
 
-/// A keymap with Shift and Insert only.
-priv fn paste_keymap() -> Vec<u8> {
-    std.bytes.of_str("xkb_keymap {\nxkb_keycodes \"murmur\" {\nminimum = 8;\nmaximum = 255;\n<LFSH> = 50;\n<INS> = 118;\n};\nxkb_types \"murmur\" { include \"complete\" };\nxkb_compatibility \"murmur\" { include \"complete\" };\nxkb_symbols \"murmur\" {\nkey <LFSH> { [ Shift_L ] };\nkey <INS> { [ Insert ] };\nmodifier_map Shift { <LFSH> };\n};\n};\n")
+/// A keymap that types the characters in `slots`, plain keys first and shifted ones after.
+priv fn typing_keymap(slots: [u32]) -> Vec<u8> {
+    let codes = ""
+    let symbols = ""
+    for i in 0..KEYS {
+        let code = key_code(i)
+        codes.push("<K$code> = ${code + 8};\n")
+        symbols.push("key <K$code> { type = \"TWO_LEVEL\", [ ${keysym_name(slots[i])}, ${keysym_name(slots[KEYS + i])} ] };\n")
+    }
+    keymap_of(codes, symbols)
 }
+
+priv fn paste_keymap() -> Vec<u8> { keymap_of("<INS> = 118;\n", "key <INS> { [ Insert ] };\n") }
 
 pub enum TypeStep {
     /// The app needs a moment to take in the last change.
@@ -120,13 +118,15 @@ pub enum TypeStep {
     Keymap { map: Vec<u8> }
     /// Press and release a key. `turn` says that Shift changes first.
     Key { code: u32, shift: bool, turn: bool }
+    /// Type this keysym.
+    Symbol { sym: u32 }
     /// Press Shift+Insert, the one paste key that desktop apps and set-up terminals share.
     Paste
     Done
 }
 
 @derive(Copy, Eq)
-priv enum Job { Keys, Paste, Spent }
+priv enum Job { Keys, Symbols, Paste, Spent }
 
 /// Text on its way to an app, one keymap at a time. A keymap has room for 94 characters besides the space.
 pub struct Typist {
@@ -135,6 +135,7 @@ pub struct Typist {
     at: u64
     /// Ends the part the current keymap covers.
     until: u64
+    /// The character on each key, or the keysym of each character when no keymap is needed.
     slots: Vec<u32>
     shift: bool
     settle: u64
@@ -144,6 +145,11 @@ pub fn Typist.of_text(text: [u32]) -> Typist {
     let t = Typist { job: .Keys, text: text.to_vec(), at: 0, until: 0, slots: [], shift: false, settle: SETTLE }
     let _ = t.cover()
     t
+}
+
+/// Types without a keymap, for a compositor that takes keysyms. `syms` has one for each character.
+pub fn Typist.of_symbols(text: [u32], syms: [u32]) -> Typist {
+    Typist { job: .Symbols, text: text.to_vec(), at: 0, until: 0, slots: syms.to_vec(), shift: false, settle: 0 }
 }
 
 pub fn Typist.of_paste() -> Typist {
@@ -196,6 +202,12 @@ pub fn Typist.step(mut t: Typist) -> TypeStep {
         return .Paste
     }
     if t.job == .Spent || t.at == t.text.len() { return .Done }
+    if t.job == .Symbols {
+        let sym = t.slots[t.at]
+        t.at += 1
+        if t.at == t.text.len() { t.settle = SETTLE }
+        return .Symbol { sym }
+    }
     if t.at == t.until {
         if !t.cover() { return .Done }
         t.settle = SETTLE

@@ -179,6 +179,19 @@ test "the bundled artwork is unchanged" {
     assert std.enc.hex_str(sum) == "b4377733ee7160014c3a3474bad23b5f7778ea369e4c245fe9cc1b5f0c6d5dea"
 }
 
+test "a box made as wide as its text shows all of it" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        let _ = bundled_engine()?
+        let f = Fonts.new()?
+        for i in 0..60 {
+            let t = Type { face: FACE_MONO, size: 11.0 + i.to_f64() * 0.37 }
+            let pad = t.size * 2.13
+            for text in ["F9", "Not set", "Alt+Super+V", "Ctrl+Shift+Space"] { assert f.fit(t, text, f.width(t, text) + pad - pad) == text }
+        }
+        assert f.fit(Type { face: FACE_MONO, size: 16.0 }, "Alt+Super+V", 60.0).ends_with("…")
+    }
+}
+
 test "damaged fonts never stop the program" {
     let whole = woff2_decode(unpack(DATA_ANTON))?
     let seed: u64 = 12345

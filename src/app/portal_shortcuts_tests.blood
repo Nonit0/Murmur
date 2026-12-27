@@ -60,8 +60,15 @@ priv fn encode_shortcuts_changed_body(session: str, items: [(str, str)]) -> Vec<
 test "portal path helpers and wire codecs match the XDG GlobalShortcuts specification" {
     assert portal_sender_token(":1.142") == "1_142"
     assert portal_request_path(":1.142", "tok") == "/org/freedesktop/portal/desktop/request/1_142/tok"
-    assert portal_trigger("Control_R") == "Control_R"
     assert portal_trigger("SUPER + ALT + V") == "LOGO+ALT+v"
+    assert portal_trigger("Pause") == "Pause"
+    // Neither GNOME nor KDE can hold one of these.
+    for key in ["Control_R", "Alt_R", "Super_R"] { assert portal_trigger(key) == "F9" }
+
+    assert trigger_key("Press F9") == "F9"
+    assert trigger_key("Press <Alt><Super>v") == "Alt+Super+V"
+    assert trigger_key("Press <Control>space") == "Ctrl+space"
+    assert trigger_key("Meta+Alt+V") == "Meta+Alt+V"
 
     let bind = encode_bind_shortcuts("/org/freedesktop/portal/desktop/session/1_7/s", ShortcutKeys { dictate: "F9", paste: "SUPER + ALT + V" }, "h1")
     let r = std.bytes.Reader.new(bind)
@@ -82,74 +89,189 @@ test "portal path helpers and wire codecs match the XDG GlobalShortcuts specific
     assert decode_shortcuts_changed(encode_shortcuts_changed_body(sess, [("dictate", "F9")]), sess, "dictate") == .Some(.Some("F9"))
     assert decode_shortcuts_changed(encode_shortcuts_changed_body(sess, [("dictate", "F9")]), "/other", "dictate").is_none()
 
-    assert decode_portal_activation("Activated", encode_activation_body(sess, "dictate", 12345), sess) == .Some(.Pressed)
-    assert decode_portal_activation("Deactivated", encode_activation_body(sess, "dictate", 12399), sess) == .Some(.Released)
-    assert decode_portal_activation("Activated", encode_activation_body(sess, "paste-last", 12345), sess) == .Some(.PasteLast)
-    assert decode_portal_activation("Deactivated", encode_activation_body(sess, "paste-last", 12345), sess).is_none()
-    assert decode_portal_activation("Activated", encode_activation_body(sess, "other", 12345), sess).is_none()
-    assert decode_portal_activation("Activated", encode_activation_body("/other", "dictate", 12345), sess).is_none()
+    assert decode_portal_activation(encode_activation_body(sess, "dictate", 12345), sess) == .Some("dictate")
+    assert decode_portal_activation(encode_activation_body(sess, "paste-last", 12345), sess) == .Some("paste-last")
+    assert decode_portal_activation(encode_activation_body(sess, "other", 12345), sess).is_none()
+    assert decode_portal_activation(encode_activation_body("/other", "dictate", 12345), sess).is_none()
 }
 
-test "portal shortcuts completes handshake, binds asynchronously, and delivers press and release" {
+/// Plays the desktop portal for a test. Everything it says waits in the socket before Murmur asks.
+priv linear struct FakePortal { peer: std.os.Fd, serial: u32 }
+
+priv const FAKE_SESSION: str = "/org/freedesktop/portal/desktop/session/1_9/murmur"
+
+priv fn FakePortal.send(mut f: FakePortal, move m: BusMsg) needs { std.sys.Net } {
+    f.serial += 1
+    m.serial = f.serial
+    let _ = try std.sys.Net.send(f.peer, m.encode())
+}
+
+/// Answers the call with serial `to`.
+priv fn FakePortal.answer(mut f: FakePortal, to: u32, sig: str, move body: Vec<u8>) needs { std.sys.Net } {
+    f.send(BusMsg { kind: DBUS_RETURN, reply_to: to, sender: PORTAL_DEST, sig: sig.clone(), body: move body })
+}
+
+priv fn FakePortal.signal(mut f: FakePortal, path: str, iface: str, member: str, move body: Vec<u8>) needs { std.sys.Net } {
+    f.send(BusMsg { kind: DBUS_SIGNAL, path: path.clone(), iface: iface.clone(), member: member.clone(), sender: PORTAL_DEST, body: move body })
+}
+
+/// Answers a portal request, which takes a reply with its path and then a signal from there.
+priv fn FakePortal.respond(mut f: FakePortal, to: u32, what: str, move body: Vec<u8>) needs { std.sys.Net, std.sys.Process } {
+    let path = "/org/freedesktop/portal/desktop/request/1_9/murmur_${what}_${std.sys.Process.pid()}_x"
+    let w = BusWriter.new()
+    w.put_str(path)
+    f.answer(to, "o", w.finish())
+    f.signal(path, PORTAL_REQ_IFACE, "Response", move body)
+}
+
+priv fn FakePortal.key(mut f: FakePortal, member: str, id: str) needs { std.sys.Net } {
+    f.signal(PORTAL_PATH, PORTAL_GS_IFACE, member, encode_activation_body(FAKE_SESSION, id, 100))
+}
+
+/// Signs in and gets as far as an open session. `registered` says whether this portal takes the name of an app. With `known`
+/// Murmur asks which keys the desktop knows, and hears of these.
+priv fn fake_portal(version: u32, registered: bool, known: Option<Vec<(str, str)>>) -> (FakePortal, Option<PortalShortcuts>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+    let f = FakePortal { peer: move peer, serial: 0 }
+    let _ = try std.sys.Net.send(f.peer, std.bytes.of_str("OK 0123456789abcdef\r\n"))
+    let name = BusWriter.new()
+    name.put_str(":1.9")
+    f.answer(1, "s", name.finish())
+    // 2 is Register, 3 to 5 are the matches, 6 asks for the version.
+    if registered { f.answer(2, "", []) } else { f.send(BusMsg { kind: DBUS_ERROR, reply_to: 2, error: "org.freedesktop.DBus.Error.UnknownMethod" }) }
+    f.answer(6, "v", encode_portal_version(version))
+    f.respond(7, "create", encode_create_resp(0, FAKE_SESSION))
+    if known is .Some(items) { f.respond(8, "list", encode_shortcuts_resp(0, items)) }
+    let bus = BusClient.open(move sock, std.sys.Clock.now() + 1000000000, "test portal")
+    let opened = if move bus is .Some(b) {
+        PortalShortcuts.open_on(move b, ShortcutKeys { dictate: "F9", paste: "SUPER + ALT + V" }, known.is_some())
+    } else { Option<PortalShortcuts>.None }
+    (move f, move opened)
+}
+
+test "portal shortcuts names the app, binds, and reports each press and release once" {
     provide { std.sys.Host } {
-        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
-        let sess = "/org/freedesktop/portal/desktop/session/1_9/murmur"
-        let pid = std.sys.Process.pid()
-        let req_create = "/org/freedesktop/portal/desktop/request/1_9/murmur_create_${pid}_1"
-        let req_list = "/org/freedesktop/portal/desktop/request/1_9/murmur_list_${pid}_3"
-        let req_bind = "/org/freedesktop/portal/desktop/request/1_9/murmur_bind_${pid}_4"
-
-        let _ = try std.sys.Net.send(peer, std.bytes.of_str("OK 0123456789abcdef\r\n"))
-        // 1: Hello -> :1.9
-        let w_hello = BusWriter.new()
-        w_hello.put_str(":1.9")
-        let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_RETURN, serial: 1, reply_to: 1, sender: DBUS_NAME, sig: "s", body: w_hello.finish() }.encode())
-        // 2,3,4: AddMatch calls; 5: Properties.Get(version) -> u 2
-        let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_RETURN, serial: 2, reply_to: 5, sender: "org.freedesktop.portal.Desktop", sig: "v", body: encode_portal_version(2) }.encode())
-        // 6: CreateSession -> handle + Request::Response
-        let w_rc = BusWriter.new()
-        w_rc.put_str(req_create)
-        let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_RETURN, serial: 3, reply_to: 6, sender: "org.freedesktop.portal.Desktop", sig: "o", body: w_rc.finish() }.encode())
-        let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 4, path: req_create, iface: "org.freedesktop.portal.Request", member: "Response", sender: "org.freedesktop.portal.Desktop", sig: "ua{sv}", body: encode_create_resp(0, sess) }.encode())
-        // 7: ListShortcuts -> handle + empty list so BindShortcuts runs
-        let w_rl = BusWriter.new()
-        w_rl.put_str(req_list)
-        let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_RETURN, serial: 5, reply_to: 7, sender: "org.freedesktop.portal.Desktop", sig: "o", body: w_rl.finish() }.encode())
-        let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 6, path: req_list, iface: "org.freedesktop.portal.Request", member: "Response", sender: "org.freedesktop.portal.Desktop", sig: "ua{sv}", body: encode_shortcuts_resp(0, []) }.encode())
-
-        let bus = BusClient.open(move sock, std.sys.Clock.now() + 1000000000, "test portal")
+        let (f, opened) = fake_portal(2, true, .None)?
         let ok = false
-        if move bus is .Some(b) {
-            let opened = PortalShortcuts.open_on(move b, ShortcutKeys { dictate: "F9", paste: "SUPER + ALT + V" })
-            if move opened is .Some(p) {
-                ok = true
-                assert p.can_configure()
-                assert p.display_shortcut() == "Configure shortcut"
-                // Async BindShortcuts reply + Response + Activated + Deactivated + ShortcutsChanged
-                let w_rb = BusWriter.new()
-                w_rb.put_str(req_bind)
-                let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_RETURN, serial: 7, reply_to: 8, sender: "org.freedesktop.portal.Desktop", sig: "o", body: w_rb.finish() }.encode())
-                let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 8, path: req_bind, iface: "org.freedesktop.portal.Request", member: "Response", sender: "org.freedesktop.portal.Desktop", sig: "ua{sv}", body: encode_shortcuts_resp(0, [("dictate", "F9"), ("paste-last", "Super+Alt+V")]) }.encode())
-                let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 9, path: "/org/freedesktop/portal/desktop", iface: "org.freedesktop.portal.GlobalShortcuts", member: "Activated", sender: "org.freedesktop.portal.Desktop", sig: "osta{sv}", body: encode_activation_body(sess, "dictate", 100) }.encode())
-                let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 10, path: "/org/freedesktop/portal/desktop", iface: "org.freedesktop.portal.GlobalShortcuts", member: "Deactivated", sender: "org.freedesktop.portal.Desktop", sig: "osta{sv}", body: encode_activation_body(sess, "dictate", 250) }.encode())
-                let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 11, path: "/org/freedesktop/portal/desktop", iface: "org.freedesktop.portal.GlobalShortcuts", member: "ShortcutsChanged", sender: "org.freedesktop.portal.Desktop", sig: "oa(sa{sv})", body: encode_shortcuts_changed_body(sess, [("dictate", "Super+M")]) }.encode())
+        if move opened is .Some(p) {
+            ok = true
+            assert !p.is_known()
+            assert p.hold_key() == ""
+            assert p.paste_key() == ""
+            f.respond(8, "bind", encode_shortcuts_resp(0, [("dictate", "Press F9"), ("paste-last", "Super+Alt+V")]))
+            // GNOME repeats a key that stays down.
+            for _ in 0..3 { f.key("Activated", "dictate") }
+            f.key("Deactivated", "dictate")
+            f.key("Activated", "paste-last")
+            f.key("Activated", "paste-last")
+            f.key("Deactivated", "paste-last")
+            f.key("Activated", "dictate")
+            f.key("Deactivated", "dictate")
+            assert p.pump() == [PortalEvent.TriggerChanged, PortalEvent.Pressed, PortalEvent.Released, PortalEvent.PasteLast, PortalEvent.Pressed, PortalEvent.Released]
+            assert p.hold_key() == "F9"
+            assert p.paste_key() == "Super+Alt+V"
 
-                let events = p.pump()
-                assert events == [PortalEvent.TriggerChanged, PortalEvent.Pressed, PortalEvent.Released, PortalEvent.TriggerChanged]
-                assert p.display_shortcut() == "Super+M"
-                assert p.display_paste() == "Configure shortcut"
-                assert p.configure()
+            f.signal(PORTAL_PATH, PORTAL_GS_IFACE, "ShortcutsChanged", encode_shortcuts_changed_body(FAKE_SESSION, [("dictate", "Super+M")]))
+            assert p.pump() == [PortalEvent.TriggerChanged]
+            assert p.hold_key() == "Super+M"
+            assert p.paste_key() == ""
+            assert p.configure()
 
-                // Closing the session from the desktop marks the portal closed.
-                let w_closed = BusWriter.new()
-                w_closed.put_str_dict([])
-                let _ = try std.sys.Net.send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 12, path: sess, iface: "org.freedesktop.portal.Session", member: "Closed", sender: "org.freedesktop.portal.Desktop", sig: "a{sv}", body: w_closed.finish() }.encode())
-                let _ = p.pump()
-                assert !p.is_open()
-                p.close()
-            }
+            // Closing the session from the desktop marks the portal closed.
+            let w = BusWriter.new()
+            w.put_str_dict([])
+            f.signal(FAKE_SESSION, PORTAL_SES_IFACE, "Closed", w.finish())
+            let _ = p.pump()
+            assert !p.is_open()
+            p.close()
         }
+        let FakePortal { peer, .. } = move f
         std.sys.Net.close(move peer) ?? ()
         assert ok
+    }
+}
+
+test "an older portal works without a name, and has no dialog to change a key" {
+    provide { std.sys.Host } {
+        let (f, opened) = fake_portal(1, false, .None)?
+        let ok = false
+        if move opened is .Some(p) {
+            ok = true
+            f.respond(8, "bind", encode_shortcuts_resp(0, [("dictate", "F9"), ("paste-last", "")]))
+            assert p.pump() == [PortalEvent.TriggerChanged]
+            assert p.is_known()
+            assert p.hold_key() == "F9"
+            assert p.paste_key() == ""
+            assert !p.configure()
+            p.close()
+        }
+        let FakePortal { peer, .. } = move f
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+test "no key is left when the user cancels, on Niri, where GNOME's portal fails, and where the portal refuses" {
+    provide { std.sys.Host } {
+        for case in ["cancelled", "failed", "refused"] {
+            let (f, opened) = fake_portal(2, true, .None)?
+            let ok = false
+            if move opened is .Some(p) {
+                ok = true
+                if case == "refused" {
+                    f.send(BusMsg { kind: DBUS_ERROR, reply_to: 8, error: "org.freedesktop.DBus.Error.AccessDenied" })
+                    assert p.pump() == [PortalEvent.NoKey]
+                } else {
+                    f.respond(8, "bind", encode_shortcuts_resp(if case == "failed" { 2 } else { 1 }, []))
+                    assert p.pump() == [PortalEvent.TriggerChanged, PortalEvent.NoKey]
+                }
+                assert !p.is_known()
+                assert p.hold_key() == ""
+                p.close()
+            }
+            let FakePortal { peer, .. } = move f
+            std.sys.Net.close(move peer) ?? ()
+            assert ok
+        }
+    }
+}
+
+test "keys that GNOME 48 has told stay after it calls the request failed" {
+    provide { std.sys.Host } {
+        let (f, opened) = fake_portal(1, true, .None)?
+        let ok = false
+        if move opened is .Some(p) {
+            ok = true
+            let keys: Vec<(str, str)> = [("dictate", "Press F9"), ("paste-last", "Press <Alt><Super>v")]
+            f.signal(PORTAL_PATH, PORTAL_GS_IFACE, "ShortcutsChanged", encode_shortcuts_changed_body(FAKE_SESSION, keys))
+            f.respond(8, "bind", encode_shortcuts_resp(2, keys))
+            assert p.pump() == [PortalEvent.TriggerChanged]
+            assert p.is_known()
+            assert p.hold_key() == "F9"
+            p.close()
+        }
+        let FakePortal { peer, .. } = move f
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+test "an old KDE is asked for its keys, and for new ones only when it has none" {
+    provide { std.sys.Host } {
+        for known in [true, false] {
+            let items: Vec<(str, str)> = if known { [("dictate", "F9"), ("paste-last", "Meta+Alt+V")] } else { [] }
+            let (f, opened) = fake_portal(1, true, .Some(move items))?
+            let ok = false
+            if move opened is .Some(p) {
+                ok = true
+                assert p.is_known() == known
+                assert p.hold_key() == (if known { "F9" } else { "" })
+                assert (bus_inbox(f.peer).filter { m => m.member == "BindShortcuts" }).is_empty() == known
+                p.close()
+            }
+            let FakePortal { peer, .. } = move f
+            std.sys.Net.close(move peer) ?? ()
+            assert ok
+        }
     }
 }

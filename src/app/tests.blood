@@ -564,6 +564,34 @@ test "late speech is told from key clicks and rumble" {
     assert !has_voice([], 0.003)
 }
 
+test "a quiet microphone still holds speech, and a quiet room does not" {
+    // A voice that says four syllables in a room at one twentieth of its level.
+    let speech = hiss(32000)
+    for i in 0..speech.len() {
+        let voice = if i % 6400 < 3200 || i < 6400 { 0.0 } else if i % 130 < 40 { 0.06 } else { -0.03 }
+        speech[i] = (speech[i].to_f64() * 0.01 + voice).to_f32()
+    }
+    let room = hiss(32000)
+    let hum: Vec<f32> = []
+    for i in 0..32000 { hum.push((std.f64.sin(i.to_f64() * 0.0471) * 0.1 + std.f64.sin(i.to_f64() * 0.0942) * 0.05).to_f32()) }
+    let loud = loudest(speech)
+    for level in [0.1f64, 0.0029, 0.001, 0.0005] {
+        assert holds_speech(turned_down(speech, level / loud))
+        if level >= SPEECH_PEAK { continue }
+        assert !holds_speech(turned_down(room, level / loudest(room)))
+        assert !holds_speech(turned_down(hum, level / loudest(hum)))
+    }
+    assert !holds_speech(turned_down(speech, 0.0001 / loud))
+    assert !holds_speech(Vec.filled<f32>(32000, 0.0f32))
+    assert !holds_speech([])
+}
+
+priv fn turned_down(pcm: [f32], gain: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in pcm { out.push((s.to_f64() * gain).to_f32()) }
+    out
+}
+
 test "first download fits available video memory" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
@@ -586,6 +614,40 @@ test "active window events name each window, and nothing else does" {
     let events = "windowtitlev2>>5634a1,activewindowv2>>no\nactivewindow>>code,notes\nactivewindowv2>>5634a1\nactivewindowv2>>\nactivewindowv2>>5634b2\n"
     assert active_windows(events) == ["5634a1", "", "5634b2"]
     assert active_windows("openwindow>>5634a1,1,code,notes\n").is_empty()
+}
+
+/// Whether a start gets the control socket, which it lets go of again.
+priv fn gets_socket(path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let claimed = try claim_socket(path)
+    match move claimed {
+        .Ok(.Some(fd)) => {
+            std.sys.Net.close(move fd) ?? ()
+            true
+        },
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+}
+
+test "of two Murmurs that start together only one gets the control socket" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "murmur-socket")?
+        let path = std.path.join(dir.path(), "murmur.sock")
+        let claimed = try claim_socket(path)
+        match move claimed {
+            .Ok(.Some(first)) => {
+                assert !gets_socket(path)
+                std.sys.Net.close(move first) ?? ()
+            },
+            .Ok(.None) => assert false,
+            .Err(_) => assert false,
+        }
+        // The file is still there, as after a crash.
+        assert std.sys.Fs.exists(path) ?? false
+        assert gets_socket(path)
+        assert !gets_socket(std.path.join(dir.path(), "missing/murmur.sock"))
+        dir.close()?
+    }
 }
 
 test "unbinding the dictation key leaves cancellation available" {

@@ -32,8 +32,8 @@ priv fn bus_send(peer: std.os.Fd, m: BusMsg) -> bool needs { std.sys.Net } {
     (try std.sys.Net.send(peer, m.encode())).is_ok()
 }
 
-/// Everything the tray has written, once the sign-in text is gone.
-priv fn bus_inbox(peer: std.os.Fd) -> Vec<BusMsg> needs { std.sys.Net } {
+/// Everything Murmur has written, once the sign-in text is gone.
+pub fn bus_inbox(peer: std.os.Fd) -> Vec<BusMsg> needs { std.sys.Net } {
     let raw = std.bytes.Bytes.new()
     while (try std.sys.Net.recv_upto(peer, mut raw, 65536)).ok() is .Some(n) && n > 0 {}
     let signed = std.bytes.of_str("BEGIN\r\n")
@@ -561,4 +561,12 @@ test "the real session bus signs the tray in and answers for reduced motion" {
         }
         assert healthy
     }
+}
+
+test "KWin's version is found in its support information" {
+    assert kwin_version("KWin Support Information:\n\nVersion\n=======\nKWin version: 6.8.4\nQt Version: 6.11.0\n") == .Some((6, 8))
+    assert kwin_version("KWin version: 6.10.90\n") == .Some((6, 10))
+    assert kwin_version("KWin version: 7\n").is_none()
+    assert kwin_version("Qt Version: 6.11.0\n").is_none()
+    assert kwin_version("").is_none()
 }
