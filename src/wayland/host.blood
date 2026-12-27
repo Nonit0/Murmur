@@ -212,6 +212,8 @@ pub linear struct Wayland {
     now: f64
     typist: Option<Typist>
     virtual_keyboard: u32
+    /// The time that goes with the keys Murmur types.
+    key_ms: u32
     shortcuts_ready: bool
     events: Vec<[i32; 5]>
     closed: bool
@@ -294,6 +296,7 @@ pub fn Wayland.connect_fd(move sock: std.os.Fd) -> Option<Wayland> needs { std.s
         repeat_delay: 400,
         now: now_ms(),
         typist: .None,
+        key_ms: 0,
         virtual_keyboard: 0,
         shortcuts_ready: false,
         events: [],
@@ -1080,18 +1083,22 @@ pub fn Wayland.type_step(mut w: Wayland) -> bool needs { std.sys.Clock, std.sys.
     let taken = std.mem.replace(mut w.typist, .None)
     let .Some(t) = move taken else { return false }
     // The protocol counts milliseconds in 32 bits and lets them wrap.
-    let ms = (std.sys.Clock.now() / 1000000 & 0xffffffff).to_u32()
+    w.key_ms = (std.sys.Clock.now() / 1000000 & 0xffffffff).to_u32()
     let going = true
     for _ in 0..TYPE_BURST {
         match t.step() {
             .Key { code, shift, turn } => {
                 if turn { w.hold_shift(shift) }
-                w.tap(ms, code)
+                w.tap(code)
                 continue
             },
             .Wait => (),
             .Keymap { map } => { going = w.send_keymap(map) },
-            .Paste => w.press_paste(ms),
+            .Paste => {
+                w.hold_shift(true)
+                w.tap(KEY_INSERT)
+                w.hold_shift(false)
+            },
             .Done => { going = false },
         }
         break
@@ -1126,21 +1133,21 @@ pub fn Wayland.type_stop(mut w: Wayland) needs { std.sys.Stdio, ClipOs, WayOs, s
     w.flush()
 }
 
+/// Presses Shift or lets it go. The key comes first, because COSMIC takes in a new keymap with a key and then forgets which
+/// modifiers it was told about. wlroots and Hyprland need to be told.
 priv fn Wayland.hold_shift(mut w: Wayland, down: bool) {
+    w.send_key(KEY_LEFT_SHIFT, if down { 1 } else { 0 })
     w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_MODIFIERS, [if down { SHIFT_MASK } else { 0 }, 0, 0, 0])
 }
 
-priv fn Wayland.press_paste(mut w: Wayland, ms: u32) {
-    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, KEY_LEFT_SHIFT, 1])
-    w.hold_shift(true)
-    w.tap(ms, KEY_INSERT)
-    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, KEY_LEFT_SHIFT, 0])
-    w.hold_shift(false)
+priv fn Wayland.tap(mut w: Wayland, code: u32) {
+    w.send_key(code, 1)
+    w.send_key(code, 0)
 }
 
-priv fn Wayland.tap(mut w: Wayland, ms: u32, code: u32) {
-    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, code, 1])
-    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [ms, code, 0])
+/// Presses a key when `state` is 1, and lets it go when it is 0.
+priv fn Wayland.send_key(mut w: Wayland, code: u32, state: u32) {
+    w.request(w.virtual_keyboard, VIRTUAL_KEYBOARD_KEY, [w.key_ms, code, state])
 }
 
 /// Hands the compositor a keymap for the virtual keyboard. The size counts a closing zero byte.

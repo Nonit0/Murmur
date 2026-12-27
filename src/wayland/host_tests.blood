@@ -503,6 +503,26 @@ test "typing waits for the keymap, then sends keys in bursts" {
     }
 }
 
+test "a capital letter presses the Shift key itself, before anything says that Shift is down" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
+        let .Some(s) = Stage.open()? else { return }
+        assert s.w.type_start(['A', 'b'])
+        while s.w.type_step() {}
+        s.watch()
+        let keyboard = made_by(s.seen, s.id_of("zwp_virtual_keyboard_manager_v1"), 0, 1)
+        let sent: Vec<(u32, u32, u32)> = []
+        for q in s.seen {
+            if q.id != keyboard { continue }
+            // Keys carry the time first, and modifiers do not.
+            if q.opcode == 1 { sent.push((1, wl_u32(q.data, 4), wl_u32(q.data, 8))) }
+            if q.opcode == 2 { sent.push((2, wl_u32(q.data, 0), 0)) }
+        }
+        // Left Shift is key 42, A is 30, and B is 48.
+        assert sent == [(1, 42, 1), (2, 1, 0), (1, 30, 1), (1, 30, 0), (1, 42, 0), (2, 0, 0), (1, 48, 1), (1, 48, 0)]
+        s.close()
+    }
+}
+
 test "a socket that fills up keeps every byte and descriptor in order" {
     provide { std.sys.Host, std.tasks.PoolTasks, ClipOs, WayOs, std.Unsafe } {
         let .Some(s) = Stage.open()? else { return }
@@ -650,6 +670,12 @@ test "typing uses US keys and changes keymaps when the characters run out" {
     assert t.step() is .Key { code: 33, shift: false, turn: false }
     assert t.step() is .Key { code: 33, shift: true, turn: true }
     assert t.holds_shift()
+
+    // Without a modifier key, XWayland refuses the keymap and gives X11 apps a US layout.
+    for map in [t.keymap(), Typist.of_paste().keymap()] {
+        let source = std.text.from_utf8_slice(map) ?? ""
+        assert source.contains("<LFSH> = 50;") && source.contains("key <LFSH> { [ Shift_L ] };\nmodifier_map Shift { <LFSH> };")
+    }
 
     assert replay("Hello, World! naïve café") == ("Hello, World! naïve café", 1)
     let wide = ""
