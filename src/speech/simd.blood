@@ -2,6 +2,7 @@
 namespace murmur
 
 /// 2 to the power of each lane, built by placing the exponent bits.
+@inline(always)
 priv fn power_of_two(n: simd<i32, 8>) -> simd<f32, 8> {
     let raw: [u8; 32] = [0u8; 32]
     std.simd.i32x8.store((n + std.simd.i32x8.splat(127)) << std.simd.i32x8.splat(23), mut raw, 0)

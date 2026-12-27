@@ -18,14 +18,6 @@ pub const PK_NEAR: u64 = 128
 @derive(Copy, Eq)
 pub enum ParakeetActivation { None, Relu, Silu }
 
-/// 2 to the power of each lane, built by placing the exponent bits.
-@inline(always)
-priv fn pk_power_of_two(n: simd<i32, 8>) -> simd<f32, 8> {
-    let raw: [u8; 32] = [0u8; 32]
-    std.simd.i32x8.store((n + std.simd.i32x8.splat(127)) << std.simd.i32x8.splat(23), mut raw, 0)
-    std.simd.f32x8.load(raw, 0)
-}
-
 /// e to the power of each lane. Inputs clamp to [-87, 88].
 @inline
 pub fn pk_exp(x: simd<f32, 8>) -> simd<f32, 8> {
@@ -44,7 +36,7 @@ pub fn pk_exp(x: simd<f32, 8>) -> simd<f32, 8> {
     p = std.simd.f32x8.fma(p, r, half)
     p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
     p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
-    p * pk_power_of_two(n)
+    p * power_of_two(n)
 }
 
 @inline
