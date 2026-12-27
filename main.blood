@@ -116,18 +116,8 @@ priv fn drained(fd: std.os.Fd, mut into: std.bytes.Bytes) -> bool needs { Platfo
     (try std.sys.Net.recv_upto(fd, mut into, 65536)).ok() is .Some(n) && n > 0
 }
 
-/// Opens the control socket, runs the fetch worker and main loop, and removes the socket only after shutdown completes.
-priv fn serve(move a: App, watcher: std.sys.SignalWatcher) needs { Platform } fails { std.sys.IoError } {
-    let path = a.paths.socket()
-    std.sys.Fs.remove(path) ?? ()
-    let listened = try std.sys.Unix.listen(path, 8)
-    let control = match move listened {
-        .Ok(fd) => fd,
-        .Err(err) => {
-            a.finish()
-            fail err
-        },
-    }
+/// Runs the workers and the main loop.
+priv fn serve(move a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd) needs { Platform } fails { std.sys.IoError } {
     let hypr = hypr_stream(a.paths)
     a.find_focus()
     let served = scope {
@@ -151,8 +141,6 @@ priv fn serve(move a: App, watcher: std.sys.SignalWatcher) needs { Platform } fa
         result
     }
     if move hypr is .Some(fd) { std.sys.Net.close(move fd) ?? () }
-    std.sys.Net.close(move control) ?? ()
-    std.sys.Fs.remove(path) ?? ()
     served?
 }
 
@@ -338,12 +326,31 @@ priv fn run_loop(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     std.sys.Poll.close(mut p)?
 }
 
-/// Runs until told to quit. The watcher opens before any thread starts, because a signal that
-/// reaches a thread without it ends the process and leaves the shortcut behind in Hyprland.
+/// Runs until told to quit, and removes the control socket only after shutdown completes. The watcher opens before any
+/// thread starts, because a signal that reaches a thread without it ends the process and leaves the shortcut behind in
+/// Hyprland.
 priv fn background(move paths: Paths, show: bool) -> u8 needs { Platform } {
     try {
         let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
-        let code = daemon(move paths, watcher, show)
+        let path = paths.socket()
+        let claimed = try claim_socket(path)
+        let code = match move claimed {
+            .Ok(.Some(control)) => {
+                let code = daemon(move paths, watcher, control, show)
+                std.sys.Net.close(move control) ?? ()
+                std.sys.Fs.remove(path) ?? ()
+                code
+            },
+            .Ok(.None) => {
+                log("another Murmur is starting, so this one ends")
+                if show { let _ = send_command(paths, "show") }
+                0u8
+            },
+            .Err(err) => {
+                log("cannot open the control socket: ${err.kind.message()} ${err.path}")
+                1u8
+            },
+        }
         watcher.close()?
         code
     } catch {
@@ -354,7 +361,7 @@ priv fn background(move paths: Paths, show: bool) -> u8 needs { Platform } {
     }
 }
 
-priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher, show: bool) -> u8 needs { Platform } {
+priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher, control: std.os.Fd, show: bool) -> u8 needs { Platform } {
     let .Some(way) = Wayland.open() else { return 1u8 }
     let verbose = std.sys.Env.var("MURMUR_DEBUG").is_some()
     let probe_memory = !(std.sys.Fs.exists(paths.settings()) ?? true)
@@ -377,7 +384,7 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher, show: bool) ->
             log("no Hyprland or GlobalShortcuts portal here, bind a key to `murmur toggle`")
         }
         if show { a.show_window() }
-        let served = try serve(move a, watcher)
+        let served = try serve(move a, watcher, control)
         served?
         log("bye")
         0u8

@@ -588,6 +588,40 @@ test "active window events name each window, and nothing else does" {
     assert active_windows("openwindow>>5634a1,1,code,notes\n").is_empty()
 }
 
+/// Whether a start gets the control socket, which it lets go of again.
+priv fn gets_socket(path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let claimed = try claim_socket(path)
+    match move claimed {
+        .Ok(.Some(fd)) => {
+            std.sys.Net.close(move fd) ?? ()
+            true
+        },
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+}
+
+test "of two Murmurs that start together only one gets the control socket" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "murmur-socket")?
+        let path = std.path.join(dir.path(), "murmur.sock")
+        let claimed = try claim_socket(path)
+        match move claimed {
+            .Ok(.Some(first)) => {
+                assert !gets_socket(path)
+                std.sys.Net.close(move first) ?? ()
+            },
+            .Ok(.None) => assert false,
+            .Err(_) => assert false,
+        }
+        // The file is still there, as after a crash.
+        assert std.sys.Fs.exists(path) ?? false
+        assert gets_socket(path)
+        assert !gets_socket(std.path.join(dir.path(), "missing/murmur.sock"))
+        dir.close()?
+    }
+}
+
 test "unbinding the dictation key leaves cancellation available" {
     assert !release_hold_lua().contains("murmur_escape")
     assert unbind_lua().contains("murmur_escape")
