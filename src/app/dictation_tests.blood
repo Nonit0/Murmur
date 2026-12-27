@@ -300,7 +300,7 @@ priv fn early_story(root: str) needs { DictationTest } fails { std.sys.IoError }
     r.close()
 }
 
-/// A microphone with little gain, and a last word that is much softer than the rest.
+/// A microphone with little gain, a last word that is much softer than the rest, and a rumble that is louder than that word.
 priv fn soft_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false
@@ -311,12 +311,12 @@ priv fn soft_story(root: str) needs { DictationTest } fails { std.sys.IoError } 
     let speech = square_wave(4800, 0.00005)
     speech.append_move(square_wave(8160, 0.008))
     speech.append_move(square_wave(3840, 0.00005))
-    r.listen_for(1200.0, move speech)
+    r.listen_for(1200.0, rumbling(0, move speech))
     assert r.sent() == [17600]
     r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "that was from" })
 
     // The soft word drops that text. The key comes up in the middle of it, and the rest still counts.
-    r.listen_for(1500.0, square_wave(2400, 0.0012))
+    r.listen_for(1500.0, rumbling(16800, square_wave(2400, 0.0012)))
     assert r.a.early is .Waiting
     r.a.accept()
     let up = r.a.ended
@@ -337,16 +337,23 @@ priv fn soft_story(root: str) needs { DictationTest } fails { std.sys.IoError } 
     let done = square_wave(4800, 0.00005)
     done.append_move(square_wave(8160, 0.008))
     done.append_move(square_wave(4800, 0.00005))
-    r.listen_for(1200.0, move done)
+    r.listen_for(1200.0, rumbling(0, move done))
     r.a.accept()
     assert tail_remaining_ms(r.a.ended, r.a.tail_speech, 60.0, r.a.ended) == 60.0
     r.a.cancel()
     r.close()
 }
 
-/// Hands `samples` to a dictation whose key is up.
+/// Adds a tone of 25 Hz. `from` keeps it smooth from one piece of audio to the next.
+priv fn rumbling(from: u64, move pcm: Vec<f32>) -> Vec<f32> {
+    for i in 0..pcm.len() { pcm[i] = pcm[i] + (std.f64.sin((from + i).to_f64() * 0.01) * 0.002).to_f32() }
+    pcm
+}
+
+/// Hands `samples` to a dictation whose key is up, on top of the rumble.
 priv fn Rig.hear_at(mut r: Rig, now: f64, move samples: Vec<f32>) needs { DictationTest } {
-    std.sync.Shared.with_mutex(r.a.mic.heard) { mut h => h.samples.append_move(samples) }
+    let heard = rumbling(r.a.pcm.len(), move samples)
+    std.sync.Shared.with_mutex(r.a.mic.heard) { mut h => h.samples.append_move(heard) }
     r.a.tick(now, 16.0)
 }
 

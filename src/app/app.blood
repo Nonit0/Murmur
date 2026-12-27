@@ -33,6 +33,8 @@ priv const ROOM_PEAK: f64 = 0.012
 priv const VOICE_PEAK: f64 = 0.1
 /// The 30 ms over which loudness is measured.
 priv const LEVEL_STEP: u64 = 480
+/// How closely the rumble filter follows the sound with each sample. This takes away what lies below 100 Hz.
+priv const RUMBLE: f32 = 0.0385
 /// The 90 ms of quiet that end the last word after release.
 priv const WORD_GAP: u64 = 1440
 /// The 240 ms of quiet that start speculative transcription during listening.
@@ -868,7 +870,9 @@ pub fn App.accept(mut a: App) needs { Platform } {
     a.tail_speech = now - TAIL_TALKING_MS
     a.note_voice(now)
     debug("key up after ${std.f64.round(now - a.tail_speech)} ms of quiet, voice ${in_db(a.speech_peak)}, room ${in_db(a.room_floor)}, limit ${in_db(a.room)}")
-    a.keep_or_drop_early()
+    // The limit is a new one, so everything since that start counts again.
+    a.early_checked = 0
+    a.drop_old_early()
     a.start_early()
     a.ending_tail = tail_wait_ms(TailHint {
         mic_latency: a.mic.latency_ms(),
@@ -897,18 +901,24 @@ priv fn App.note_voice(mut a: App, now: f64) {
     if since_voice(a.pcm[a.pcm.len() - back..], clear) is .Some(quiet) { a.tail_speech = now - quiet.to_f64() / 16.0 }
 }
 
-/// Drops an in-flight or finished pause-ahead run if speech arrived after it started.
-priv fn App.keep_or_drop_early(mut a: App) {
+/// Drops an early transcription when a voice came in after it started. The audio before `early_checked` held none.
+priv fn App.drop_old_early(mut a: App) -> bool needs { Platform } {
     let samples = match a.early {
         .Running { samples } | .Done { samples, .. } => samples,
-        .Waiting | .Failed => { return },
+        .Waiting | .Failed => { return false },
     }
-    if samples < a.pcm.len() && has_voice(a.pcm[samples..], a.room) {
-        if a.early is .Running { .. } { a.speech.cancel() }
-        a.job = next_job(a.job)
-        a.early = .Waiting
-        a.early_checked = 0
+    let from = std.num.max(samples, if a.early_checked > PITCH_SPAN { a.early_checked - PITCH_SPAN } else { 0 })
+    if a.pcm.len() < from + PITCH_SPAN { return false }
+    if !has_voice(a.pcm[from..], a.room) {
+        a.early_checked = a.pcm.len()
+        return false
     }
+    debug("a voice came in after the early transcription started, so its text is dropped")
+    if a.early is .Running { .. } { a.speech.cancel() }
+    a.job = next_job(a.job)
+    a.early = .Waiting
+    a.early_checked = 0
+    true
 }
 
 /// The second of two quick taps of the hold key keeps the microphone on until the next press. Any other tap is dropped.
@@ -1016,7 +1026,7 @@ pub fn tail_done(ended: f64, last_speech: f64, min_tail: f64, now: f64) -> bool 
 /// Updates incremental quiet/speech tracking from newly arrived 30 ms frames.
 priv fn App.track_loudness(mut a: App) {
     while a.level_at + LEVEL_STEP <= a.pcm.len() {
-        let rms = loudest(a.pcm[a.level_at..a.level_at + LEVEL_STEP])
+        let rms = loudest(without_rumble(a.pcm[a.level_at..a.level_at + LEVEL_STEP]))
         if rms > 0.0 { a.room_floor = std.f64.min(a.room_floor, rms) }
         a.speech_peak = std.f64.max(a.speech_peak, rms)
         if rms < voice_limit(a.room_floor, a.speech_peak) { a.quiet_samples += LEVEL_STEP } else { a.quiet_samples = 0 }
@@ -1027,27 +1037,8 @@ priv fn App.track_loudness(mut a: App) {
 /// Runs speculative pause-ahead transcription during listening and resets it if voice returns.
 priv fn App.step_pause_ahead(mut a: App, now: f64) needs { Platform } {
     a.track_loudness()
-    let active: Option<u64> = match a.early {
-        .Running { samples } | .Done { samples, .. } => .Some(samples),
-        .Waiting | .Failed => .None,
-    }
-    if active is .Some(samples) {
-        let from = std.num.max(samples, if a.early_checked > PITCH_SPAN { a.early_checked - PITCH_SPAN } else { 0 })
-        if a.pcm.len() >= from + PITCH_SPAN {
-            if has_voice(a.pcm[from..], a.room) {
-                debug("voice returned during listening, resetting pause-ahead")
-                if a.early is .Running { .. } { a.speech.cancel() }
-                a.job = next_job(a.job)
-                a.early = .Waiting
-                a.early_checked = 0
-                a.quiet_samples = 0
-            } else {
-                a.early_checked = a.pcm.len()
-            }
-        }
-    } else if a.early is .Failed && a.quiet_samples == 0 {
-        a.early = .Waiting
-    }
+    if a.drop_old_early() { a.quiet_samples = 0 }
+    if a.early is .Failed && a.quiet_samples == 0 { a.early = .Waiting }
     if !(a.early is .Waiting) || a.bg_job != 0 || !a.engine_warm || a.pcm.len() < PAUSE_MIN_SAMPLES || a.speech_peak < SPEECH_PEAK || a.quiet_samples < PAUSE_GAP { return }
     a.room = voice_limit(a.room_floor, a.speech_peak)
     let samples = a.pcm.len()
@@ -1075,7 +1066,7 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
             a.step_pause_ahead(now)
         } else if a.phase is .Ending {
             a.note_voice(now)
-            a.keep_or_drop_early()
+            a.drop_old_early()
             a.start_early()
         }
         let db = 10.0 * std.f64.log10(sum / n.to_f64() + 0.0000000001)
@@ -1100,6 +1091,19 @@ pub fn loudest(pcm: [f32]) -> f64 {
     std.f64.sqrt(best)
 }
 
+/// The sound without its lowest tones. Fans and steps are loud there and a voice is not, so they would pass for one.
+pub fn without_rumble(pcm: [f32]) -> Vec<f32> {
+    let out = pcm.to_vec()
+    for _ in 0..2 {
+        let low = if out.is_empty() { 0.0f32 } else { out[0] }
+        for i in 0..out.len() {
+            low += (out[i] - low) * RUMBLE
+            out[i] = out[i] - low
+        }
+    }
+    out
+}
+
 /// The level that tells a voice from the room. It is twice the quietest moment, within limits that follow the loudest one.
 pub fn voice_limit(quietest: f64, peak: f64) -> f64 {
     let gain = std.f64.min(1.0, peak / VOICE_PEAK)
@@ -1108,17 +1112,18 @@ pub fn voice_limit(quietest: f64, peak: f64) -> f64 {
 
 /// The voice limit for all of `pcm`.
 pub fn quiet_limit(pcm: [f32]) -> f64 {
+    let clean = without_rumble(pcm)
     let quietest = ROOM_PEAK
     let open = false
     let i: u64 = 0
-    while i + LEVEL_STEP <= pcm.len() {
-        let level = loudest(pcm[i..i + LEVEL_STEP])
+    while i + LEVEL_STEP <= clean.len() {
+        let level = loudest(clean[i..i + LEVEL_STEP])
         // A microphone that is still opening gives plain zeros.
         open = open || level > 0.0
         if open { quietest = std.f64.min(quietest, level) }
         i += LEVEL_STEP
     }
-    voice_limit(quietest, loudest(pcm))
+    voice_limit(quietest, loudest(clean))
 }
 
 /// Whether the audio repeats itself at the pitch of a voice. Clicks rarely do.
@@ -1146,7 +1151,7 @@ pub fn has_voice(late: [f32], room: f64) -> bool { since_voice(late, room).is_so
 pub fn since_voice(pcm: [f32], room: f64) -> Option<u64> {
     let end = pcm.len()
     while end >= PITCH_SPAN {
-        let span = pcm[end - PITCH_SPAN..end]
+        let span = without_rumble(pcm[end - PITCH_SPAN..end])
         if loudest(span) >= room && has_pitch(span) { return .Some(pcm.len() - end) }
         end -= LEVEL_STEP / 2
     }
@@ -1157,7 +1162,7 @@ pub fn since_voice(pcm: [f32], room: f64) -> Option<u64> {
 pub fn App.start_early(mut a: App) needs { Platform } {
     let samples = a.pcm.len()
     if a.bg_job != 0 || !(a.early is .Waiting) || samples < WORD_GAP { return }
-    if loudest(a.pcm[samples - WORD_GAP..]) >= a.room || loudest(a.pcm) < SPEECH_PEAK { return }
+    if loudest(without_rumble(a.pcm[samples - WORD_GAP..])) >= a.room || loudest(a.pcm) < SPEECH_PEAK { return }
     debug("transcribing ${(now_ms() - a.ended).to_i64()} ms after the key came up")
     a.early = if a.send_run() { .Running { samples } } else { .Failed }
 }

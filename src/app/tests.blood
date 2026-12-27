@@ -521,10 +521,13 @@ test "release tail waits for delayed speech and caps on noise" {
     // Quiet is twice the lowest level of the room, but never as loud as speech. For a quiet voice, everything shrinks alike.
     for (room, limit) in [(0.001f32, 0.003f64), (0.004f32, 0.008f64), (0.2f32, 0.012f64)] {
         let pcm: Vec<f32> = []
-        for i in 0..8160 { pcm.push(if i < 1920 { 0.0f32 } else if i < 4800 { room } else { 0.2f32 }) }
-        assert std.f64.abs(quiet_limit(pcm) - limit) < 0.0001
+        for i in 0..8160 {
+            let level = if i < 1920 { 0.0f32 } else if i < 4800 { room } else { 0.2f32 }
+            pcm.push(if i % 2 == 0 { level } else { -level })
+        }
+        assert std.f64.abs(quiet_limit(pcm) / limit - 1.0) < 0.05
         for i in 0..pcm.len() { pcm[i] = pcm[i] * 0.05f32 }
-        assert std.f64.abs(quiet_limit(pcm) - std.f64.clamp(room.to_f64() * 0.1, 0.0003, 0.0012)) < 0.00001
+        assert std.f64.abs(quiet_limit(pcm) / std.f64.clamp(room.to_f64() * 0.1, 0.0003, 0.0012) - 1.0) < 0.05
     }
 }
 
@@ -539,12 +542,19 @@ priv fn hiss(samples: u64) -> Vec<f32> {
     out
 }
 
-test "late speech is told from key clicks by its pitch" {
+test "late speech is told from key clicks and rumble" {
+    // A tone of 25 Hz, as loud as the voice. It repeats itself too.
+    let rumble: Vec<f32> = []
+    for i in 0..3520 { rumble.push((std.f64.sin(i.to_f64() * 0.01) * 0.05).to_f32()) }
+    assert loudest(rumble) > 0.03
+    assert !has_voice(rumble, 0.003)
     for period in [44u64, 80, 160, 220] {
         let voice: Vec<f32> = []
         for i in 0..3520 { voice.push(if i < 1920 || i >= 3200 { 0.0005f32 } else if i % period < period / 3 { 0.05f32 } else { -0.03f32 }) }
         assert has_voice(voice, 0.003)
         assert !has_voice(voice, 0.06)
+        for i in 0..voice.len() { voice[i] = voice[i] + rumble[i] }
+        assert has_voice(voice, 0.003)
     }
     // A click is a burst of noise that dies away.
     let click = hiss(3520)
