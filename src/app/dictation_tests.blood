@@ -300,6 +300,63 @@ priv fn early_story(root: str) needs { DictationTest } fails { std.sys.IoError }
     r.close()
 }
 
+/// A microphone with little gain, a last word that is much softer than the rest, and a rumble that is louder than that word.
+priv fn soft_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.engine_warm = true
+    r.a.opened = now_ms() - 1000.0
+    let speech = square_wave(4800, 0.00005)
+    speech.append_move(square_wave(8160, 0.008))
+    speech.append_move(square_wave(3840, 0.00005))
+    r.listen_for(1200.0, rumbling(0, move speech))
+    assert r.sent() == [17600]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "that was from" })
+
+    // The soft word drops that text. The key comes up in the middle of it, and the rest still counts.
+    r.listen_for(1500.0, rumbling(16800, square_wave(2400, 0.0012)))
+    assert r.a.early is .Waiting
+    r.a.accept()
+    let up = r.a.ended
+    r.hear_at(up + 90.0, square_wave(1440, 0.0012))
+    assert r.sent() == []
+    r.hear_at(up + 180.0, square_wave(1440, 0.00005))
+    assert r.sent() == [22080]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "that was from me" })
+    r.hear_at(up + 280.0, square_wave(1600, 0.00005))
+    assert r.a.phase is .Ending
+    r.hear_at(up + 400.0, square_wave(1920, 0.00005))
+    assert r.a.phase is .Typing
+    assert r.a.said == "That was from me"
+    assert r.sent() == []
+    r.a.cancel()
+
+    // A key that comes up well after the last word costs no extra wait.
+    let done = square_wave(4800, 0.00005)
+    done.append_move(square_wave(8160, 0.008))
+    done.append_move(square_wave(4800, 0.00005))
+    r.listen_for(1200.0, rumbling(0, move done))
+    r.a.accept()
+    assert tail_remaining_ms(r.a.ended, r.a.tail_speech, 60.0, r.a.ended) == 60.0
+    r.a.cancel()
+    r.close()
+}
+
+/// Adds a tone of 25 Hz. `from` keeps it smooth from one piece of audio to the next.
+priv fn rumbling(from: u64, move pcm: Vec<f32>) -> Vec<f32> {
+    for i in 0..pcm.len() { pcm[i] = pcm[i] + (std.f64.sin((from + i).to_f64() * 0.01) * 0.002).to_f32() }
+    pcm
+}
+
+/// Hands `samples` to a dictation whose key is up, on top of the rumble.
+priv fn Rig.hear_at(mut r: Rig, now: f64, move samples: Vec<f32>) needs { DictationTest } {
+    let heard = rumbling(r.a.pcm.len(), move samples)
+    std.sync.Shared.with_mutex(r.a.mic.heard) { mut h => h.samples.append_move(heard) }
+    r.a.tick(now, 16.0)
+}
+
 /// Hands `samples` to a dictation that began `ms` ago, and draws one frame of the recorder.
 priv fn Rig.listen_for(mut r: Rig, ms: f64, move samples: Vec<f32>) needs { DictationTest } {
     let now = now_ms()
@@ -761,6 +818,19 @@ test "transcription starts at key release and late speech restarts it" {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try early_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a soft last word at a quiet microphone is not lost" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try soft_story(dir.path())
                 dir.close()?
                 ran?
             }
