@@ -9,9 +9,17 @@ pub fn X11.read_keys(mut x: X11) needs { X11Os } {
     let reply = x.ask(XReq.of(x.exts.xkb.to_u8(), 8u8, [X_USER_KEYBOARD | (7u32 << 16), 0, 0, 0, 0, 0]))
     let .Some(got) = reply else { return }
     if XKeys.read(got) is .Some(keys) {
+        x.set_aside_lent(mut keys)
         x.keys = .Some(keys)
         x.find_shortcuts()
     }
+}
+
+/// Leaves the lent keys out of a keymap, because they are empty again before the next one is read. A key that lost our
+/// symbol to a new layout is no longer lent.
+priv fn X11.set_aside_lent(mut x: X11, mut keys: XKeys) {
+    x.lent.retain(|l| keys.sym_at(l.0) == lent_syms(l.1).0)
+    for (code, _) in x.lent { let _ = keys.map.keys.remove(code) }
 }
 
 priv fn X11.codes_of(x: X11, syms: [u32]) -> Vec<u32> { if x.keys is .Some(k) { k.codes_of(syms) } else { [] } }

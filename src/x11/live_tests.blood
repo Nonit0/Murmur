@@ -106,6 +106,25 @@ priv fn x_chars(text: str) -> Vec<u32> {
     out
 }
 
+/// `count` letters that a US layout has no key for.
+priv fn far_letters(first: u32, count: u32) -> str {
+    let out: Vec<u32> = []
+    for i in 0..count { out.push(first + i) }
+    chars_text(out)
+}
+
+/// A second text soon after the first needs more letters than there are keys left to lend.
+priv fn second_text_story() needs { X11Live } {
+    let opened = XPair.open()
+    let .Some(p) = move opened else { return }
+    for text in [far_letters(0x5d0, 20), far_letters(0x3041, 80), far_letters(0x5d0, 20)] {
+        assert p.x.type_start(x_chars(text))
+        assert p.typed() == text
+        let _ = x_wait(mut p.x, -1, 100.0)
+    }
+    p.close()
+}
+
 /// Any text reaches the focused app, and lent keys go back.
 priv fn text_story() needs { X11Live } {
     let opened = XPair.open()
@@ -277,6 +296,7 @@ priv fn X11.click(mut x: X11, px: i32, py: i32) needs { X11Live } {
 test "live x11: a private server runs the whole client" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         text_story()
+        second_text_story()
         keys_story()
         modifier_story()
         copy_story()

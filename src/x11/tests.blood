@@ -404,6 +404,31 @@ test "typing waits for held modifiers and lends keys once" {
     }
 }
 
+test "a keymap read while keys are lent does not count them as part of the layout" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        assert b.x.type_start(x_chars("Áé"))
+        b.answer_step(0, 0x500)
+        assert b.x.type_step_at(1000.0) && b.x.lent == [(201, 0xe1), (200, 0xe9)]
+        b.x.type_stop()
+        // Another layout took one of the two keys meanwhile.
+        let map = keymap_with([(201, 0, 0xe1, 0xc1), (200, 0, 0xf8, 0xd8)])
+        let seq = b.x.seq + 1
+        map[2] = (seq & 0xff).to_u8()
+        map[3] = (seq >> 8).to_u8()
+        std.sys.Net.send(b.peer, map) ?? ()
+        b.x.read_keys()
+        assert b.x.lent == [(201, 0xe1)]
+        let .Some(k) = b.x.keys else {
+            assert false
+            return
+        }
+        assert k.strokes(0).get_cloned(0xe1).is_none() && k.strokes(0).get_cloned(0xf8).is_some()
+        assert k.spares()[0] == 201 && !k.spares().contains(200)
+        b.close()
+    }
+}
+
 test "typing lets go of a modifier that Sticky Keys left on" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         let b = XBench.open()?
