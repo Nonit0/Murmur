@@ -3,7 +3,7 @@
 [![CI](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml)
 [![Blood Security](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml)
 [![Latest release](https://img.shields.io/github/v/release/mattmartinez/Murmur?style=flat-square&label=release&color=2da44e)](https://github.com/mattmartinez/Murmur/releases/latest)
-[![Blood 0.0.20](https://img.shields.io/badge/Blood-0.0.20-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.20)
+[![Blood 0.0.24](https://img.shields.io/badge/Blood-0.0.24-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
 [![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
 
 Murmur is background dictation for Linux desktops on Wayland or X11, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
@@ -19,11 +19,19 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 ## Requirements
 
 - Linux with PipeWire 1.0 or later
-- For the hold key, one of these:
-  - Hyprland
-  - A Wayland desktop with a portal that supports `org.freedesktop.portal.GlobalShortcuts`, as on KDE, GNOME, and Niri
-  - An X11 desktop, such as Cinnamon
+- One of the desktops below, on Wayland or X11
 - An NVIDIA driver and a GPU with compute capability 7.5 or newer for the fastest results. Murmur runs on the CPU without them.
+
+| Desktop | Dictation key | How the text gets into the app |
+|---|---|---|
+| Hyprland 0.57 | Hold Right Ctrl | Typed |
+| KDE Plasma 6.3 or newer | Hold F9 | Typed from Plasma 6.7 on, pasted before |
+| GNOME 48 or newer | Hold F9 | Typed through IBus |
+| Sway and Wayfire | Hold the key you bind | Typed |
+| Cinnamon and other X11 desktops | Hold Right Ctrl | Typed |
+| Niri, COSMIC, and labwc | Press the key you bind to start and again to finish | Typed |
+
+KDE and GNOME ask you to allow the keys when Murmur starts for the first time. [Desktops](docs/desktops.md) shows how to bind the keys on the others, and what is different on each desktop.
 
 ## Install on Omarchy or Arch Linux
 
@@ -38,7 +46,7 @@ On Omarchy, select Murmur.
 
 	omarchy default dictation murmur
 
-On other Arch desktops, start the service.
+On other Arch desktops, start the service. Sway, Wayfire, and labwc start Murmur from [their own config](docs/desktops.md) instead.
 
 	systemctl --user enable --now murmur.service
 
@@ -48,25 +56,32 @@ To remove Murmur from Omarchy and keep your models, settings, and history, run `
 
 ## Install on other distributions
 
-Download the archive from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest), extract it, and run `murmur`. It links only `libc.so.6`.
+Download the archive from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest) and install it for your user. It links only `libc.so.6` and needs glibc 2.36 or newer.
 
-To start it with Hyprland, add this line to `~/.config/hypr/hyprland.lua` with the full path to your copy.
+	tar -xzf murmur-v*-linux-x86_64.tar.gz
+	cd murmur-v*-linux-x86_64
+	sed -i "s|/usr/bin|$HOME/.local/bin|" murmur.service io.github.mattmartinez.Murmur.desktop
+	install -Dm755 -t ~/.local/bin murmur
+	install -Dm644 -t ~/.local/share/systemd/user murmur.service
+	install -Dm644 -t ~/.local/share/applications io.github.mattmartinez.Murmur.desktop
+	install -Dm644 -t ~/.local/share/icons/hicolor/scalable/apps murmur.svg
+	systemctl --user enable --now murmur.service
 
-	hl.on("hyprland.start", function() hl.exec_cmd("/path/to/murmur") end)
+KDE and GNOME give the keys only to an app with a desktop file, so do not skip it there. On Sway, Wayfire, and labwc, leave out the last command and start Murmur from [their own config](docs/desktops.md).
 
 On Cinnamon and other X11 desktops, add the full path to your copy under **Startup Applications**. Murmur uses X11 when `DISPLAY` is set and the session is not a Wayland one.
 
 ## Use
 
-1. Hold Right Ctrl and speak.
+1. Hold the dictation key and speak. It is Right Ctrl on Hyprland and X11, and F9 on KDE and GNOME.
 2. Release the key. Murmur types the text into the focused app.
    To talk without holding the key, tap it twice quickly, speak, and press it once to finish.
-3. Press Escape to cancel.
+3. To cancel, press Escape on Hyprland, X11, and GNOME. Elsewhere, click the X on the recorder.
 4. Press Super+Alt+V to type your last dictation again.
 
 The first run downloads a speech model. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
 
-A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap, and Escape cancels the recording. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
+A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
 
 Click the tray drop to open the window. Rest the pointer on a setting to see what it does. In Dictionary, pair what Murmur hears with what you want it to write.
 
@@ -77,16 +92,16 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 | ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, and recording bar](docs/settings.png) |
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
-- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it.
+- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once.
 - **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
-- **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU when the card is missing or too full.
-- **Show recording bar** hides the recorder when it is off. Escape still cancels.
+- **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
+- **Show recording bar** hides the recorder when it is off.
 
-If you switch windows on Hyprland or X11 after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation.
+If you switch windows on Hyprland or X11 after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation. On GNOME, copy it from History.
 
 If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
 
-Run `murmur status` to see the loaded model and device, and `murmur help` for every command. If your desktop has no global shortcuts, bind keys to `murmur toggle` and `murmur paste-last`.
+Run `murmur status` to see the loaded model and device, and `murmur help` for every command.
 
 ## Models
 
@@ -94,11 +109,13 @@ A new setup downloads Whisper large-v3 when an NVIDIA card has enough free memor
 
 | Model | Download | 6 second clip on an RTX 2080 Ti |
 |---|---|---|
-| Whisper large-v3 | 1.08 GB | 325 ms |
-| Parakeet | 669 MB | 55 ms |
-| Whisper small | 190 MB | 70 ms |
+| Whisper large-v3 | 1.08 GB | 130 ms |
+| Parakeet | 669 MB | 31 ms |
+| Whisper small | 190 MB | 37 ms |
 
-Murmur checks every download against a pinned SHA-256 hash. It frees the model after 10 idle minutes.
+Murmur checks every download against a pinned SHA-256 hash.
+
+The model stays on the card between dictations, so the next one starts at once. When another program needs that memory, the driver moves the model out of the way. After 10 idle minutes, Murmur frees the model if less than a quarter of the card is free, if the card can power down, as in most laptops, or if the model runs on the CPU.
 
 ## Files
 
@@ -115,19 +132,19 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 ## Limits
 
-- The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is.
+- The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is. GNOME allows no recorder, so Murmur writes a line at the text cursor there.
 - On X11, Murmur lends unused keys to characters your layout has no key for, such as "á" or "€", and clears them five seconds later. An app that reads the keyboard layout only at startup can miss those characters. Turn off **Preserve clipboard** to paste there instead.
 - On X11, text on the clipboard goes away when Murmur quits, and the scale follows `Xft.dpi` when Murmur starts.
 - The text fields in the Murmur window do not support input methods.
 - Model downloads use IPv4 only and ignore `HTTPS_PROXY`.
-- Murmur is tested on Hyprland 0.57. Protocol tests cover the desktop portal, but nobody has confirmed it on a real desktop.
+- I use Murmur on Hyprland 0.57. The other Wayland desktops are tested in virtual machines, with the versions listed in [Desktops](docs/desktops.md).
 - X11 is tested on private servers with Metacity and Muffin, and with PipeWire 1.0.5. On a real Cinnamon desktop, only the start, the tray, and the recorder have been checked.
 
 ## Build from source
 
 Murmur is pure Blood, from the PipeWire, Wayland, and X11 clients to speech recognition. On NVIDIA GPUs it generates its own kernels and loads them through the driver, so you do not need the CUDA toolkit.
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.20 and Clang 19 or newer.
+Install [Blood](https://github.com/anomalyco/blood) 0.0.24 and Clang 19 or newer.
 
 	export PATH="$HOME/.blood/bin:$PATH"
 	blood pkg fetch

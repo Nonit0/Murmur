@@ -22,16 +22,29 @@ priv fn pk_repeat(pcm: [f32], times: u64) -> Vec<f32> {
 
 /// Starts a run, asks it to stop after `delay` milliseconds, and returns how it ended.
 priv fn pk_interrupt(mut m: ParakeetModel, pcm: [f32], delay: i64) -> Result<str, str> needs { ParakeetHost, std.sys.Clock } {
-    let abort = std.sync.Atomic.new(false)
-    scope {
+    let abort = AbortFlag.new()
+    let ch = std.sync.Channel.new<AbortFlag>(1)
+    match ch.try_send(abort.share()) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => item.close(),
+    }
+    let rx = std.sync.Channel.with_receiver(ch) { r => r.share() }
+    let said = scope {
         let timer = fork {
             std.sys.Clock.sleep(std.time.millis(delay))
-            abort.store(true, .Release)
+            if (try rx.recv()) is .Ok(flag) {
+                flag.set(true)
+                flag.close()
+            }
         }
-        let said = m.transcribe(pcm, abort)
+        let res = m.transcribe(pcm, abort)
         std.tasks.Task.join_ok(move timer)
-        said
+        res
     }
+    std.sync.Receiver.release(move rx)
+    std.sync.Channel.close_drain(move ch) { move flag => flag.close() }
+    abort.close()
+    said
 }
 
 /// Why a model does not load, or an empty string when it does.
@@ -51,14 +64,18 @@ priv fn pk_check_backend(live: ParakeetLive, place: str, note: str) -> str needs
         .Ok(m) => {
             assert m.device_note() == note
             assert (m.device_index() >= 0) == (place == live.gpu)
-            let go = std.sync.Atomic.new(false)
+            let go = AbortFlag.new()
+            let stop = AbortFlag.new()
+            stop.set(true)
             let first = m.transcribe(live.pcm, go).unwrap_or("")
             assert first.contains(live.word)
             assert m.transcribe([], go) == .Ok("")
             assert m.transcribe(Vec.filled<f32>(16000, 0.0f32), go) == .Ok("")
-            assert m.transcribe(live.pcm, std.sync.Atomic.new(true)) == .Err("cancelled")
-            assert pk_interrupt(mut m, pk_repeat(live.pcm, 8), 100) == .Err("cancelled")
+            assert m.transcribe(live.pcm, stop) == .Err("cancelled")
+            assert pk_interrupt(mut m, pk_repeat(live.pcm, 32), 50) == .Err("cancelled")
             assert m.transcribe(live.pcm, go) == .Ok(first.clone())
+            go.close()
+            stop.close()
             m.close()
             first
         },
@@ -70,7 +87,7 @@ priv fn pk_check_backend(live: ParakeetLive, place: str, note: str) -> str needs
 }
 
 test "live parakeet hears the same words on the card and on the processor" {
-    provide { std.Unsafe } { provide { ParakeetCudaOs, std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.Unsafe } { provide { ParakeetCudaOs, CudaOs, std.sys.Host, std.tasks.PoolTasks } {
         for place in ["cpu", "auto"] { assert pk_load_complaint("/nonexistent/model.bin", place).starts_with("cannot open /nonexistent/model.bin") }
         let .Some(live) = pk_live() else { return }
         let heard = pk_check_backend(live, live.gpu, "")

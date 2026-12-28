@@ -43,6 +43,14 @@ priv const PARAM_BUFFERS: u32 = 5
 priv const PARAM_IO: u32 = 7
 priv const PARAM_ENUM_PORT_CONFIG: u32 = 10
 priv const PARAM_PORT_CONFIG: u32 = 11
+priv const PARAM_LATENCY: u32 = 15
+priv const LATENCY_DIRECTION: u32 = 1
+priv const LATENCY_MIN_QUANTUM: u32 = 2
+priv const LATENCY_MAX_QUANTUM: u32 = 3
+priv const LATENCY_MIN_RATE: u32 = 4
+priv const LATENCY_MAX_RATE: u32 = 5
+priv const LATENCY_MIN_NS: u32 = 6
+priv const LATENCY_MAX_NS: u32 = 7
 priv const OBJ_PROPS: u32 = 0x40002
 priv const OBJ_FORMAT: u32 = 0x40003
 priv const OBJ_BUFFERS: u32 = 0x40004
@@ -118,6 +126,7 @@ priv const POSITION_MIN_SIZE: u64 = 160
 priv const CLOCK_ID: u64 = 4
 priv const CLOCK_RATE_DENOM: u64 = 84
 priv const CLOCK_DURATION: u64 = 96
+priv const CLOCK_DELAY: u64 = 104
 priv const CLOCK_CYCLE: u64 = 148
 
 priv const PAGE: u64 = 4096
@@ -131,12 +140,47 @@ priv const T_AUDIO_SIGNAL: u64 = 3
 /// What the worker needs. It cannot read the environment, because that is not safe across threads.
 pub bundle AudioPlatform = { std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, ClipOs, WayOs, std.Unsafe }
 
+/// Upstream microphone latency reported by PipeWire through `SPA_PARAM_Latency`.
+@derive(Copy, Eq)
+pub struct PwLatency { pub quantum: f64, pub rate: i64, pub ns: i64 }
+
+priv fn pod_pick(pod: Pod, first: u32, second: u32) -> Option<Pod> {
+    if pod.prop(first) is .Some(v) { .Some(v) } else { pod.prop(second) }
+}
+
+/// Parses an upstream capture (`SPA_DIRECTION_OUTPUT = 1`) `SPA_PARAM_Latency` pod.
+pub fn parse_latency(pod: Pod) -> Option<PwLatency> {
+    if !(pod.prop(LATENCY_DIRECTION) is .Some(.Id(1))) { return .None }
+    let quantum: f64 = match pod_pick(pod, LATENCY_MAX_QUANTUM, LATENCY_MIN_QUANTUM) {
+        .Some(.Float(v)) => std.f64.max(0.0, v.to_f64()),
+        _ => 0.0,
+    }
+    let rate: i64 = match pod_pick(pod, LATENCY_MAX_RATE, LATENCY_MIN_RATE) {
+        .Some(.Int(v)) => std.num.max(0, v).to_i64(),
+        _ => 0,
+    }
+    let ns: i64 = match pod_pick(pod, LATENCY_MAX_NS, LATENCY_MIN_NS) {
+        .Some(.Long(v)) => std.num.max(0, v),
+        _ => 0,
+    }
+    .Some(PwLatency { quantum, rate, ns })
+}
+
+/// Converts upstream `SPA_PARAM_Latency` plus clock quantum and clock delay to milliseconds.
+pub fn latency_in_ms(lat: PwLatency, duration: u64, rate: u32, delay: i64) -> f64 {
+    let hz = std.num.max(rate, 1).to_f64()
+    let q_ms = duration.to_f64() * 1000.0 / hz
+    let d_ms = std.num.max(delay, 0).to_f64() * 1000.0 / hz
+    std.f64.max(0.0, lat.quantum * q_ms + lat.rate.to_f64() * 1000.0 / hz + lat.ns.to_f64() / 1000000.0 + d_ms)
+}
+
 /// What the app and the audio worker share.
 priv struct Heard {
     samples: Vec<f32>
     /// The capture that may add samples. 0 means none.
     live: u64
     failed: bool
+    latency_ms: Option<f64> = .None
 }
 
 /// One capture for the worker to run. It ends when the app closes the other end of `stop`.
@@ -160,7 +204,7 @@ pub linear struct AudioCapture {
 /// Opens nothing. The microphone stays closed until `start`.
 pub fn AudioCapture.new() -> AudioCapture {
     AudioCapture {
-        heard: std.sync.Shared.new_mutex(Heard { samples: [], live: 0, failed: false }),
+        heard: std.sync.Shared.new_mutex(Heard { samples: [], live: 0, failed: false, latency_ms: .None }),
         jobs: std.sync.Channel.new<AudioJob>(0),
         running: .None,
         captures: 0,
@@ -209,6 +253,7 @@ priv fn AudioCapture.hand_over(mut a: AudioCapture, move sock: std.os.Fd, move h
     std.sync.Shared.with_mutex(a.heard) { mut h =>
         h.samples.clear()
         h.failed = false
+        h.latency_ms = .None
         h.live = live
     }
     let source = effective_mic_source(preferred, std.sys.Env.var_non_empty("MURMUR_SOURCE") ?? "")
@@ -245,6 +290,11 @@ pub fn AudioCapture.take(mut a: AudioCapture, mut out: [f32]) -> i32 {
         h.samples.drop_front(n)
         n.to_i32()
     }
+}
+
+/// Upstream microphone latency in milliseconds when PipeWire reported it for this capture.
+pub fn AudioCapture.latency_ms(a: AudioCapture) -> Option<f64> {
+    std.sync.Shared.with_mutex(a.heard) { h => h.latency_ms }
 }
 
 /// True once after the microphone fails on its own.
@@ -317,6 +367,9 @@ pub fn PwMap.close(m: PwMap) needs { WayOs } { let _ = WayOs.munmap(m.base, m.le
 
 /// Aligned words load and store whole, but the compiler may reorder them. The fences around each cycle prevent that.
 pub fn PwMap.get(m: PwMap, off: u64) -> u32 needs { std.Unsafe } { word_at(m.at, off).read() }
+priv fn PwMap.get_i64(m: PwMap, off: u64) -> i64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i64>(m.at.raw() + off).read()
+}
 pub fn PwMap.put(m: PwMap, off: u64, v: u32) needs { std.Unsafe } { word_at(m.at, off).write(v) }
 priv fn PwMap.put_time(m: PwMap, off: u64, v: u64) needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<u64>(m.at.raw() + off).write(v)
@@ -415,6 +468,8 @@ pub linear struct PwSession {
     config_flip: i32
     format_flip: i32
     volume: PwVolume
+    latency: Option<PwLatency>
+    reported_latency: Option<f64>
     mixes: Vec<PwMix>
     resampler: Resampler
     mono: Vec<f32>
@@ -452,6 +507,8 @@ pub fn PwSession.new(move sock: std.os.Fd, live: u64, verbose: bool) -> PwSessio
         config_flip: 0,
         format_flip: 0,
         volume: PwVolume {},
+        latency: .None,
+        reported_latency: .None,
         mixes: [],
         resampler: Resampler.new(SPEECH_RATE),
         mono: [],
@@ -702,11 +759,12 @@ priv fn PwSession.tell_node(mut s: PwSession) needs { std.sys.Net } fails { PwFa
             .Int(1), .Int(0),
             .Long(5), .Long(flags),
             .Int(0),
-            .Int(4),
+            .Int(5),
             .Id(PARAM_ENUM_FORMAT), .Int(PARAM_READ),
             .Id(PARAM_PROPS), .Int(PARAM_READ | PARAM_WRITE | s.props_flip),
             .Id(PARAM_ENUM_PORT_CONFIG), .Int(PARAM_READ),
             .Id(PARAM_PORT_CONFIG), .Int(PARAM_READ | PARAM_WRITE | s.config_flip),
+            .Id(PARAM_LATENCY), .Int(PARAM_WRITE),
         ]),
     ])?
 }
@@ -747,11 +805,12 @@ priv fn PwSession.tell_port(mut s: PwSession) needs { std.sys.Net } fails { PwFa
     let .Struct(dict) = pod_dict(port_props) else { return }
     info.append_move(move dict)
     info.append_move([
-        .Int(4),
+        .Int(5),
         .Id(PARAM_ENUM_FORMAT), .Int(PARAM_READ | if s.raw_port { PARAM_CHANGED } else { 0 }),
         .Id(PARAM_IO), .Int(PARAM_READ),
         .Id(PARAM_FORMAT), .Int(format_flags),
         .Id(PARAM_BUFFERS), .Int(s.format_flip | if s.has_format { PARAM_READ } else { 0 }),
+        .Id(PARAM_LATENCY), .Int(PARAM_WRITE),
     ])
     args.push(.Struct(move info))
     s.port_shown = true
@@ -932,6 +991,14 @@ priv fn PwSession.set_param(mut s: PwSession, move args: PodArgs) needs { AudioP
         s.tell_node()?
         return
     }
+    if id == PARAM_LATENCY {
+        if parse_latency(value) is .Some(lat) {
+            s.latency = .Some(lat)
+            s.reported_latency = .None
+            s.trace("microphone latency: ${lat.quantum} quantum, ${lat.rate} samples, ${lat.ns / 1000000} ms")
+        }
+        return
+    }
     if id != PARAM_PORT_CONFIG { return }
     let mode = if value.prop(2) is .Some(.Id(m)) { m } else { PORT_CONFIG_NONE }
     if mode == PORT_CONFIG_NONE || mode > PORT_CONFIG_DSP { fail PwFail { why: "the session manager wants port mode $mode" } }
@@ -944,11 +1011,20 @@ priv fn PwSession.set_param(mut s: PwSession, move args: PodArgs) needs { AudioP
     s.tell_port()?
 }
 
-priv fn PwSession.set_port_param(mut s: PwSession, move args: PodArgs) needs { std.sys.Net } fails { PwFail } {
+priv fn PwSession.set_port_param(mut s: PwSession, move args: PodArgs) needs { AudioPlatform } fails { PwFail } {
     let _ = args.int()?
     let _ = args.int()?
     let id = args.id()?
     let _ = args.int()?
+    if id == PARAM_LATENCY {
+        let value = args.next()?
+        if parse_latency(value) is .Some(lat) {
+            s.latency = .Some(lat)
+            s.reported_latency = .None
+            s.trace("microphone latency: ${lat.quantum} quantum, ${lat.rate} samples, ${lat.ns / 1000000} ms")
+        }
+        return
+    }
     if id != PARAM_FORMAT || !s.port_shown { return }
     s.has_format = !(args.next()? is .None)
     s.format_flip ^= PARAM_CHANGED
@@ -1082,8 +1158,10 @@ pub fn PwSession.cycle(mut s: PwSession, heard: std.sync.Shared<std.sync.Mutex<H
     act.put(ACT_STATUS, ACT_AWAKE)
     act.put_time(ACT_AWAKE_TIME, std.sys.Clock.now())
     act.put(ACT_SYNC_BITS, act.get(ACT_SYNC_BITS) & (0xffffffffu32 ^ PENDING_SYNC))
-    s.mix_down(pos.get(CLOCK_CYCLE), if s.raw_port { MAX_BLOCK } else { pos.get(CLOCK_DURATION).to_u64() })
+    let duration = pos.get(CLOCK_DURATION).to_u64()
+    s.mix_down(pos.get(CLOCK_CYCLE), if s.raw_port { MAX_BLOCK } else { duration })
     let rate = if s.raw_port { SPEECH_RATE } else { pos.get(CLOCK_RATE_DENOM) }
+    let delay = pos.get_i64(CLOCK_DELAY)
     act.put(ACT_PROCESS_STATUS, NEED_DATA)
     s.finish_cycle()
     s.cycles += 1
@@ -1092,6 +1170,13 @@ pub fn PwSession.cycle(mut s: PwSession, heard: std.sync.Shared<std.sync.Mutex<H
     if s.sent == 0 || s.resampler.rate != rate {
         s.trace("microphone streams at $rate Hz in blocks of ${s.mono.len()}")
         s.resampler = Resampler.new(rate)
+    }
+    if s.latency is .Some(lat) && s.reported_latency.is_none() {
+        let ms = latency_in_ms(lat, if duration > 0 { duration } else { s.mono.len() }, rate, delay)
+        s.reported_latency = .Some(ms)
+        s.trace("microphone pipeline lag is ${std.f64.round(ms)} ms")
+        let live = s.live
+        std.sync.Shared.with_mutex(heard) { mut h => if h.live == live { h.latency_ms = .Some(ms) } }
     }
     s.deliver(heard)
 }

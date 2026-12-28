@@ -8,22 +8,69 @@ priv const TAP_MS: f64 = 300.0
 /// The longest gap between the two taps that keep the microphone on.
 priv const DOUBLE_TAP_MS: f64 = 300.0
 priv const TAIL_MS: f64 = 220.0
+priv const TAIL_MIN_MS: f64 = 45.0
+/// The quiet after the last word that lets the microphone close.
 priv const TAIL_QUIET_MS: f64 = 120.0
+/// The same for someone who is still talking when the key comes up, because another word may follow.
+priv const TAIL_TALKING_MS: f64 = 250.0
 priv const TAIL_MAX_MS: f64 = 450.0
-priv const TAIL_SPEECH_RMS: f64 = 0.012
-priv const DEAF_MS: f64 = 1500.0
+/// How long PipeWire may send nothing at all. A headset that is still opening does not count, because it sends plain zeros.
+priv const DEAF_MS: f64 = 5000.0
+/// Plain zeros for this long come from a muted microphone, not from one that is still opening.
+priv const MUTED_MS: f64 = 2500.0
+/// Most microphones open within this time, so the recorder does not mention it.
+priv const OPENING_MS: f64 = 150.0
 priv const NOTICE_MS: f64 = 2100.0
 priv const RETRY_NOTICE_MS: f64 = 6000.0
 priv const FOCUS_RETURN_MS: f64 = 300.0
+/// For desktops that leave the key to the user's own config.
+priv const BIND_TOGGLE: str = "Bind a key to murmur toggle"
 /// How long pasting waits for the shortcut keys to come up.
 priv const KEYS_UP_MS: f64 = 3000.0
+/// How long the user's clipboard stays away after a paste borrowed it, unless the app has read the text and then been quiet
+/// for a moment. Some apps read more than once.
+priv const LOAN_MS: f64 = 2000.0
+priv const LOAN_QUIET_MS: f64 = 200.0
+/// A recording whose loudest 30 ms reach this holds speech.
 priv const SPEECH_PEAK: f64 = 0.003
+/// Below that, which a quiet microphone never leaves, a voice has to be this many times as loud as the room.
+priv const VOICE_OVER_ROOM: f64 = 4.0
+/// Nothing under this is a voice.
+priv const FAINTEST: f64 = 0.0002
+/// Sound above this is a voice, even in a loud room.
+priv const ROOM_PEAK: f64 = 0.012
+/// The voice limit lies between the two levels above when the voice is at least this loud. For a quieter voice both shrink.
+priv const VOICE_PEAK: f64 = 0.1
+/// The 30 ms over which loudness is measured.
+priv const LEVEL_STEP: u64 = 480
+/// How closely the rumble filter follows the sound with each sample. This takes away what lies below 100 Hz.
+priv const RUMBLE: f32 = 0.0385
+/// The 90 ms of quiet that end the last word after release.
+priv const WORD_GAP: u64 = 1440
+/// The 240 ms of quiet that start speculative transcription during listening.
+priv const PAUSE_GAP: u64 = 3840
+/// Half a second of audio before starting pause-ahead transcription during listening.
+priv const PAUSE_MIN_SAMPLES: u64 = 8000
+/// The 60 ms in which a voice shows its pitch.
+priv const PITCH_SPAN: u64 = 960
+/// One pitch period, from 400 Hz down to 70 Hz.
+priv const PITCH_MIN: u64 = 40
+priv const PITCH_MAX: u64 = 228
+/// How well a voice matches itself one period later. The click of a released key stays under 0.5.
+priv const PITCH_MATCH: f64 = 0.6
+/// Whisper rejects clips under one second.
+priv const SHORTEST: u64 = RATE * 11 / 10
 priv const OPEN_MS: f64 = 350.0
 priv const CLOSE_MS: f64 = 200.0
 priv const BLOOM_MS: f64 = 600.0
 priv const COPIED_MS: f64 = 1350.0
 priv const FRAME_MS: f64 = 15.0
-priv const UNLOAD_MS: f64 = 600000.0
+/// How often the text at the cursor changes where that is the recorder.
+priv const LINE_MS: f64 = 100.0
+/// After this long without a dictation, the speech worker decides whether the model may stay.
+priv const REST_AFTER_MS: f64 = 600000.0
+/// How often it decides again.
+priv const REST_CHECK_MS: f64 = 60000.0
 priv const LONGEST_MS: f64 = 600000.0
 
 @derive(Copy, Eq)
@@ -41,6 +88,14 @@ pub enum Phase {
 @derive(Copy)
 priv enum Trigger { Hold, Command, Button }
 
+/// The transcription that starts before the late audio is in. It covers the first `samples` samples.
+priv enum Early {
+    Waiting,
+    Running { samples: u64 },
+    Done { samples: u64, text: str },
+    Failed,
+}
+
 pub linear struct App {
     pub paths: Paths
     pub settings: Settings
@@ -57,6 +112,8 @@ pub linear struct App {
     /// When the last tap of the hold key ended.
     tapped: f64
     began: f64
+    /// When the first sound came in, or zero while the microphone is still opening.
+    opened: f64
     ended: f64
     tail_speech: f64
     level: f64
@@ -65,7 +122,8 @@ pub linear struct App {
     /// The audio of the last failed dictation. It stays in memory until a dictation succeeds.
     failed: Vec<f32>
     job: i32
-    engine_used: f64
+    /// When to ask whether an unused model may stay loaded.
+    rest_at: f64
     engine_loaded: bool
     engine_warm: bool
     load_request: i32
@@ -80,22 +138,54 @@ pub linear struct App {
     tray: Option<Tray>
     portal: Option<PortalShortcuts>
     portal_reopened: bool
+    /// True once the user has clicked to get a key from the desktop.
+    asked_for_key: bool
+    /// Open only during a dictation or a message, and only where nothing else can type.
+    ibus: Option<Ibus>
+    ibus_opened: u64
     fetcher: Option<FetchQueue>
     fetch: Option<Fetch>
     fetch_seen: u64
     fetch_checking: bool
     said: str
+    /// Exact text currently queued into the virtual keyboard (includes trailing space and any carried prefix).
+    typing_text: str
+    /// Previous dictation job still running in the speech worker during a back-to-back dictation, or 0.
+    bg_job: i32
+    /// True when the current dictation finished ending while `bg_job` is still running.
+    waiting_bg: bool
+    /// True when focus moved away from the window that owned `bg_job` or `queued_text`.
+    bg_focus_changed: bool
+    /// Formatted transcripts (each ending in a space) from back-to-back dictations waiting to type.
+    queued_text: Vec<str>
     /// The window that had focus last, as Hyprland names it.
     active: str
     focus_changed: bool
+    early: Early
+    /// Audio below this level counts as quiet in the room of the current dictation.
+    room: f64
+    /// Incremental loudness tracking for pause-ahead during listening.
+    level_at: u64
+    quiet_samples: u64
+    speech_peak: f64
+    room_floor: f64
+    early_checked: u64
+    /// Minimum post-release wait for this dictation, derived from PipeWire microphone latency.
+    ending_tail: f64
     /// Focus moves before this time come from closing our own window.
     focus_settled: f64
     pasting: bool
+    /// When the user's clipboard comes back at the latest. Zero while it is not on loan.
+    loan_ends: f64
     /// Typing gives up at this time while keys stay down. Zero once typing has begun.
     keys_deadline: f64
+    /// True after the first Hyprland key-up check for the current typing attempt.
+    keys_checked: bool
 
     capsule: Capsule
     rec_open: bool
+    /// The recorder is a line of text at the cursor.
+    rec_line: bool
     rec_ready: bool
     rec_scale: f64
     rec_drawn: f64
@@ -167,6 +257,7 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         held: false,
         tapped: 0.0,
         began: 0.0,
+        opened: 0.0,
         ended: 0.0,
         tail_speech: 0.0,
         level: 0.0,
@@ -174,7 +265,7 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         chunk: Vec.filled<f32>(65536, 0.0),
         failed: [],
         job: 0,
-        engine_used: 0.0,
+        rest_at: 0.0,
         engine_loaded: false,
         engine_warm: false,
         load_request: 0,
@@ -182,25 +273,44 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         mics: list_audio_sources(),
         reload_pending: false,
         active_device: "",
-        clipboard: if way.on_x11() { .None } else { Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? "") },
+        clipboard: if way.has_data_control() { Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? "") } else { .None },
         way: move way,
         mic: AudioCapture.new(),
         speech: move speech,
         tray: .None,
         portal: .None,
         portal_reopened: false,
+        asked_for_key: false,
+        ibus: .None,
+        ibus_opened: 0,
         fetcher: .None,
         fetch: .None,
         fetch_seen: 0,
         fetch_checking: false,
         said: "",
+        typing_text: "",
+        bg_job: 0,
+        waiting_bg: false,
+        bg_focus_changed: false,
+        queued_text: [],
         active: "",
         focus_changed: false,
+        early: .Waiting,
+        room: ROOM_PEAK,
+        level_at: 0,
+        quiet_samples: 0,
+        speech_peak: 0.0,
+        room_floor: ROOM_PEAK,
+        early_checked: 0,
+        ending_tail: TAIL_MS,
         focus_settled: 0.0,
         pasting: false,
+        loan_ends: 0.0,
         keys_deadline: 0.0,
+        keys_checked: false,
         capsule: Capsule {},
         rec_open: false,
+        rec_line: false,
         rec_ready: false,
         rec_scale: 1.0,
         rec_drawn: 0.0,
@@ -246,7 +356,7 @@ pub fn App.drain_clipboard_writes(mut a: App) -> Vec<i32> needs { Platform } {
 }
 
 priv fn App.ensure_clipboard(mut a: App) needs { Platform } {
-    if a.clipboard.is_some() { return }
+    if a.clipboard.is_some() || !a.way.has_data_control() { return }
     let next = Clipboard.connect(a.paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? "")
     a.set_clipboard(move next)
 }
@@ -270,7 +380,7 @@ pub fn App.pump_clipboard(mut a: App) -> bool needs { Platform } {
 pub fn App.drop_clipboard(mut a: App) needs { Platform } { a.set_clipboard(.None) }
 
 pub fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
-    if a.way.on_x11() { return a.way.x11[0].write_text(text) }
+    if !a.way.has_data_control() { return a.way.clip_copy(text) }
     a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     if move taken is .Some(c) {
@@ -281,8 +391,36 @@ pub fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
     false
 }
 
+/// Puts `text` on the clipboard for a paste. The user's own content comes back afterward, unless they want the text there.
+priv fn App.lend_text(mut a: App, text: str) -> bool needs { Platform } {
+    if a.way.on_x11() { return a.copy_text(text) }
+    a.ensure_clipboard()
+    let taken = std.mem.replace(mut a.clipboard, .None)
+    let .Some(c) = move taken else { return false }
+    let keep = a.settings.preserve_clipboard
+    let ok = c.lend(text, keep)
+    a.set_clipboard(.Some(move c))
+    a.loan_ends = if keep { now_ms() + LOAN_MS } else { 0.0 }
+    ok
+}
+
+/// When the borrowed clipboard goes back.
+priv fn App.loan_due(a: App) -> f64 {
+    let read = if a.clipboard is .Some(c) { c.read_at().to_f64() / 1000000.0 } else { 0.0 }
+    if read > 0.0 { std.f64.min(a.loan_ends, read + LOAN_QUIET_MS) } else { a.loan_ends }
+}
+
+priv fn App.end_loan(mut a: App) needs { Platform } {
+    a.loan_ends = 0.0
+    let taken = std.mem.replace(mut a.clipboard, .None)
+    let .Some(c) = move taken else { return }
+    debug(if c.read_at() > 0 { "gave the clipboard back" } else { "gave the clipboard back, and no app had read the text" })
+    c.give_back()
+    a.set_clipboard(.Some(move c))
+}
+
 pub fn App.paste_text(mut a: App) -> str needs { Platform } {
-    if a.way.on_x11() { return a.way.x11[0].paste() }
+    if !a.way.has_data_control() { return a.way.clip_paste() }
     a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     if move taken is .Some(c) {
@@ -297,6 +435,14 @@ pub fn App.start_tray(mut a: App, argb: [u32], size: i32) -> bool needs { Platfo
     let started = Tray.start(argb, size)
     if move started is .Some(t) {
         a.set_still(t.reduced_motion())
+        if a.way.is_kwin() {
+            if t.kwin_version() is .Some((major, minor)) {
+                a.way.set_kwin_version(major, minor)
+                log("KWin $major.$minor")
+            } else {
+                log("KWin did not tell its version, so Murmur pastes")
+            }
+        }
         a.set_tray(.Some(move t))
         return true
     }
@@ -336,7 +482,9 @@ pub fn App.pump_tray(mut a: App) -> bool needs { Platform } {
 
 pub fn App.start_portal_shortcuts(mut a: App) -> bool needs { Platform } {
     if a.omarchy { return true }
-    let started = PortalShortcuts.start(ShortcutKeys { dictate: a.settings.shortcut.clone(), paste: a.settings.paste_shortcut.clone() })
+    // KDE before 6.4 opens its settings window whenever an app asks for keys, and those it knows work without asking.
+    let reuse = a.way.kwin_before(6, 4)
+    let started = PortalShortcuts.start(ShortcutKeys { dictate: a.settings.shortcut.clone(), paste: a.settings.paste_shortcut.clone() }, reuse)
     if move started is .Some(p) {
         a.replace_portal(.Some(move p))
         return true
@@ -373,12 +521,23 @@ pub fn App.drop_portal(mut a: App) needs { Platform } {
     a.portal_reopened = false
 }
 
-priv fn App.configure_portal_shortcuts(mut a: App) -> bool needs { Platform } {
+/// Lets the user change the keys where the desktop keeps them. A session may ask for keys once, so asking again takes a
+/// new one.
+priv fn App.change_portal_keys(mut a: App) needs { Platform } {
     let taken = std.mem.replace(mut a.portal, .None)
-    let .Some(p) = move taken else { return false }
-    let did = p.configure()
+    let .Some(p) = move taken else { return }
+    let known = p.is_known()
+    let opened = known && p.configure()
     a.put_portal(.Some(move p))
-    did
+    if !known {
+        a.asked_for_key = true
+        if !a.start_portal_shortcuts() {
+            a.drop_portal()
+            a.notice(BIND_TOGGLE)
+        }
+    } else if !opened {
+        a.notice("Change the key in your desktop's settings")
+    }
 }
 
 pub fn App.pump_portal(mut a: App) -> bool needs { Platform } {
@@ -397,9 +556,87 @@ pub fn App.pump_portal(mut a: App) -> bool needs { Platform } {
                 a.win_dirty = true
                 a.tell_tray()
             },
+            // Niri has GNOME's portal, which fails there without a word. The user would click and see nothing happen.
+            .NoKey => { if a.asked_for_key { a.notice(BIND_TOGGLE) } },
         }
     }
     open
+}
+
+priv fn App.set_ibus(mut a: App, move next: Option<Ibus>) needs { Platform } {
+    let old = std.mem.replace(mut a.ibus, move next)
+    let .Some(i) = move old else { return }
+    let began = now_ms()
+    i.close()
+    debug("gave the input method back in ${std.f64.round(now_ms() - began)} ms")
+}
+
+/// Becomes the input method where that is the only way to type. Returns false on any other desktop.
+priv fn App.open_ibus(mut a: App) -> bool needs { Platform } {
+    if a.ibus.is_some() { return true }
+    if !(a.way.type_way([]) is .None) { return false }
+    let began = now_ms()
+    let opened = Ibus.open()
+    if move opened is .Some(i) {
+        a.set_ibus(.Some(move i))
+        a.ibus_opened += 1
+        debug("became an input method in ${std.f64.round(now_ms() - began)} ms")
+        return true
+    }
+    log("cannot type here, because IBus does not run")
+    false
+}
+
+/// What the main loop watches: how often IBus was opened, its socket or -1, and whether that has more to send.
+pub fn App.ibus_poll(a: App) -> (u64, i32, bool) {
+    if a.ibus is .Some(i) { (a.ibus_opened, i.fd(), i.has_pending_writes()) } else { (a.ibus_opened, -1, false) }
+}
+
+pub fn App.pump_ibus(mut a: App) needs { Platform } {
+    let taken = std.mem.replace(mut a.ibus, .None)
+    let .Some(i) = move taken else { return }
+    let escaped = i.pump()
+    let open = i.is_open()
+    a.set_ibus(.Some(move i))
+    if !open {
+        a.set_ibus(.None)
+        if a.rec_line { a.close_capsule() }
+    }
+    if escaped { a.cancel() }
+}
+
+priv fn App.show_line(mut a: App, line: str) needs { Platform } {
+    let taken = std.mem.replace(mut a.ibus, .None)
+    let .Some(i) = move taken else { return }
+    i.show(line)
+    a.set_ibus(.Some(move i))
+}
+
+/// Begins to write `text` as an input method. Returns false when there is no text field to write in.
+priv fn App.write_text(mut a: App, text: str) -> bool needs { Platform } {
+    if !a.open_ibus() { return false }
+    let taken = std.mem.replace(mut a.ibus, .None)
+    let .Some(i) = move taken else { return false }
+    let ok = i.type_text(text)
+    a.set_ibus(.Some(move i))
+    ok
+}
+
+priv fn App.write_step(mut a: App) -> IbusTyping needs { Platform } {
+    let taken = std.mem.replace(mut a.ibus, .None)
+    let .Some(i) = move taken else { return .Done }
+    let state = i.type_step()
+    a.set_ibus(.Some(move i))
+    state
+}
+
+/// Stops writing and returns what the app does not have yet.
+priv fn App.write_cut(mut a: App) -> str needs { Platform } {
+    let taken = std.mem.replace(mut a.ibus, .None)
+    let .Some(i) = move taken else { return "" }
+    let left = i.type_cut()
+    a.set_ibus(.Some(move i))
+    left
 }
 
 pub fn App.set_fetcher(mut a: App, move queue: FetchQueue) {
@@ -432,13 +669,14 @@ pub fn App.finish(move a: App) needs { Platform } {
         if a.took_right_alt() { hypr_reload(dir) }
     }
     a.way.type_stop()
-    let App { way, mic, speech, clipboard, tray, portal, fetch, fetcher, .. } = move a
+    let App { way, mic, speech, clipboard, tray, portal, ibus, fetch, fetcher, .. } = move a
     speech.close()
     mic.close()
     way.close()
     if move clipboard is .Some(c) { c.close() }
     if move tray is .Some(t) { t.close() }
     if move portal is .Some(p) { p.close() }
+    if move ibus is .Some(i) { i.close() }
     if move fetch is .Some(f) { f.stop() }
     if move fetcher is .Some(q) { q.close() }
 }
@@ -472,9 +710,15 @@ pub fn App.bind(mut a: App) needs { Platform } {
 /// Captures waiting for the audio worker.
 pub fn App.mic_jobs(a: App) -> std.sync.Receiver<AudioJob> { a.mic.jobs() }
 
+/// Takes Escape to cancel a dictation, or gives it back.
 priv fn App.escape(mut a: App, on: bool) needs { Platform } {
     if a.way.on_x11() { a.way.x11[0].escape(on) }
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, escape_lua(on)) }
+    if on { let _ = a.open_ibus() }
+    let taken = std.mem.replace(mut a.ibus, .None)
+    let .Some(i) = move taken else { return }
+    i.take_escape(on)
+    a.set_ibus(.Some(move i))
 }
 
 pub fn App.set_still(mut a: App, still: bool) {
@@ -495,18 +739,30 @@ priv fn App.status(a: App) -> str needs { Platform } {
     }
 }
 
-priv fn App.shortcut_label(a: App) -> str {
-    if a.portal is .Some(p) { p.display_shortcut() } else { shortcut_name(a.settings.shortcut) }
+/// Whether Murmur chooses its own keys. Elsewhere the desktop or the user's own config does.
+priv fn App.binds_keys(a: App) -> bool { a.hypr.is_some() || a.way.on_x11() }
+
+/// The key that starts a dictation. Empty while no key does, because the desktop has bound none or has to bind it itself.
+priv fn App.hold_key(a: App) -> str {
+    if a.portal is .Some(p) { return p.hold_key() }
+    if a.binds_keys() { shortcut_name(a.settings.shortcut) } else { "" }
 }
 
-priv fn App.paste_label(a: App) -> str {
-    if a.portal is .Some(p) && !a.settings.paste_shortcut.is_empty() { p.display_paste() } else { shortcut_name(a.settings.paste_shortcut) }
+/// The key that pastes the last dictation, or empty like `hold_key`.
+priv fn App.paste_key(a: App) -> str {
+    if a.portal is .Some(p) { return p.paste_key() }
+    if a.binds_keys() { shortcut_name(a.settings.paste_shortcut) } else { "" }
+}
+
+priv fn App.hold_text(a: App) -> str {
+    let key = a.hold_key()
+    if key.is_empty() { "no key set" } else { "hold $key" }
 }
 
 /// The tray's hover text.
 pub fn App.tell_tray(mut a: App) needs { Platform } {
     let device = if a.active_device.is_empty() { "" } else { " · ${a.active_device}" }
-    let tip = "Murmur · ${a.status()}$device · hold ${a.shortcut_label()}"
+    let tip = "Murmur · ${a.status()}$device · ${a.hold_text()}"
     let taken = std.mem.replace(mut a.tray, .None)
     if move taken is .Some(t) {
         t.set_tip(tip)
@@ -586,7 +842,7 @@ pub fn App.load_engine(mut a: App) needs { Platform } {
     a.last_error = ""
     a.load_request = a.speech.load(path, m.engine, a.settings.gpu)
     a.engine_loaded = true
-    a.engine_used = now_ms()
+    a.rest_at = now_ms() + REST_AFTER_MS
 }
 
 priv fn App.report_error(mut a: App, text: str) needs { Platform } {
@@ -599,6 +855,11 @@ priv fn App.report_error(mut a: App, text: str) needs { Platform } {
 /// Why a dictation cannot begin now, or nothing when it can.
 priv fn App.blocker(mut a: App) -> Option<str> needs { Platform } {
     if !(a.phase is .Idle) { return .Some("busy") }
+    a.hardware_blocker()
+}
+
+/// Hardware and model readiness check shared by idle commands and back-to-back listening.
+priv fn App.hardware_blocker(mut a: App) -> Option<str> needs { Platform } {
     if a.gpus.is_empty() { return .Some("detecting hardware") }
     if a.need_model() { return .None }
     let text = if a.fetch.is_some() { "Getting the speech model, ${a.fetch_seen}%" } else { "The speech model is missing" }
@@ -615,21 +876,96 @@ priv fn App.start_capsule(mut a: App, trigger: Trigger, move capsule: Capsule) n
     }
 }
 
+priv fn App.carry_ending(mut a: App) needs { Platform } {
+    a.mic.stop()
+    let early = std.mem.replace(mut a.early, .Waiting)
+    let handled = match move early {
+        .Done { samples, text } => {
+            if !has_voice(a.pcm[samples..], a.room) {
+                a.store_background_text(text, a.focus_changed)
+                true
+            } else { false }
+        },
+        .Running { samples } => {
+            if !has_voice(a.pcm[samples..], a.room) {
+                a.bg_job = a.job
+                a.bg_focus_changed = a.focus_changed
+                true
+            } else { false }
+        },
+        _ => false,
+    }
+    if !handled && holds_speech(a.pcm) && a.send_run() {
+        a.bg_job = a.job
+        a.bg_focus_changed = a.focus_changed
+    }
+}
+
+priv fn App.carry_typing(mut a: App) needs { Platform } {
+    if a.keys_deadline > 0.0 {
+        a.way.type_stop()
+        a.keys_deadline = 0.0
+        a.keys_checked = false
+        if !a.typing_text.is_empty() { a.queued_text.push(a.typing_text.clone()) }
+    } else {
+        match a.way.type_cut() {
+            .Finished => (),
+            .UnsentPaste => if !a.typing_text.is_empty() { a.queued_text.push(a.typing_text.clone()) },
+            .Unsent { text } => if !text.is_empty() { a.queued_text.push(move text) },
+        }
+        let left = a.write_cut()
+        if !left.is_empty() { a.queued_text.push(move left) }
+    }
+    a.typing_text = ""
+}
+
+/// Preserves an in-flight ending, transcription, or typing run when a back-to-back dictation begins.
+pub fn App.carry_over(mut a: App) needs { Platform } {
+    match a.phase {
+        .Idle | .Listening => (),
+        .Ending => a.carry_ending(),
+        .Transcribing => if !a.waiting_bg {
+            a.bg_job = a.job
+            a.bg_focus_changed = a.focus_changed
+        },
+        .Typing => a.carry_typing(),
+    }
+    a.waiting_bg = false
+    a.focus_changed = false
+    a.pcm.clear()
+    a.reset_pause_ahead()
+}
+
+/// Formats and saves a completed background transcript so it types with the next dictation.
+priv fn App.store_background_text(mut a: App, raw_text: str, focus_lost: bool) needs { Platform } {
+    let text = finish_text(raw_text, a.settings.clean_up, a.settings.language, a.settings.words)
+    if text.is_empty() { return }
+    a.failed = []
+    if a.settings.keep_history { a.remember(text) }
+    a.said = text.clone()
+    if !focus_lost && !a.bg_focus_changed { a.queued_text.push("$text ") }
+}
+
 priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     if a.phase is .Listening { return "ok\n" }
-    if a.blocker() is .Some(why) { return "error: $why\n" }
+    if a.hardware_blocker() is .Some(why) { return "error: $why\n" }
+    let carrying = !(a.phase is .Idle)
     // Focus has to be back in the app that receives the text.
     if a.win_open && a.win_focused { a.hide_window() }
+    if carrying { a.carry_over() }
     if !a.mic.start(a.settings.mic) {
+        if carrying { a.settle() }
         a.report_error("No microphone")
         return "error: No microphone\n"
     }
-    debug("listening")
+    debug(if carrying { "listening (back-to-back)" } else { "listening" })
     a.phase = .Listening
     a.held = trigger is .Hold
     a.began = now_ms()
+    a.opened = 0.0
     a.level = 0.0
     a.pcm.clear()
+    a.reset_pause_ahead()
     a.start_capsule(trigger, Capsule { still: a.still })
     a.escape(true)
     a.load_engine()
@@ -665,6 +1001,7 @@ priv fn App.paste_last(mut a: App) -> str needs { Platform } {
     }
     debug("pasting the last dictation")
     a.said = move text
+    a.typing_text = "${a.said} "
     a.begin_without_mic()
     a.escape(true)
     a.type_said()
@@ -692,10 +1029,10 @@ priv fn App.fail_dictation(mut a: App, why: str) needs { Platform } {
     let audio = std.mem.replace(mut a.pcm, [])
     a.settle()
     a.report_error(why)
-    if loudest(audio) < SPEECH_PEAK { return }
+    if !holds_speech(audio) { return }
     a.failed = move audio
     log("kept ${a.failed.len() / RATE} s of audio for a retry")
-    a.capsule.notice = "$why. Click to retry"
+    a.capsule.notice = if a.rec_line { "$why. Run murmur retry" } else { "$why. Click to retry" }
     a.capsule.retry = true
     a.notice_until = now_ms() + RETRY_NOTICE_MS
 }
@@ -711,8 +1048,60 @@ pub fn App.accept(mut a: App) needs { Platform } {
     a.focus_changed = false
     a.phase = .Ending
     a.ended = now
-    a.tail_speech = 0.0
+    a.track_loudness()
+    a.room = voice_limit(a.room_floor, a.speech_peak)
+    a.tail_speech = now - TAIL_TALKING_MS
+    a.note_voice(now)
+    debug("key up after ${std.f64.round(now - a.tail_speech)} ms of quiet, voice ${in_db(a.speech_peak)}, room ${in_db(a.room_floor)}, limit ${in_db(a.room)}")
+    // The limit is a new one, so everything since that start counts again.
+    a.early_checked = 0
+    a.drop_old_early()
+    a.start_early()
+    a.ending_tail = tail_wait_ms(TailHint {
+        mic_latency: a.mic.latency_ms(),
+        slow_open: a.opened == 0.0 || a.opened - a.began >= OPENING_MS,
+        early_ready: a.early is .Done { .. },
+    })
     a.capsule.thinking = true
+}
+
+priv fn App.reset_pause_ahead(mut a: App) {
+    a.early = .Waiting
+    a.level_at = 0
+    a.quiet_samples = 0
+    a.speech_peak = 0.0
+    a.room_floor = ROOM_PEAK
+    a.early_checked = 0
+    a.ending_tail = TAIL_MS
+}
+
+priv fn in_db(level: f64) -> str { "${std.f64.round(20.0 * std.f64.log10(level + 0.0000001))} dB" }
+
+/// Remembers when the last clear voice came in. Breath and echo are too quiet to hold the text back.
+priv fn App.note_voice(mut a: App, now: f64) {
+    let clear = voice_limit(ROOM_PEAK, a.speech_peak)
+    let back = std.num.min(a.pcm.len(), (TAIL_TALKING_MS * 16.0).to_u64() + PITCH_SPAN)
+    if since_voice(a.pcm[a.pcm.len() - back..], clear) is .Some(quiet) { a.tail_speech = now - quiet.to_f64() / 16.0 }
+}
+
+/// Drops an early transcription when a voice came in after it started. The audio before `early_checked` held none.
+priv fn App.drop_old_early(mut a: App) -> bool needs { Platform } {
+    let samples = match a.early {
+        .Running { samples } | .Done { samples, .. } => samples,
+        .Waiting | .Failed => { return false },
+    }
+    let from = std.num.max(samples, if a.early_checked > PITCH_SPAN { a.early_checked - PITCH_SPAN } else { 0 })
+    if a.pcm.len() < from + PITCH_SPAN { return false }
+    if !has_voice(a.pcm[from..], a.room) {
+        a.early_checked = a.pcm.len()
+        return false
+    }
+    debug("a voice came in after the early transcription started, so its text is dropped")
+    if a.early is .Running { .. } { a.speech.cancel() }
+    a.job = next_job(a.job)
+    a.early = .Waiting
+    a.early_checked = 0
+    true
 }
 
 /// The second of two quick taps of the hold key keeps the microphone on until the next press. Any other tap is dropped.
@@ -724,7 +1113,33 @@ priv fn App.on_tap(mut a: App, now: f64) needs { Platform } {
     }
     debug("tap ignored")
     if a.held { a.tapped = now }
+    if a.resume_carried() { return }
     a.cancel()
+}
+
+/// Resumes a carried background dictation or queued transcript when a follow-up tap or silent clip ends.
+priv fn App.resume_carried(mut a: App) -> bool needs { Platform } {
+    if a.bg_job != 0 {
+        a.mic.stop()
+        a.pcm.clear()
+        a.reset_pause_ahead()
+        a.phase = .Transcribing
+        a.job = a.bg_job
+        a.bg_job = 0
+        a.waiting_bg = false
+        a.focus_changed = a.bg_focus_changed
+        a.capsule.thinking = true
+        return true
+    }
+    if !a.queued_text.is_empty() && !a.bg_focus_changed {
+        a.mic.stop()
+        a.pcm.clear()
+        a.reset_pause_ahead()
+        a.focus_changed = false
+        a.insert_transcript("")
+        return true
+    }
+    false
 }
 
 pub fn App.cancel(mut a: App) needs { Platform } {
@@ -733,9 +1148,19 @@ pub fn App.cancel(mut a: App) needs { Platform } {
     if a.phase is .Listening | .Ending { a.mic.stop() }
     a.speech.cancel()
     a.way.type_stop()
+    let _ = a.write_cut()
     a.job = next_job(a.job)
+    a.clear_carried()
     a.settle()
     a.leave_capsule()
+}
+
+priv fn App.clear_carried(mut a: App) {
+    a.bg_job = 0
+    a.waiting_bg = false
+    a.bg_focus_changed = false
+    a.queued_text.clear()
+    a.typing_text = ""
 }
 
 priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
@@ -744,20 +1169,66 @@ priv fn next_job(job: i32) -> i32 { if job >= 1000000 { 1 } else { job + 1 } }
 priv fn App.settle(mut a: App) needs { Platform } {
     a.phase = .Idle
     a.pcm = []
+    a.reset_pause_ahead()
     a.keys_deadline = 0.0
+    a.keys_checked = false
     a.escape(false)
     if a.reload_pending { a.reload_engine() }
-    a.engine_used = now_ms()
+    a.rest_at = now_ms() + REST_AFTER_MS
     a.win_dirty = true
     a.tell_tray()
 }
 
-/// Whether the post-release tail has waited long enough for delayed Bluetooth and PipeWire audio.
-pub fn tail_done(ended: f64, last_speech: f64, now: f64) -> bool {
-    let elapsed = now - ended
-    if elapsed >= TAIL_MAX_MS { return true }
-    if elapsed < TAIL_MS { return false }
-    last_speech <= ended || now - last_speech >= TAIL_QUIET_MS
+/// Inputs that determine how long `.Ending` waits for late microphone audio.
+@derive(Copy)
+pub struct TailHint {
+    pub mic_latency: Option<f64> = .None
+    pub slow_open: bool = false
+    pub early_ready: bool = false
+}
+
+/// Minimum post-release tail wait in milliseconds, derived from PipeWire's reported microphone latency.
+pub fn tail_wait_ms(hint: TailHint) -> f64 {
+    if hint.slow_open { return TAIL_MS }
+    let .Some(lat) = hint.mic_latency else { return TAIL_MS }
+    let margin = if hint.early_ready { 25.0 } else { 40.0 }
+    std.f64.clamp(lat + margin, TAIL_MIN_MS, TAIL_MS)
+}
+
+/// How many milliseconds remain before the post-release tail finishes, or zero when it is done.
+pub fn tail_remaining_ms(ended: f64, last_speech: f64, min_tail: f64, now: f64) -> f64 {
+    let quiet = if last_speech > ended { TAIL_TALKING_MS } else { TAIL_QUIET_MS }
+    let need = std.f64.max(ended + min_tail, last_speech + quiet)
+    std.f64.max(0.0, std.f64.min(ended + TAIL_MAX_MS, need) - now)
+}
+
+/// Whether the post-release tail has waited long enough for delayed microphone audio.
+pub fn tail_done(ended: f64, last_speech: f64, min_tail: f64, now: f64) -> bool {
+    tail_remaining_ms(ended, last_speech, min_tail, now) <= 0.0
+}
+
+/// Updates incremental quiet/speech tracking from newly arrived 30 ms frames.
+priv fn App.track_loudness(mut a: App) {
+    while a.level_at + LEVEL_STEP <= a.pcm.len() {
+        let rms = loudest(without_rumble(a.pcm[a.level_at..a.level_at + LEVEL_STEP]))
+        if rms > 0.0 { a.room_floor = std.f64.min(a.room_floor, rms) }
+        a.speech_peak = std.f64.max(a.speech_peak, rms)
+        if rms < voice_limit(a.room_floor, a.speech_peak) { a.quiet_samples += LEVEL_STEP } else { a.quiet_samples = 0 }
+        a.level_at += LEVEL_STEP
+    }
+}
+
+/// Runs speculative pause-ahead transcription during listening and resets it if voice returns.
+priv fn App.step_pause_ahead(mut a: App, now: f64) needs { Platform } {
+    a.track_loudness()
+    if a.drop_old_early() { a.quiet_samples = 0 }
+    if a.early is .Failed && a.quiet_samples == 0 { a.early = .Waiting }
+    if !(a.early is .Waiting) || a.bg_job != 0 || !a.engine_warm || a.pcm.len() < PAUSE_MIN_SAMPLES || a.speech_peak < SPEECH_PEAK || a.quiet_samples < PAUSE_GAP { return }
+    a.room = voice_limit(a.room_floor, a.speech_peak)
+    let samples = a.pcm.len()
+    a.early_checked = samples
+    debug("transcribing ahead at a pause ${(now - a.began).to_i64()} ms into listening")
+    a.early = if a.send_run() { .Running { samples } } else { .Failed }
 }
 
 /// Takes new samples and measures how loud they are.
@@ -770,8 +1241,18 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
             sum += s.to_f64() * s.to_f64()
             a.pcm.push(s)
         }
-        let rms = std.f64.sqrt(sum / n.to_f64())
-        if a.phase is .Ending && rms >= TAIL_SPEECH_RMS { a.tail_speech = now }
+        // A headset that is still opening gives plain zeros.
+        if a.opened == 0.0 && (sum > 0.0 || now - a.began >= MUTED_MS) {
+            debug("microphone opened after ${(now - a.began).to_i64()} ms")
+            a.opened = now
+        }
+        if a.phase is .Listening {
+            a.step_pause_ahead(now)
+        } else if a.phase is .Ending {
+            a.note_voice(now)
+            a.drop_old_early()
+            a.start_early()
+        }
         let db = 10.0 * std.f64.log10(sum / n.to_f64() + 0.0000000001)
         // -52 dB is a quiet room and -20 dB is close speech.
         let goal = clamp01((db + 52.0) / 32.0)
@@ -783,43 +1264,213 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
 
 /// The loudest 30 ms, which tells speech from an empty room.
 pub fn loudest(pcm: [f32]) -> f64 {
-    let step: u64 = 480
     let best = 0.0
     let i: u64 = 0
-    while i + step <= pcm.len() {
+    while i + LEVEL_STEP <= pcm.len() {
         let sum = 0.0
-        for j in i..i + step { sum += pcm[j].to_f64() * pcm[j].to_f64() }
-        best = std.f64.max(best, sum / step.to_f64())
-        i += step
+        for j in i..i + LEVEL_STEP { sum += pcm[j].to_f64() * pcm[j].to_f64() }
+        best = std.f64.max(best, sum / LEVEL_STEP.to_f64())
+        i += LEVEL_STEP
     }
     std.f64.sqrt(best)
 }
 
+/// The sound without its lowest tones. Fans and steps are loud there and a voice is not, so they would pass for one.
+pub fn without_rumble(pcm: [f32]) -> Vec<f32> {
+    let out = pcm.to_vec()
+    for _ in 0..2 {
+        let low = if out.is_empty() { 0.0f32 } else { out[0] }
+        for i in 0..out.len() {
+            low += (out[i] - low) * RUMBLE
+            out[i] = out[i] - low
+        }
+    }
+    out
+}
+
+/// The level that tells a voice from the room. It is twice the quietest moment, within limits that follow the loudest one.
+pub fn voice_limit(quietest: f64, peak: f64) -> f64 {
+    let gain = std.f64.min(1.0, peak / VOICE_PEAK)
+    std.f64.clamp(quietest * 2.0, SPEECH_PEAK * gain, ROOM_PEAK * gain)
+}
+
+/// The voice limit for all of `pcm`.
+pub fn quiet_limit(pcm: [f32]) -> f64 {
+    let clean = without_rumble(pcm)
+    voice_limit(quietest(clean), loudest(clean))
+}
+
+/// The quietest 30 ms, which is the room without a voice.
+priv fn quietest(clean: [f32]) -> f64 {
+    let least = ROOM_PEAK
+    let open = false
+    let i: u64 = 0
+    while i + LEVEL_STEP <= clean.len() {
+        let level = loudest(clean[i..i + LEVEL_STEP])
+        // A microphone that is still opening gives plain zeros.
+        open = open || level > 0.0
+        if open { least = std.f64.min(least, level) }
+        i += LEVEL_STEP
+    }
+    least
+}
+
+/// Whether a recording holds speech, also from a quiet microphone.
+pub fn holds_speech(pcm: [f32]) -> bool {
+    let peak = loudest(pcm)
+    if peak >= SPEECH_PEAK { return true }
+    peak >= FAINTEST && has_voice(pcm, std.f64.max(quietest(without_rumble(pcm)) * VOICE_OVER_ROOM, FAINTEST))
+}
+
+/// Whether the audio repeats itself at the pitch of a voice. Clicks rarely do.
+priv fn has_pitch(span: [f32]) -> bool {
+    let n = PITCH_SPAN - PITCH_MAX
+    let own = 0.0
+    for i in 0..n { own += span[i].to_f64() * span[i].to_f64() }
+    for lag in PITCH_MIN..PITCH_MAX {
+        let both = 0.0
+        let other = 0.0
+        for i in 0..n {
+            let later = span[i + lag].to_f64()
+            both += span[i].to_f64() * later
+            other += later * later
+        }
+        if both > PITCH_MATCH * std.f64.sqrt(own * other) { return true }
+    }
+    false
+}
+
+/// Whether audio that came in late holds a voice louder than `room`.
+pub fn has_voice(late: [f32], room: f64) -> bool { since_voice(late, room).is_some() }
+
+/// How many samples follow the last voice louder than `room`.
+pub fn since_voice(pcm: [f32], room: f64) -> Option<u64> {
+    let end = pcm.len()
+    while end >= PITCH_SPAN {
+        let span = without_rumble(pcm[end - PITCH_SPAN..end])
+        if loudest(span) >= room && has_pitch(span) { return .Some(pcm.len() - end) }
+        end -= LEVEL_STEP / 2
+    }
+    .None
+}
+
+/// Transcribes what is there once the last word is over, while late audio may still arrive.
+pub fn App.start_early(mut a: App) needs { Platform } {
+    let samples = a.pcm.len()
+    if a.bg_job != 0 || !(a.early is .Waiting) || samples < WORD_GAP { return }
+    if loudest(without_rumble(a.pcm[samples - WORD_GAP..])) >= a.room || !holds_speech(a.pcm) { return }
+    debug("transcribing ${(now_ms() - a.ended).to_i64()} ms after the key came up")
+    a.early = if a.send_run() { .Running { samples } } else { .Failed }
+}
+
+/// Ends the dictation with the early transcription. Returns false when it failed or misses a late word.
+priv fn App.take_early(mut a: App) -> bool needs { Platform } {
+    let early = std.mem.replace(mut a.early, .Waiting)
+    let (samples, text) = match move early {
+        .Waiting | .Failed => { return false },
+        .Running { samples } => (samples, Option<str>.None),
+        .Done { samples, text } => (samples, Option<str>.Some(text)),
+    }
+    if has_voice(a.pcm[samples..], a.room) {
+        debug("a word came in after the key came up, so transcribing again")
+        return false
+    }
+    a.phase = .Transcribing
+    if text is .Some(text) { a.insert_transcript(text) }
+    true
+}
+
 pub fn App.transcribe(mut a: App) needs { Platform } {
     a.mic.stop()
-    let peak = loudest(a.pcm)
-    debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(peak * 10000.0)}e-4")
-    if peak < SPEECH_PEAK {
+    debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(loudest(a.pcm) * 10000.0)}e-4, until ${std.f64.round(now_ms() - a.ended)} ms after key up")
+    if !holds_speech(a.pcm) {
+        if a.resume_carried() { return }
+        let why = if a.opened == 0.0 {
+            "No sound from the microphone yet"
+        } else if a.pcm.all({ s => s == 0.0 }) {
+            "The microphone sends no sound"
+        } else {
+            "No speech heard"
+        }
+        a.clear_carried()
         a.settle()
-        a.notice(if a.pcm.is_empty() { "No microphone" } else { "No speech heard" })
+        a.notice(why)
         return
     }
-    a.run_speech()
+    if a.bg_job != 0 {
+        a.phase = .Transcribing
+        a.waiting_bg = true
+        a.win_dirty = true
+        return
+    }
+    if !a.take_early() { a.run_speech() }
 }
 
 priv fn App.run_speech(mut a: App) needs { Platform } {
-    // Whisper rejects clips under one second.
-    let shortest = RATE * 11 / 10
-    if a.pcm.len() < shortest {
-        a.pcm.reserve(shortest - a.pcm.len())
-        while a.pcm.len() < shortest { a.pcm.push(0.0) }
-    }
     a.phase = .Transcribing
+    if !a.send_run() { a.fail_dictation("Transcription failed") }
+    a.win_dirty = true
+}
+
+/// Sends the audio to the engine as a new job, which stops the one before it.
+priv fn App.send_run(mut a: App) -> bool needs { Platform } {
     a.job = next_job(a.job)
     let prompt = prompt_for(a.settings.words)
-    let ok = a.speech.run(a.pcm, prompt, a.settings.language, a.job)
-    if !ok { a.fail_dictation("Transcription failed") }
-    a.win_dirty = true
+    if a.pcm.len() >= SHORTEST { return a.speech.run(a.pcm, prompt, a.settings.language, a.job) }
+    let padded = a.pcm.clone()
+    padded.reserve(SHORTEST - padded.len())
+    while padded.len() < SHORTEST { padded.push(0.0) }
+    a.speech.run(padded, prompt, a.settings.language, a.job)
+}
+
+/// Finishes a carried background job and kicks off any waiting follow-up dictation.
+priv fn App.finish_bg_job(mut a: App, text: Option<str>) needs { Platform } {
+    a.bg_job = 0
+    if text is .Some(raw) { a.store_background_text(raw, false) }
+    if a.waiting_bg {
+        a.waiting_bg = false
+        a.run_speech()
+    }
+}
+
+priv fn App.on_load_failed(mut a: App, request: i32) needs { Platform } {
+    if request != a.load_request { return }
+    a.engine_loaded = false
+    a.engine_warm = false
+    a.active_device = ""
+    let why = "The model did not load"
+    if a.bg_job != 0 { a.bg_job = 0 }
+    if a.waiting_bg {
+        a.waiting_bg = false
+        a.fail_dictation(why)
+        return
+    }
+    match a.phase {
+        // The run that follows loads the model again, with everything said until then.
+        .Listening | .Ending => { a.early = .Failed }
+        .Transcribing => a.fail_dictation(why),
+        .Idle | .Typing => a.report_error(why),
+    }
+}
+
+priv fn App.on_speech_text(mut a: App, job: i32, move raw_text: str) needs { Platform } {
+    if a.bg_job != 0 && job == a.bg_job {
+        a.finish_bg_job(.Some(move raw_text))
+        return
+    }
+    if job != a.job { return }
+    if a.phase is .Transcribing {
+        a.insert_transcript(raw_text)
+    } else if a.early is .Running { samples } {
+        a.early = .Done { samples, text: move raw_text }
+        if a.phase is .Ending {
+            a.ending_tail = tail_wait_ms(TailHint {
+                mic_latency: a.mic.latency_ms(),
+                slow_open: a.opened == 0.0 || a.opened - a.began >= OPENING_MS,
+                early_ready: true,
+            })
+        }
+    }
 }
 
 /// Handles a report from the speech worker. Reports for older jobs are dropped.
@@ -844,72 +1495,97 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
             a.win_dirty = true
             a.tell_tray()
         },
-        .LoadFailed { request } => {
-            if request != a.load_request { return }
+        .LoadFailed { request } => a.on_load_failed(request),
+        // A key that came down meanwhile has already asked for the model again.
+        .Unloaded => {
             a.engine_loaded = false
             a.engine_warm = false
             a.active_device = ""
-            let why = "The model did not load"
-            match a.phase {
-                // The run that follows loads the model again, with everything said until then.
-                .Listening | .Ending => (),
-                .Transcribing => a.fail_dictation(why),
-                .Idle | .Typing => a.report_error(why),
-            }
+            a.win_dirty = true
+            a.tell_tray()
         },
         .RunFailed { job, .. } => {
-            if !(a.phase is .Transcribing) || job != a.job { return }
-            a.fail_dictation("Transcription failed")
+            if a.bg_job != 0 && job == a.bg_job {
+                a.finish_bg_job(.None)
+                return
+            }
+            if job != a.job { return }
+            if a.phase is .Transcribing { a.fail_dictation("Transcription failed") } else { a.early = .Failed }
         },
-        .Text { job, text: raw_text, .. } => {
-            if !(a.phase is .Transcribing) || job != a.job { return }
-            a.insert_transcript(raw_text)
-        },
+        .Text { job, text: raw_text, .. } => a.on_speech_text(job, move raw_text),
     }
 }
 
 pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
     let text = finish_text(raw_text, a.settings.clean_up, a.settings.language, a.settings.words)
-    if text.is_empty() {
+    if !text.is_empty() {
+        a.failed = []
+        if a.settings.keep_history { a.remember(text) }
+        a.said = text.clone()
+    }
+    let queued = std.mem.replace(mut a.queued_text, [])
+    let full = ""
+    if !a.bg_focus_changed {
+        for part in queued { full.push(part) }
+    }
+    a.bg_focus_changed = false
+    if !text.is_empty() {
+        full.push(text)
+        full.push(" ")
+    }
+    if full.is_empty() {
         a.settle()
         a.notice("No speech heard")
         return
     }
-    a.failed = []
-    if a.settings.keep_history { a.remember(text) }
-    a.said = text.clone()
     if a.focus_changed {
         a.prevent_insertion()
         return
     }
+    a.typing_text = move full
     a.type_said()
 }
 
 /// Sends the last dictation to the focused app. The keys of a shortcut may still be down, or the hold key down again.
 priv fn App.type_said(mut a: App) needs { Platform } {
     a.phase = .Typing
-    if a.hypr.is_some() || a.way.on_x11() { a.keys_deadline = now_ms() + KEYS_UP_MS } else { a.start_typing() }
+    if a.hypr.is_some() || a.way.watch_keys() {
+        a.keys_deadline = now_ms() + KEYS_UP_MS
+        a.keys_checked = false
+    } else {
+        a.start_typing()
+    }
 }
 
 priv fn App.start_typing(mut a: App) needs { Platform } {
     a.keys_deadline = 0.0
-    let text = "${a.said} "
-    a.pasting = !a.settings.preserve_clipboard && a.copy_text(text) && a.way.type_paste()
-    if a.pasting { return }
+    a.keys_checked = false
+    let text = if a.typing_text.is_empty() { "${a.said} " } else { a.typing_text.clone() }
+    a.typing_text = text.clone()
     let keys: Vec<u32> = []
     for c: u32 in text.chars() { keys.push(c) }
-    if !a.way.type_start(keys) {
-        log("this desktop has no virtual keyboard")
-        a.offer_copy(a.said.clone())
+    let way = a.way.type_way(keys)
+    if way is .PasteOnly { debug("KWin cannot type this text, so it gets pasted") }
+    a.pasting = !(way is .None) && (way is .PasteOnly || !a.settings.preserve_clipboard) && a.lend_text(text) && a.way.type_paste()
+    if a.pasting || (way is .Keys && a.way.type_start(keys)) || a.write_text(text) { return }
+    if a.ibus.is_some() {
+        log("no text field has focus")
+        a.settle()
+        a.notice_no_field()
+        return
     }
+    log("this desktop has no way to type")
+    a.offer_copy(a.said.clone())
 }
 
 /// Begins typing once the shortcut keys are up, or gives up when they stay down.
 priv fn App.await_keys(mut a: App) needs { Platform } {
-    let held = if a.way.on_x11() { a.way.x11[0].keys_held() } else if a.hypr is .Some(dir) { keys_held(dir) } else { false }
+    a.keys_checked = true
+    let held = if a.hypr is .Some(dir) { keys_held(dir) } else { a.way.keys_down() }
     if !held {
         a.start_typing()
     } else if now_ms() >= a.keys_deadline {
+        a.way.type_stop()
         a.settle()
         a.notice("Keys are still down. Use copy-last")
     }
@@ -925,6 +1601,10 @@ pub fn App.focus_moved(mut a: App, window: str) needs { Platform } {
     if window == a.active { return }
     a.active = window.clone()
     if now_ms() < a.focus_settled { return }
+    if a.bg_job != 0 || !a.queued_text.is_empty() {
+        a.bg_focus_changed = true
+        a.queued_text.clear()
+    }
     if a.phase is .Ending | .Transcribing { a.focus_changed = true }
     if a.phase is .Typing {
         a.way.type_stop()
@@ -932,7 +1612,14 @@ pub fn App.focus_moved(mut a: App, window: str) needs { Platform } {
     }
 }
 
+/// Tells how to get the text on GNOME, where Murmur has no clipboard while another app is in use.
+priv fn App.notice_no_field(mut a: App) needs { Platform } {
+    let key = a.paste_key()
+    a.notice(if key.is_empty() { "No text field in use" } else { "No text field in use. Press $key in one" })
+}
+
 priv fn App.prevent_insertion(mut a: App) needs { Platform } {
+    a.clear_carried()
     a.settle()
     log("kept the text back because another window took focus")
     a.notice("Focus changed. Use copy-last")
@@ -945,8 +1632,21 @@ pub fn App.step_typing(mut a: App) needs { Platform } {
         return
     }
     if a.way.type_step() { return }
+    match a.write_step() {
+        .Done => (),
+        .Busy => return,
+        .Lost => {
+            log("no text field has focus, so the rest of the text stays out")
+            let _ = a.write_cut()
+            a.settle()
+            a.notice_no_field()
+            return
+        },
+    }
     let how = if a.pasting { "pasted" } else { "typed" }
-    log("$how ${std.text.char_count(a.said)} characters ${std.f64.round(now_ms() - a.ended)} ms after release")
+    let count = std.text.char_count(if a.typing_text.is_empty() { a.said } else { a.typing_text.trim_end() })
+    log("$how $count characters ${std.f64.round(now_ms() - a.ended)} ms after release")
+    a.typing_text = ""
     a.settle()
     a.leave_capsule()
 }
@@ -1044,7 +1744,13 @@ priv fn App.show_capsule(mut a: App) needs { Platform } {
     a.rec_leaving = .None
     if a.rec_open { return }
     if !a.way.rec_open(REC_W, REC_H) {
-        log("cannot show the recorder")
+        a.rec_line = a.open_ibus()
+        if !a.rec_line {
+            log("cannot show the recorder")
+            return
+        }
+        a.rec_open = true
+        a.rec_drawn = 0.0
         return
     }
     let p = pill_rect()
@@ -1067,8 +1773,9 @@ priv fn App.leave_capsule(mut a: App) needs { Platform } {
 }
 
 priv fn App.close_capsule(mut a: App) needs { Platform } {
-    a.way.rec_close()
+    if a.rec_line { a.show_line("") } else { a.way.rec_close() }
     a.rec_open = false
+    a.rec_line = false
     a.rec_leaving = .None
     a.notice_until = 0.0
     a.rec_drawn = 0.0
@@ -1084,13 +1791,19 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
     let leaving = a.rec_leaving.is_some()
     let fade_in = ease(0.25, 0.1, 0.25, 1.0, since / FADE_MS)
     let rise = ease(0.25, 0.1, 0.25, 1.0, since / RISE_MS)
-    if leaving && (since >= RISE_MS || a.still) {
+    if leaving && (since >= RISE_MS || a.still || a.rec_line) {
         a.close_capsule()
         return
     }
-    if !a.rec_ready || now - a.rec_drawn < FRAME_MS { return }
-    if a.phase is .Listening { a.capsule.ms = now - a.began }
+    if a.capsule_patience(now) > 0.0 { return }
+    a.capsule.opening = a.phase is .Listening && a.opened == 0.0 && now - a.began >= OPENING_MS
+    if a.phase is .Listening { a.capsule.ms = if a.opened == 0.0 { 0.0 } else { now - a.opened } }
     if a.capsule.thinking { a.capsule.ripple = now - a.ended }
+    if a.rec_line {
+        a.show_line(capsule_text(a.capsule))
+        a.rec_drawn = now
+        return
+    }
     let shown = if a.still { 1.0 } else if leaving { 1.0 - fade_in } else { fade_in }
     let risen = if a.still { 1.0 } else if leaving { 1.0 - rise } else { rise }
     draw_recorder(mut a.kit, mut a.rec_canvas, a.capsule, a.rec_scale, shown, risen)
@@ -1157,8 +1870,8 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     for l in language_choices() { languages.push(l.1.clone()) }
     let keys: Vec<str> = []
     let paste_keys: Vec<str> = []
-    let portal_configure = if a.portal is .Some(p) { p.can_configure() } else { false }
-    if !portal_configure {
+    // Elsewhere the desktop decides about keys.
+    if a.binds_keys() && a.portal.is_none() {
         for c in shortcut_choices() { keys.push(c.1.clone()) }
         for c in paste_choices() { paste_keys.push(c.1.clone()) }
     }
@@ -1190,7 +1903,7 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     Scene {
         status: a.status(),
         model: model_by_id(a.settings.model).name.clone(),
-        shortcut: a.shortcut_label(),
+        shortcut: a.hold_key(),
         gpu: move selected,
         gpus: move devices,
         mic: move selected_mic,
@@ -1201,7 +1914,7 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
         offset: std.sys.Clock.zone_offset(wall) ?? 0,
         models: move names,
         shortcuts: move keys,
-        paste_shortcut: a.paste_label(),
+        paste_shortcut: a.paste_key(),
         paste_shortcuts: move paste_keys,
     }
 }
@@ -1296,8 +2009,13 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
             }
         },
         .Shortcut | .PasteShortcut => {
-            if a.configure_portal_shortcuts() { return }
-            if menu != what { a.win.menu = what }
+            if a.portal.is_some() {
+                a.change_portal_keys()
+            } else if !a.binds_keys() {
+                a.notice(if what is .Shortcut { BIND_TOGGLE } else { "Bind a key to murmur paste-last" })
+            } else if menu != what {
+                a.win.menu = what
+            }
         },
         .Choice(i) => a.choose(menu, i),
         .CleanUp => {
@@ -1405,12 +2123,8 @@ priv fn App.choose_keys(mut a: App, pastes: bool, i: u64) needs { Platform } {
     if i >= keys.len() { return }
     let took_alt = a.took_right_alt()
     if pastes { a.settings.paste_shortcut = keys[i].0.clone() } else { a.settings.shortcut = keys[i].0.clone() }
-    if a.portal.is_none() {
-        a.bind()
-        if took_alt && !a.took_right_alt() && a.hypr is .Some(dir) { hypr_reload(dir) }
-    } else if !a.start_portal_shortcuts() {
-        a.drop_portal()
-    }
+    a.bind()
+    if took_alt && !a.took_right_alt() && a.hypr is .Some(dir) { hypr_reload(dir) }
 }
 
 /// A resize edge under the pointer: 1 top, 2 bottom, 4 left, 8 right.
@@ -1696,34 +2410,54 @@ pub fn App.tick(mut a: App, now: f64, dt: f64) needs { Platform } {
             a.fail_dictation(if a.pcm.is_empty() { "No microphone" } else { "The microphone stopped" })
         } else if a.phase is .Listening && ms > LONGEST_MS {
             a.accept()
-        } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, now) {
+        } else if a.phase is .Ending && tail_done(a.ended, a.tail_speech, a.ending_tail, now) {
             a.transcribe()
         }
     }
-    if a.phase is .Typing { a.step_typing() }
+    if a.phase is .Typing { a.step_typing() } else if a.way.is_typing() { let _ = a.way.type_step() }
     if a.fetch.is_some() { a.step_fetch() }
-    if a.engine_loaded && a.phase is .Idle && now - a.engine_used > UNLOAD_MS {
-        a.engine_loaded = false
-        a.engine_warm = false
-        a.active_device = ""
-        a.load_request = 0
-        a.speech.unload()
-        a.tell_tray()
+    if a.loan_ends > 0.0 && now >= a.loan_due() { a.end_loan() }
+    if a.engine_loaded && a.phase is .Idle && now >= a.rest_at {
+        a.rest_at = now + REST_CHECK_MS
+        a.speech.rest()
     }
     if a.rec_open { a.draw_capsule(now) }
+    if a.ibus_idle() { a.set_ibus(.None) }
     if a.win_open { a.draw_window(now) }
+}
+
+/// Whether the desktop can have its own input method back.
+priv fn App.ibus_idle(a: App) -> bool { a.ibus.is_some() && a.phase is .Idle && !a.rec_open }
+
+/// Sleep bound for the active dictation phase.
+priv fn App.phase_patience(a: App, now: f64) -> f64 {
+    let base: f64 = if a.phase is .Listening {
+        16.0
+    } else if a.phase is .Ending {
+        let left = tail_remaining_ms(a.ended, a.tail_speech, a.ending_tail, now)
+        std.f64.min(16.0, std.f64.max(1.0, left))
+    } else if a.phase is .Typing {
+        if a.keys_deadline > 0.0 { if a.keys_checked { 5.0 } else { 0.0 } } else { 2.0 }
+    } else {
+        1.0e12
+    }
+    if !(a.phase is .Typing) && a.way.is_typing() { return std.f64.min(base, 2.0) }
+    base
+}
+
+/// Sleep bound for the recorder, or for the line that stands in for it.
+priv fn App.capsule_patience(a: App, now: f64) -> f64 {
+    if a.rec_line && a.rec_leaving.is_some() { return 0.0 }
+    if a.rec_line { return std.f64.max(0.0, a.rec_drawn + LINE_MS - now) }
+    if a.rec_ready { std.f64.max(0.0, a.rec_drawn + FRAME_MS - now) } else { 50.0 }
 }
 
 /// How long the loop may sleep, or nothing when only an event can change anything.
 pub fn App.patience(a: App, now: f64) -> Option<f64> {
     let wait: Option<f64> = .None
-    let sooner: f64 = 1.0e12
-    if a.phase is .Listening | .Ending { sooner = 16.0 }
-    if a.phase is .Typing { sooner = if a.keys_deadline > 0.0 { 5.0 } else { 3.0 } }
-    if a.rec_open {
-        let due = if a.rec_ready { std.f64.max(0.0, a.rec_drawn + FRAME_MS - now) } else { 50.0 }
-        sooner = std.f64.min(sooner, due)
-    }
+    let sooner = a.phase_patience(now)
+    if a.rec_open { sooner = std.f64.min(sooner, a.capsule_patience(now)) }
+    if a.ibus_idle() { sooner = 0.0 }
     if a.win_open {
         let moving = a.win_closing.is_some() || a.win_shown == 0.0 || (!a.still && now - a.win_shown < BLOOM_MS)
         if a.win_ready && (moving || a.win_dirty) { sooner = 0.0 } else if moving { sooner = std.f64.min(sooner, 50.0) }
@@ -1732,8 +2466,9 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     }
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
+    if a.loan_ends > 0.0 { sooner = std.f64.min(sooner, std.f64.max(1.0, a.loan_due() - now)) }
     if a.way.next_due_ms(now) is .Some(ms) { sooner = std.f64.min(sooner, ms) }
-    if a.engine_loaded { sooner = std.f64.min(sooner, 60000.0) }
+    if a.engine_loaded && a.phase is .Idle { sooner = std.f64.min(sooner, std.f64.max(1.0, a.rest_at - now)) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait
 }
@@ -1755,11 +2490,14 @@ pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
             a.save_edit()
             let text = a.last_text()
             if text.is_empty() { return "error: no recent dictation\n" }
-            if !a.copy_text(text) { return "error: clipboard unavailable\n" }
+            if !a.copy_text(text) {
+                if a.way.has_data_control() || a.way.on_x11() { return "error: clipboard unavailable\n" }
+                return "error: this desktop lets only the app in use copy, so run murmur paste-last instead\n"
+            }
         },
         "status" => {
             let device = if a.active_device.is_empty() { "" } else { ", ${a.active_device}" }
-            return "${a.status()}, ${model_by_id(a.settings.model).name}$device, hold ${a.shortcut_label()}\n"
+            return "${a.status()}, ${model_by_id(a.settings.model).name}$device, ${a.hold_text()}\n"
         },
         _ => return "unknown command\n",
     }

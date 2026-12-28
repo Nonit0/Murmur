@@ -219,6 +219,14 @@ test "a timed window ends at its last pair of stamps" {
     assert settled(1000, [1000, 5, 6]) == (3, WINDOW_FRAMES)
 }
 
+test "the part of a window to encode ends a little after the sound" {
+    assert frames_to_encode(10) == 192
+    assert frames_to_encode(560) == 352
+    assert frames_to_encode(561) == 352
+    assert frames_to_encode(3000) >= 1500
+    for sound in 0..3000 { assert frames_to_encode(sound) % 32 == 0 && frames_to_encode(sound) >= sound / 2 + 64 }
+}
+
 test "matrix products match a plain sum at awkward sizes" {
     provide { std.tasks.PoolTasks } {
         for (n, m, k) in [(1u64, 1u64, 64u64), (7, 17, 96), (13, 48, 32), (130, 33, 512)] {
@@ -276,7 +284,47 @@ test "a missing or full card falls back to the CPU" {
     assert memory_needed(1000) == 1500 + 268435456
 }
 
+test "sleep shows as a gap between the two clocks" {
+    assert slept("100.50 380.11\n", 100500000000) == 0.0
+    assert slept("160.50 380.11\n", 100500000000) == 60000.0
+    // Without that file, it never looks as if the computer slept.
+    assert slept("", 2000000000) < slept("", 1000000000)
+}
+
+test "a voice without text gets a second try with a quiet end, and noise does not" {
+    let voice: Vec<f32> = []
+    for i in 0..8000 { voice.push(if i < 1600 { 0.0005f32 } else if i % 160 < 53 { 0.05f32 } else { -0.03f32 }) }
+    assert missed_voice("", voice)
+    assert missed_voice(" \n", voice)
+    assert !missed_voice("hello", voice)
+    assert !missed_voice("", hiss(8000))
+    assert !missed_voice("", [])
+
+    let longer = with_quiet_end(voice)
+    assert longer.len() == 12800
+    assert longer[..8000] == voice
+    assert loudest(longer[8000..]) == 0.0
+}
+
 test "request ids wrap to one" {
     assert next_request(0) == 1
     assert next_request(std.i32.MAX) == 1
+}
+
+test "Whisper runs without the NVIDIA driver" {
+    provide { std.Unsafe } { provide { CudaOs } { assert CudaApi.open_library(c"libmurmur-missing.so").is_none() } }
+}
+
+test "Whisper turns down a library that lacks the driver's functions" {
+    provide { std.Unsafe } { provide { CudaOs } { assert CudaApi.open_library(c"libc.so.6").is_none() } }
+}
+
+test "Whisper PTX declares every compute and weight-packing kernel" {
+    let source = whisper_ptx()
+    for name in [
+        "wide_q5", "wide_q5_low", "wide4_q5", "wide_half", "wide_half_low", "wide4_half",
+        "attend", "normalize", "write", "pack_q5", "fuse_bias",
+    ] {
+        assert source.contains(".visible .entry $name(")
+    }
 }

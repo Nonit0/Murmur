@@ -46,6 +46,13 @@ priv fn pk_emit_sigmoid(mut p: std.bytes.Bytes, value: u64) {
     p.push_str("mul.f32 %f$value, %f$value, 0fBFB8AA3B; ex2.approx.f32 %f$value, %f$value; add.f32 %f$value, %f$value, 0f3F800000; rcp.approx.f32 %f$value, %f$value;\n")
 }
 
+/// Turns `%f{value}` into its hyperbolic tangent through `2 * sigmoid(2 * x) - 1`.
+priv fn pk_emit_tanh(mut p: std.bytes.Bytes, value: u64) {
+    p.push_str("add.f32 %f$value, %f$value, %f$value; ")
+    pk_emit_sigmoid(mut p, value)
+    p.push_str("fma.rn.f32 %f$value, %f$value, 0f40000000, 0fBF800000;\n")
+}
+
 /// dequantize(src, dst, blocks): expands Q8_0 blocks into half floats.
 priv fn pk_emit_dequantize(mut p: std.bytes.Bytes) {
     pk_begin_kernel(mut p, "dequantize", 3)
@@ -413,9 +420,404 @@ priv fn pk_emit_halve(mut p: std.bytes.Bytes) {
         """)
 }
 
+/// pad_q8(src, dst, blocks): pads 34-byte GGML Q8_0 blocks to 36-byte word-aligned blocks on the card.
+priv fn pk_emit_pad_q8(mut p: std.bytes.Bytes) {
+    pk_begin_kernel(mut p, "pad_q8", 3)
+    p.push_str("""
+        mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x; shl.b32 %r0, %r0, 8; add.u32 %r0, %r0, %r1;
+        setp.ge.u32 %p0, %r0, %ra2;
+        @%p0 ret;
+        mul.wide.u32 %d1, %r0, 34; add.u64 %d1, %d1, %da0;
+        mul.wide.u32 %d2, %r0, $PK_CUDA_BLOCK; add.u64 %d2, %d2, %da1;
+        ld.global.u16 %r2, [%d1]; st.global.u32 [%d2], %r2;
+
+        """)
+    for i in 0..8u64 {
+        p.push_str("ld.global.u16 %r3, [%d1+${2 + i * 4}]; ld.global.u16 %r4, [%d1+${4 + i * 4}]; shl.b32 %r4, %r4, 16; or.b32 %r3, %r3, %r4; st.global.u32 [%d2+${4 + i * 4}], %r3;\n")
+    }
+    p.push_str("ret;\n}\n")
+}
+
+/// bias_pair(src, b0, b1, out0, out1, rows, width): copies half floats with two different float biases.
+priv fn pk_emit_bias_pair(mut p: std.bytes.Bytes) {
+    pk_begin_kernel(mut p, "bias_pair", 7)
+    p.push_str("""
+        mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x; shl.b32 %r0, %r0, 8; add.u32 %r0, %r0, %r1;
+        setp.ge.u32 %p0, %r0, %ra6;
+        @%p0 ret;
+        mov.u32 %r2, %ctaid.y; mad.lo.u32 %r3, %r2, %ra6, %r0;
+        mul.wide.u32 %d1, %r3, 2; mul.wide.u32 %d2, %r0, 4;
+        add.u64 %d3, %da0, %d1; ld.global.b16 %h0, [%d3]; cvt.f32.f16 %f0, %h0;
+        add.u64 %d4, %da1, %d2; ld.global.f32 %f1, [%d4]; add.f32 %f1, %f0, %f1; cvt.rn.f16.f32 %h1, %f1;
+        add.u64 %d5, %da3, %d1; st.global.b16 [%d5], %h1;
+        add.u64 %d4, %da2, %d2; ld.global.f32 %f2, [%d4]; add.f32 %f2, %f0, %f2; cvt.rn.f16.f32 %h2, %f2;
+        add.u64 %d5, %da4, %d1; st.global.b16 [%d5], %h2;
+        ret;
+        }
+
+        """)
+}
+
+priv fn pk_begin_wide(mut p: std.bytes.Bytes, name: str, params: u64) {
+    p.push_str(".visible .entry $name(")
+    for i in 0..params { p.push_str(if i == 0 { ".param .u64 a0" } else { ", .param .u64 a$i" }) }
+    p.push_str(")\n{\n.reg .pred %p<64>;\n.reg .b16 %h<16>;\n.reg .b32 %r<512>;\n.reg .f32 %f<512>;\n.reg .b64 %d<64>;\n")
+    for i in 0..params { p.push_str(".reg .b64 %da$i; .reg .b32 %ra$i; ld.param.u64 %da$i, [a$i]; cvt.u32.u64 %ra$i, %da$i;\n") }
+}
+
+/// Unpacks one lane's 8 Q8_0 levels from `%r{r}` (scale) and `%r{r+1}`, `%r{r+2}` (8 signed bytes).
+priv fn pk_decode_q8(mut p: std.bytes.Bytes, r: u64, to: u64, step: u64) {
+    p.push_str("prmt.b32 %r450, %r$r, %r$r, 0x1010;\n")
+    for s in 0..4u64 {
+        let src = r + 1 + s / 2
+        let shift = (s % 2) * 16
+        p.push_str("bfe.s32 %r451, %r$src, $shift, 8; cvt.rn.f16.s32 %h0, %r451; ")
+        p.push_str("bfe.s32 %r452, %r$src, ${shift + 8}, 8; cvt.rn.f16.s32 %h1, %r452; ")
+        p.push_str("mov.b32 %r453, {%h0, %h1}; mul.rn.f16x2 %r${to + s * step}, %r453, %r450;\n")
+    }
+}
+
+priv fn pk_wide_loads(mut p: std.bytes.Bytes, nx: u64, r_base: u64, x_base: u64, at: u64, guard: str) {
+    for i in 0..4u64 {
+        let r = r_base + i * 4
+        p.push_str("${guard}ld.global.b32 %r$r, [%d${30 + i}+${at * PK_CUDA_BLOCK}]; ")
+        p.push_str("${guard}ld.global.b32 %r${r + 1}, [%d${34 + i}+${at * PK_CUDA_BLOCK + 4}]; ")
+        p.push_str("${guard}ld.global.b32 %r${r + 2}, [%d${34 + i}+${at * PK_CUDA_BLOCK + 8}];\n")
+    }
+    for i in 0..nx {
+        let r = x_base + i * 4
+        p.push_str("${guard}ld.global.v4.b32 {%r$r, %r${r + 1}, %r${r + 2}, %r${r + 3}}, [%d${10 + i}+${at * 64}];\n")
+    }
+}
+
+priv fn pk_wide_step(mut p: std.bytes.Bytes, nx: u64, limit: str, u: u64) {
+    let x: u64 = if u == 0 { 100 } else { 200 }
+    let r: u64 = if u == 0 { 300 } else { 340 }
+    let nxt: u64 = if u == 0 { 200 } else { 100 }
+    let nr: u64 = if u == 0 { 340 } else { 300 }
+    let w_reg: u64 = 380
+    if u == 0 {
+        pk_wide_loads(mut p, nx, nr, nxt, 1, "")
+    } else {
+        p.push_str("add.u32 %r20, %r20, 2; setp.lt.u32 %p2, %r20, $limit;\n")
+        for i in 0..nx { p.push_str("add.u64 %d${10 + i}, %d${10 + i}, 128;\n") }
+        for i in 0..8u64 { p.push_str("add.u64 %d${30 + i}, %d${30 + i}, ${2 * PK_CUDA_BLOCK};\n") }
+        pk_wide_loads(mut p, nx, nr, nxt, 0, "@%p2 ")
+    }
+    for i in 0..4u64 { pk_decode_q8(mut p, r + i * 4, w_reg + i / 2 * 8 + i % 2, 2) }
+    for s in 0..4u64 {
+        for i in 0..2u64 {
+            for j in 0..nx {
+                let c = (i * nx + j) * 4
+                let a = w_reg + i * 8 + s * 2
+                let b = x + j * 4 + s
+                p.push_str("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%f$c, %f${c + 1}, %f${c + 2}, %f${c + 3}}, {%r$a, %r${a + 1}}, {%r$b}, {%f$c, %f${c + 1}, %f${c + 2}, %f${c + 3}};\n")
+            }
+        }
+    }
+}
+
+priv fn pk_wide_epilogue_cell(mut p: std.bytes.Bytes, v: u64, tag: str) {
+    p.push_str("mul.f32 %f$v, %f$v, %f405; mul.f32 %f${v + 1}, %f${v + 1}, %f405; ")
+    p.push_str("add.f32 %f$v, %f$v, %f402; add.f32 %f${v + 1}, %f${v + 1}, %f402;\n")
+    p.push_str("@%p14 max.f32 %f$v, %f$v, 0f00000000;\n@%p14 max.f32 %f${v + 1}, %f${v + 1}, 0f00000000;\n@!%p11 bra linear_$tag;\n")
+    p.push_str("mov.f32 %f410, %f$v; ")
+    pk_emit_sigmoid(mut p, 410)
+    p.push_str("mul.f32 %f$v, %f$v, %f410; mov.f32 %f410, %f${v + 1}; ")
+    pk_emit_sigmoid(mut p, 410)
+    p.push_str("mul.f32 %f${v + 1}, %f${v + 1}, %f410;\nlinear_$tag:\n")
+    p.push_str("mul.wide.u32 %d43, %r34, %ra5; add.u64 %d43, %d43, %da4;\n@!%p13 bra floats_$tag;\n")
+    p.push_str("cvt.rn.f16.f32 %h0, %f$v; cvt.rn.f16.f32 %h1, %f${v + 1}; mul.wide.u32 %d44, %r33, 2; add.u64 %d44, %d44, %d43; ")
+    p.push_str("st.global.b16 [%d44], %h0;\n@%p18 add.u64 %d44, %d44, %da5;\n@%p18 st.global.b16 [%d44], %h1;\nbra skip_$tag;\n")
+    p.push_str("floats_$tag:\nmul.wide.u32 %d45, %r34, %ra7; shl.b64 %d45, %d45, 2; add.u64 %d45, %d45, %d40; add.u64 %d45, %d45, %da10; ")
+    p.push_str("shl.b64 %d46, %da7, 2; add.u64 %d46, %d46, %d45; mov.f32 %f411, 0f00000000; mov.f32 %f412, 0f00000000;\n")
+    p.push_str("and.pred %p19, %p12, %p18;\n@%p12 ld.global.f32 %f411, [%d45];\n@%p19 ld.global.f32 %f412, [%d46];\n")
+    p.push_str("add.f32 %f411, %f411, %f$v; add.f32 %f412, %f412, %f${v + 1}; add.u64 %d44, %d43, %d40; ")
+    p.push_str("st.global.f32 [%d44], %f411;\n@%p18 add.u64 %d44, %d44, %da5;\n@%p18 st.global.f32 [%d44], %f412;\nskip_$tag:\n")
+}
+
+priv fn pk_wide_epilogue(mut p: std.bytes.Bytes, per: u64) {
+    p.push_str("mov.b32 %f405, %ra12; setp.ne.u64 %p10, %da9, 0; setp.ne.u64 %p12, %da10, 0; ")
+    p.push_str("and.b32 %r30, %ra11, $PK_SILU; setp.ne.u32 %p11, %r30, 0; ")
+    p.push_str("and.b32 %r30, %ra11, $PK_OUT_HALF; setp.ne.u32 %p13, %r30, 0; ")
+    p.push_str("and.b32 %r30, %ra11, $PK_RELU; setp.ne.u32 %p14, %r30, 0;\n")
+    for i in 0..2u64 {
+        for h in 0..2u64 {
+            p.push_str("add.u32 %r33, %r8, %r4; add.u32 %r33, %r33, ${i * 16 + h * 8}; setp.ge.u32 %p16, %r33, %ra7; ")
+            p.push_str("mul.wide.u32 %d40, %r33, 4; mov.f32 %f402, 0f00000000; add.u64 %d41, %d40, %da9; ")
+            p.push_str("not.pred %p17, %p16; and.pred %p17, %p17, %p10;\n@%p17 ld.global.f32 %f402, [%d41];\n")
+            for j in 0..per {
+                let v = (i * per + j) * 4 + h * 2
+                let tag = "${i}_${h}_$j"
+                p.push_str("add.u32 %r34, %r32, ${j * 8}; add.u32 %r35, %r34, 1; setp.ge.u32 %p15, %r34, %ra6; or.pred %p15, %p15, %p16; setp.lt.u32 %p18, %r35, %ra6;\n@%p15 bra skip_$tag;\n")
+                pk_wide_epilogue_cell(mut p, v, tag)
+            }
+        }
+    }
+}
+
+priv fn pk_wide_loop(mut p: std.bytes.Bytes, nx: u64, limit: str) {
+    for i in 1..4u64 { p.push_str("add.u64 %d${30 + i}, %d${29 + i}, %d5;\n") }
+    for i in 0..4u64 { p.push_str("add.u64 %d${34 + i}, %d${30 + i}, %d2;\n") }
+    for c in 0..8 * nx { p.push_str("mov.f32 %f$c, 0f00000000;\n") }
+    pk_wide_loads(mut p, nx, 300, 100, 0, "")
+    p.push_str("mov.u32 %r20, 0;\nloop:\n")
+    pk_wide_step(mut p, nx, limit, 0)
+    pk_wide_step(mut p, nx, limit, 1)
+    p.push_str("@%p2 bra loop;\n")
+}
+
+/// wide_q8(x, x_stride, w, w_stride, out, out_stride, n, m, blocks, bias, residual, flags, scale):
+/// multiplies `n` half-float rows by a Q8_0 matrix directly without expanding it to video memory.
+priv fn pk_emit_wide_q8(mut p: std.bytes.Bytes) {
+    pk_begin_wide(mut p, "wide_q8", 13)
+    let nx: u64 = 8
+    p.push_str("mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31; and.b32 %r3, %r1, 3; shr.u32 %r4, %r1, 2;\n")
+    p.push_str("mov.u32 %r7, %ctaid.y; shl.b32 %r7, %r7, 6; mov.u32 %r8, %ctaid.x; shl.b32 %r8, %r8, 5;\n")
+    p.push_str("setp.ge.u32 %p0, %r7, %ra6; setp.ge.u32 %p1, %r8, %ra7; or.pred %p0, %p0, %p1;\n@%p0 ret;\n")
+    p.push_str("shl.b32 %r9, %r3, 4; cvt.u64.u32 %d1, %r9; shl.b32 %r10, %r3, 3; cvt.u64.u32 %d2, %r10;\n")
+    p.push_str("add.u32 %r11, %r7, %r4; mul.wide.u32 %d3, %r11, %ra1; add.u64 %d10, %d3, %da0; add.u64 %d10, %d10, %d1; shl.b64 %d4, %da1, 3;\n")
+    for i in 1..nx { p.push_str("add.u64 %d${10 + i}, %d${9 + i}, %d4;\n") }
+    p.push_str("add.u32 %r12, %r8, %r4; mul.wide.u32 %d3, %r12, %ra3; add.u64 %d30, %d3, %da2; shl.b64 %d5, %da3, 3;\n")
+    pk_wide_loop(mut p, nx, "%ra8")
+    p.push_str("shl.b32 %r31, %r3, 1; add.u32 %r32, %r7, %r31;\n")
+    pk_wide_epilogue(mut p, nx)
+    p.push_str("ret;\n}\n")
+}
+
+/// wide4_q8: splits the `blocks` loop across four warps for short clips where one tile fills the card less well.
+priv fn pk_emit_wide4_q8(mut p: std.bytes.Bytes) {
+    let wn: u64 = 2
+    let parts: u64 = 4
+    let nx = 4 * wn
+    let per = nx / parts
+    p.push_str(".shared .align 16 .b8 pk_wide4_sums[${parts * wn * 4096}];\n")
+    pk_begin_wide(mut p, "wide4_q8", 13)
+    p.push_str("mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31; shr.u32 %r2, %r0, 5; and.b32 %r3, %r1, 3; shr.u32 %r4, %r1, 2;\n")
+    p.push_str("mov.u32 %r7, %ctaid.y; shl.b32 %r7, %r7, 6; mov.u32 %r8, %ctaid.x; shl.b32 %r8, %r8, 5;\n")
+    p.push_str("shl.b32 %r9, %r3, 4; cvt.u64.u32 %d1, %r9; shl.b32 %r10, %r3, 3; cvt.u64.u32 %d2, %r10;\n")
+    p.push_str("div.u32 %r21, %ra8, $parts; mul.lo.u32 %r22, %r21, %r2; mul.wide.u32 %d6, %r22, 64; add.u64 %d6, %d6, %d1; mul.wide.u32 %d7, %r22, $PK_CUDA_BLOCK;\n")
+    p.push_str("add.u32 %r11, %r7, %r4; mul.wide.u32 %d3, %r11, %ra1; add.u64 %d10, %d3, %da0; add.u64 %d10, %d10, %d6; shl.b64 %d4, %da1, 3;\n")
+    for i in 1..nx { p.push_str("add.u64 %d${10 + i}, %d${9 + i}, %d4;\n") }
+    p.push_str("add.u32 %r12, %r8, %r4; mul.wide.u32 %d3, %r12, %ra3; add.u64 %d30, %d3, %da2; add.u64 %d30, %d30, %d7; shl.b64 %d5, %da3, 3;\n")
+    pk_wide_loop(mut p, nx, "%r21")
+    p.push_str("mov.u32 %r40, pk_wide4_sums; shl.b32 %r41, %r1, 4; add.u32 %r40, %r40, %r41; mul.lo.u32 %r42, %r2, ${wn * 4096}; add.u32 %r42, %r42, %r40;\n")
+    for i in 0..2u64 {
+        for j in 0..nx {
+            let c = (i * nx + j) * 4
+            p.push_str("st.shared.v4.f32 [%r42+${(j * 2 + i) * 512}], {%f$c, %f${c + 1}, %f${c + 2}, %f${c + 3}};\n")
+        }
+    }
+    p.push_str("bar.sync 0;\nmul.lo.u32 %r43, %r2, ${per * 1024}; add.u32 %r43, %r43, %r40;\n")
+    for i in 0..2u64 {
+        for j in 0..per {
+            let c = (i * per + j) * 4
+            p.push_str("ld.shared.v4.f32 {%f$c, %f${c + 1}, %f${c + 2}, %f${c + 3}}, [%r43+${(j * 2 + i) * 512}];\n")
+            for w in 1..parts {
+                p.push_str("ld.shared.v4.f32 {%f64, %f65, %f66, %f67}, [%r43+${(j * 2 + i) * 512 + w * wn * 4096}]; ")
+                for q in 0..4u64 { p.push_str("add.f32 %f${c + q}, %f${c + q}, %f${64 + q}; ") }
+                p.push_str("\n")
+            }
+        }
+    }
+    p.push_str("shl.b32 %r31, %r3, 1; add.u32 %r32, %r7, %r31; mul.lo.u32 %r31, %r2, ${per * 8}; add.u32 %r32, %r32, %r31;\n")
+    pk_wide_epilogue(mut p, per)
+    p.push_str("ret;\n}\n")
+}
+
+/// embed_q8(w, token, out, blocks): unpacks one Q8_0 embedding row into floats.
+priv fn pk_emit_embed_q8(mut p: std.bytes.Bytes) {
+    pk_begin_kernel(mut p, "embed_q8", 4)
+    p.push_str("""
+        mov.u32 %r0, %ctaid.x; mov.u32 %r1, %tid.x;
+        mad.lo.u32 %r2, %ra1, %ra3, %r0;
+        mul.wide.u32 %d1, %r2, $PK_CUDA_BLOCK; add.u64 %d1, %d1, %da0;
+        ld.global.b16 %h0, [%d1]; cvt.f32.f16 %f0, %h0;
+        cvt.u64.u32 %d2, %r1; add.u64 %d2, %d1, %d2;
+        ld.global.s8 %r3, [%d2+4]; cvt.rn.f32.s32 %f1, %r3;
+        mul.f32 %f0, %f0, %f1;
+        shl.b32 %r4, %r0, 5; add.u32 %r4, %r4, %r1;
+        mul.wide.u32 %d3, %r4, 4; add.u64 %d3, %d3, %da2;
+        st.global.f32 [%d3], %f0;
+        ret;
+        }
+
+        """)
+}
+
+/// lstm_q8(w_ih, x, w_hh, h_in, bias, h_out, c_inout, width, blocks): runs one LSTM layer step.
+priv fn pk_emit_lstm_q8(mut p: std.bytes.Bytes) {
+    pk_begin_kernel(mut p, "lstm_q8", 9)
+    p.push_str("""
+        .shared .f32 pk_lstm_gs[4];
+        mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31; shr.u32 %r2, %r0, 5; mov.u32 %r3, %ctaid.x;
+        mad.lo.u32 %r4, %r2, %ra7, %r3;
+        mul.lo.u32 %r11, %ra8, $PK_CUDA_BLOCK;
+        mul.wide.u32 %d1, %r4, %r11; add.u64 %d2, %d1, %da2; add.u64 %d1, %d1, %da0;
+        cvt.u64.u32 %d3, %r1;
+        mul.wide.u32 %d4, %r1, 4; add.u64 %d5, %d4, %da3; add.u64 %d4, %d4, %da1;
+        mov.f32 %f0, 0f00000000; mov.u32 %r12, 0;
+        lstm_loop:
+        setp.ge.u32 %p0, %r12, %ra8;
+        @%p0 bra lstm_done;
+        ld.global.b16 %h0, [%d1]; cvt.f32.f16 %f1, %h0;
+        add.u64 %d6, %d1, %d3; ld.global.s8 %r13, [%d6+4]; cvt.rn.f32.s32 %f2, %r13;
+        ld.global.f32 %f3, [%d4]; mul.f32 %f2, %f2, %f3; fma.rn.f32 %f0, %f2, %f1, %f0;
+        ld.global.b16 %h1, [%d2]; cvt.f32.f16 %f4, %h1;
+        add.u64 %d7, %d2, %d3; ld.global.s8 %r14, [%d7+4]; cvt.rn.f32.s32 %f6, %r14;
+        ld.global.f32 %f7, [%d5]; mul.f32 %f6, %f6, %f7; fma.rn.f32 %f0, %f6, %f4, %f0;
+        add.u64 %d1, %d1, $PK_CUDA_BLOCK; add.u64 %d2, %d2, $PK_CUDA_BLOCK;
+        add.u64 %d4, %d4, 128; add.u64 %d5, %d5, 128;
+        add.u32 %r12, %r12, 1;
+        bra lstm_loop;
+        lstm_done:
+
+        """)
+    pk_emit_reduce(mut p, 0, "add")
+    p.push_str("""
+        setp.eq.u32 %p1, %r1, 0;
+        @!%p1 bra lstm_sync;
+        mul.wide.u32 %d8, %r4, 4; add.u64 %d8, %d8, %da4; ld.global.f32 %f8, [%d8]; add.f32 %f0, %f0, %f8;
+        shl.b32 %r9, %r2, 2; mov.u32 %r10, pk_lstm_gs; add.u32 %r10, %r10, %r9; st.shared.f32 [%r10], %f0;
+        lstm_sync:
+        bar.sync 0;
+        setp.ne.u32 %p2, %r0, 0;
+        @%p2 ret;
+        ld.shared.f32 %f10, [pk_lstm_gs];
+        ld.shared.f32 %f11, [pk_lstm_gs+4];
+        ld.shared.f32 %f12, [pk_lstm_gs+8];
+        ld.shared.f32 %f13, [pk_lstm_gs+12];
+
+        """)
+    pk_emit_sigmoid(mut p, 10)
+    pk_emit_sigmoid(mut p, 11)
+    pk_emit_sigmoid(mut p, 12)
+    pk_emit_tanh(mut p, 13)
+    p.push_str("""
+        mul.wide.u32 %d9, %r3, 4; add.u64 %d10, %d9, %da6; ld.global.f32 %f14, [%d10];
+        mul.f32 %f14, %f11, %f14; fma.rn.f32 %f14, %f10, %f13, %f14; st.global.f32 [%d10], %f14;
+
+        """)
+    pk_emit_tanh(mut p, 14)
+    p.push_str("""
+        mul.f32 %f15, %f12, %f14; add.u64 %d11, %d9, %da5; st.global.f32 [%d11], %f15;
+        ret;
+        }
+
+        """)
+}
+
+/// matvec_q8(w, x, frame, bias, out, rows, blocks): multiplies a Q8_0 matrix by `x`, or by
+/// `relu(x + frame)` when `frame` is nonzero.
+priv fn pk_emit_matvec_q8(mut p: std.bytes.Bytes) {
+    pk_begin_kernel(mut p, "matvec_q8", 7)
+    p.push_str("""
+        mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31; shr.u32 %r2, %r0, 5;
+        mov.u32 %r3, %ctaid.x; shl.b32 %r3, %r3, 2; add.u32 %r3, %r3, %r2;
+        setp.ge.u32 %p0, %r3, %ra5;
+        @%p0 ret;
+        setp.ne.u64 %p1, %da2, 0;
+        mul.lo.u32 %r11, %ra6, $PK_CUDA_BLOCK;
+        mul.wide.u32 %d1, %r3, %r11; add.u64 %d1, %d1, %da0;
+        cvt.u64.u32 %d2, %r1;
+        mul.wide.u32 %d3, %r1, 4; add.u64 %d4, %d3, %da1; add.u64 %d5, %d3, %da2;
+        mov.f32 %f0, 0f00000000; mov.u32 %r12, 0;
+        mv_loop:
+        setp.ge.u32 %p2, %r12, %ra6;
+        @%p2 bra mv_done;
+        ld.global.f32 %f1, [%d4];
+        @%p1 ld.global.f32 %f2, [%d5];
+        @%p1 add.f32 %f1, %f1, %f2;
+        @%p1 max.f32 %f1, %f1, 0f00000000;
+        ld.global.b16 %h0, [%d1]; cvt.f32.f16 %f3, %h0;
+        add.u64 %d6, %d1, %d2; ld.global.s8 %r13, [%d6+4]; cvt.rn.f32.s32 %f4, %r13;
+        mul.f32 %f4, %f4, %f1; fma.rn.f32 %f0, %f4, %f3, %f0;
+        add.u64 %d1, %d1, $PK_CUDA_BLOCK; add.u64 %d4, %d4, 128; add.u64 %d5, %d5, 128;
+        add.u32 %r12, %r12, 1;
+        bra mv_loop;
+        mv_done:
+
+        """)
+    pk_emit_reduce(mut p, 0, "add")
+    p.push_str("""
+        setp.ne.u32 %p3, %r1, 0;
+        @%p3 ret;
+        setp.ne.u64 %p4, %da3, 0;
+        mul.wide.u32 %d7, %r3, 4; add.u64 %d8, %d7, %da3;
+        @%p4 ld.global.f32 %f6, [%d8];
+        @%p4 add.f32 %f0, %f0, %f6;
+        add.u64 %d9, %d7, %da4; st.global.f32 [%d9], %f0;
+        ret;
+        }
+
+        """)
+}
+
+/// argmax_tdt(scores, blank, total, out): picks the best token in `0..=blank` and duration in `blank+1..total`.
+priv fn pk_emit_argmax_tdt(mut p: std.bytes.Bytes) {
+    pk_begin_kernel(mut p, "argmax_tdt", 4)
+    p.push_str("""
+        .shared .f32 pk_am_v[256];
+        .shared .u32 pk_am_i[256];
+        mov.u32 %r0, %tid.x; add.u32 %r1, %ra1, 1;
+        mov.f32 %f0, 0fFF800000; mov.u32 %r2, 4294967295; mov.u32 %r3, %r0;
+        am_scan:
+        setp.ge.u32 %p0, %r3, %r1;
+        @%p0 bra am_reduce;
+        mul.wide.u32 %d1, %r3, 4; add.u64 %d1, %d1, %da0; ld.global.f32 %f1, [%d1];
+        setp.gt.f32 %p1, %f1, %f0;
+        setp.eq.f32 %p2, %f1, %f0; setp.lt.u32 %p3, %r3, %r2; and.pred %p2, %p2, %p3; or.pred %p1, %p1, %p2;
+        @%p1 mov.f32 %f0, %f1;
+        @%p1 mov.u32 %r2, %r3;
+        add.u32 %r3, %r3, 256;
+        bra am_scan;
+        am_reduce:
+        shl.b32 %r4, %r0, 2; mov.u32 %r5, pk_am_v; add.u32 %r5, %r5, %r4; mov.u32 %r6, pk_am_i; add.u32 %r6, %r6, %r4;
+        st.shared.f32 [%r5], %f0; st.shared.u32 [%r6], %r2;
+        bar.sync 0;
+
+        """)
+    for step in [128u64, 64, 32, 16, 8, 4, 2, 1] {
+        p.push_str("""
+            setp.lt.u32 %p4, %r0, $step;
+            @!%p4 bra am_skip_$step;
+            ld.shared.f32 %f2, [%r5+${step * 4}]; ld.shared.u32 %r7, [%r6+${step * 4}];
+            setp.gt.f32 %p5, %f2, %f0;
+            setp.eq.f32 %p6, %f2, %f0; setp.lt.u32 %p7, %r7, %r2; and.pred %p6, %p6, %p7; or.pred %p5, %p5, %p6;
+            @%p5 mov.f32 %f0, %f2;
+            @%p5 mov.u32 %r2, %r7;
+            @%p5 st.shared.f32 [%r5], %f0;
+            @%p5 st.shared.u32 [%r6], %r2;
+            am_skip_$step:
+            bar.sync 0;
+
+            """)
+    }
+    p.push_str("""
+        setp.ne.u32 %p8, %r0, 0;
+        @%p8 ret;
+        st.global.u32 [%da3], %r2;
+        mov.u32 %r8, %r1; mov.f32 %f3, 0fFF800000; mov.u32 %r9, 0;
+        am_dur:
+        setp.ge.u32 %p9, %r8, %ra2;
+        @%p9 bra am_done;
+        mul.wide.u32 %d2, %r8, 4; add.u64 %d2, %d2, %da0; ld.global.f32 %f4, [%d2];
+        setp.gt.f32 %p10, %f4, %f3;
+        @%p10 mov.f32 %f3, %f4;
+        @%p10 sub.u32 %r9, %r8, %r1;
+        add.u32 %r8, %r8, 1;
+        bra am_dur;
+        am_done:
+        st.global.u32 [%da3+4], %r9;
+        ret;
+        }
+
+        """)
+}
+
 /// The whole module as PTX source.
 pub fn pk_ptx() -> str {
-    let p = std.bytes.Bytes.with_capacity(65536)
+    let p = std.bytes.Bytes.with_capacity(262144)
     p.push_str(PK_PTX_HEADER)
     pk_emit_dequantize(mut p)
     pk_emit_multiply(mut p)
@@ -423,5 +825,13 @@ pub fn pk_ptx() -> str {
     pk_emit_normalize(mut p)
     pk_emit_mix(mut p)
     pk_emit_halve(mut p)
+    pk_emit_pad_q8(mut p)
+    pk_emit_bias_pair(mut p)
+    pk_emit_wide_q8(mut p)
+    pk_emit_wide4_q8(mut p)
+    pk_emit_embed_q8(mut p)
+    pk_emit_lstm_q8(mut p)
+    pk_emit_matvec_q8(mut p)
+    pk_emit_argmax_tdt(mut p)
     p.to_str() ?? ""
 }

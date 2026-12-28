@@ -26,7 +26,7 @@ pub fn Rig.over(root: str, move desk: Desk, move peer: std.os.Fd) -> Option<Rig>
     let paths = Paths { config: root.clone(), data: root.clone(), runtime: root.clone() }
     let model = model_by_id("parakeet")
     let placed = (try place_model(paths, model)).is_ok()
-    let engine = (try Speech.start(false)).ok()
+    let engine = (try Speech.start(SpeechOptions {})).ok()
     let .Some(speech) = move engine else {
         desk.close()
         std.sys.Net.close(move peer)?
@@ -71,10 +71,15 @@ priv fn Rig.sent(r: Rig) -> Vec<u64> needs { DictationTest } {
     runs
 }
 
+priv fn square_wave(samples: u64, peak: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..samples { out.push(if i % 40 < 20 { peak } else { -peak }) }
+    out
+}
+
 /// Two seconds of a tone at `peak`, already handed to the engine.
 priv fn Rig.dictate(mut r: Rig, peak: f32) needs { DictationTest } {
-    r.a.pcm = []
-    for i in 0..32000 { r.a.pcm.push(if i % 40 < 20 { peak } else { -peak }) }
+    r.a.pcm = square_wave(32000, peak)
     r.a.phase = .Ending
     r.a.transcribe()
 }
@@ -177,6 +182,250 @@ priv fn loss_story(root: str) needs { DictationTest } fails { std.sys.IoError } 
     r.a.focus_moved("5634a1")
     assert r.a.phase is .Idle
     assert r.a.capsule.notice == "Focus changed. Use copy-last"
+    r.close()
+}
+
+/// Lets go of the key two seconds into a dictation, with or without a pause after the last word.
+priv fn Rig.let_go(mut r: Rig, paused: bool) needs { DictationTest } {
+    r.a.pcm = square_wave(4800, 0.0005)
+    r.a.pcm.append_move(square_wave(25760, 0.1))
+    if paused { r.a.pcm.append_move(square_wave(1440, 0.0005)) }
+    r.a.phase = .Listening
+    r.a.began = now_ms() - 2000.0
+    r.a.accept()
+}
+
+priv fn early_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // The text can come before the late audio is in, or after it. One run is enough for both.
+    for before in [true, false] {
+        r.let_go(true)
+        assert r.a.phase is .Ending
+        if before { r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" }) }
+        assert r.a.phase is .Ending
+        r.a.pcm.append_move(square_wave(3520, 0.0005))
+        r.a.transcribe()
+        if !before {
+            assert r.a.phase is .Transcribing
+            r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+        }
+        assert r.sent() == [32000]
+        assert r.a.said == "Hello"
+        assert r.a.phase is .Typing
+        r.a.cancel()
+    }
+
+    // A word that is still going when the key comes up is over after 90 ms of quiet.
+    r.let_go(false)
+    assert r.sent() == []
+    r.a.pcm.append_move(square_wave(1440, 0.1))
+    r.a.start_early()
+    assert r.sent() == []
+    r.a.pcm.append_move(square_wave(1440, 0.0005))
+    r.a.start_early()
+    r.a.start_early()
+    assert r.sent() == [33440]
+    r.a.cancel()
+
+    // Without that quiet, the run waits for all of the late audio.
+    r.let_go(false)
+    r.a.pcm.append_move(square_wave(3520, 0.1))
+    r.a.start_early()
+    r.a.transcribe()
+    assert r.sent() == [34080]
+    r.a.cancel()
+
+    // A word that arrives late is worth another run, and the first text is not used.
+    r.let_go(true)
+    let first = r.a.job
+    r.a.on_speech_event(.Text { job: first, ms: 1, text: "cut" })
+    r.a.pcm.append_move(square_wave(3520, 0.05))
+    r.a.transcribe()
+    assert r.sent() == [32000, 35520]
+    r.a.on_speech_event(.Text { job: first, ms: 1, text: "cut" })
+    assert r.a.phase is .Transcribing
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "whole" })
+    assert r.a.said == "Whole"
+    r.a.cancel()
+
+    // A run that fails early does not fail the dictation.
+    for load in [true, false] {
+        r.let_go(true)
+        if load { r.a.on_speech_event(.LoadFailed { request: r.a.load_request }) } else { r.fail_run() }
+        assert r.a.phase is .Ending
+        r.a.start_early()
+        r.a.transcribe()
+        assert r.sent() == [32000, 32000]
+        r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "second" })
+        assert r.a.said == "Second"
+        r.a.cancel()
+    }
+
+    // Escape before the late audio is in leaves nothing behind.
+    r.let_go(true)
+    r.a.cancel()
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "cancelled" })
+    assert r.a.phase is .Idle
+    assert r.a.said == "Second"
+    let _ = r.sent()
+
+    // A 240 ms pause during listening starts transcribing before key release, and restarts if speech resumes.
+    r.a.engine_warm = true
+    r.a.pcm.clear()
+    r.a.opened = now_ms() - 1000.0
+    let speech = square_wave(4800, 0.0005)
+    speech.append_move(square_wave(8160, 0.006))
+    speech.append_move(square_wave(3840, 0.0005))
+    r.listen_for(1200.0, move speech)
+    assert r.sent() == [17600]
+    let first_pause = r.a.job
+    r.a.on_speech_event(.Text { job: first_pause, ms: 1, text: "first part" })
+    assert r.a.phase is .Listening
+    // Voice straddling 30 ms loudness frame boundaries resets pause-ahead and waits for a fresh quiet pause.
+    let brief = square_wave(240, 0.0005)
+    brief.append_move(square_wave(480, 0.0036))
+    brief.append_move(square_wave(480, 0.0005))
+    r.listen_for(1400.0, move brief)
+    assert r.sent() == []
+    assert r.a.quiet_samples == 0
+    // More voice cancels the pause-ahead result and starts a fresh run at the next pause.
+    let more = square_wave(3600, 0.006)
+    more.append_move(square_wave(3840, 0.0005))
+    r.listen_for(1800.0, move more)
+    assert r.sent() == [25440]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "full sentence" })
+    r.a.accept()
+    assert r.a.phase is .Ending
+    assert r.sent() == []
+    r.a.transcribe()
+    assert r.sent() == []
+    assert r.a.said == "Full sentence"
+    assert r.a.phase is .Typing
+    r.a.cancel()
+    r.close()
+}
+
+/// A microphone with little gain, a last word that is much softer than the rest, and a rumble that is louder than that word.
+priv fn soft_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.engine_warm = true
+    r.a.opened = now_ms() - 1000.0
+    let speech = square_wave(4800, 0.00005)
+    speech.append_move(square_wave(8160, 0.008))
+    speech.append_move(square_wave(3840, 0.00005))
+    r.listen_for(1200.0, rumbling(0, move speech))
+    assert r.sent() == [17600]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "that was from" })
+
+    // The soft word drops that text. The key comes up in the middle of it, and the rest still counts.
+    r.listen_for(1500.0, rumbling(16800, square_wave(2400, 0.0012)))
+    assert r.a.early is .Waiting
+    r.a.accept()
+    let up = r.a.ended
+    r.hear_at(up + 90.0, square_wave(1440, 0.0012))
+    assert r.sent() == []
+    r.hear_at(up + 180.0, square_wave(1440, 0.00005))
+    assert r.sent() == [22080]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "that was from me" })
+    r.hear_at(up + 280.0, square_wave(1600, 0.00005))
+    assert r.a.phase is .Ending
+    r.hear_at(up + 400.0, square_wave(1920, 0.00005))
+    assert r.a.phase is .Typing
+    assert r.a.said == "That was from me"
+    assert r.sent() == []
+    r.a.cancel()
+
+    // A key that comes up well after the last word costs no extra wait.
+    let done = square_wave(4800, 0.00005)
+    done.append_move(square_wave(8160, 0.008))
+    done.append_move(square_wave(4800, 0.00005))
+    r.listen_for(1200.0, rumbling(0, move done))
+    r.a.accept()
+    assert tail_remaining_ms(r.a.ended, r.a.tail_speech, 60.0, r.a.ended) == 60.0
+    r.a.cancel()
+    r.close()
+}
+
+/// Adds a tone of 25 Hz. `from` keeps it smooth from one piece of audio to the next.
+priv fn rumbling(from: u64, move pcm: Vec<f32>) -> Vec<f32> {
+    for i in 0..pcm.len() { pcm[i] = pcm[i] + (std.f64.sin((from + i).to_f64() * 0.01) * 0.002).to_f32() }
+    pcm
+}
+
+/// Hands `samples` to a dictation whose key is up, on top of the rumble.
+priv fn Rig.hear_at(mut r: Rig, now: f64, move samples: Vec<f32>) needs { DictationTest } {
+    let heard = rumbling(r.a.pcm.len(), move samples)
+    std.sync.Shared.with_mutex(r.a.mic.heard) { mut h => h.samples.append_move(heard) }
+    r.a.tick(now, 16.0)
+}
+
+/// Hands `samples` to a dictation that began `ms` ago, and draws one frame of the recorder.
+priv fn Rig.listen_for(mut r: Rig, ms: f64, move samples: Vec<f32>) needs { DictationTest } {
+    let now = now_ms()
+    r.a.phase = .Listening
+    r.a.began = now - ms
+    r.a.rec_open = true
+    r.a.rec_ready = true
+    r.a.rec_drawn = 0.0
+    std.sync.Shared.with_mutex(r.a.mic.heard) { mut h => h.samples.append_move(samples) }
+    r.a.tick(now, 16.0)
+}
+
+priv fn opening_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // A headset sends nothing or plain zeros until it has switched modes.
+    r.listen_for(100.0, [])
+    assert !r.a.capsule.opening
+    r.listen_for(2000.0, [])
+    assert r.a.phase is .Listening
+    assert r.a.capsule.opening
+    r.listen_for(2000.0, square_wave(1600, 0.0))
+    assert r.a.capsule.opening
+    assert r.a.capsule.ms == 0.0
+
+    // The clock starts with the first sound, however quiet.
+    r.listen_for(2100.0, square_wave(1600, 0.0001))
+    assert !r.a.capsule.opening
+    assert r.a.capsule.ms < 100.0
+    r.a.cancel()
+
+    // Words spoken before that are lost, so the message says why there is no text.
+    r.a.opened = 0.0
+    r.listen_for(1000.0, square_wave(1600, 0.0))
+    r.a.accept()
+    r.a.transcribe()
+    assert r.a.capsule.notice == "No sound from the microphone yet"
+
+    // A muted microphone sends zeros for good, and the recorder stops waiting for it.
+    r.a.pcm.clear()
+    r.listen_for(2600.0, square_wave(1600, 0.0))
+    assert !r.a.capsule.opening
+    r.a.accept()
+    r.a.transcribe()
+    assert r.a.capsule.notice == "The microphone sends no sound"
+
+    // The faintest noise shows that the microphone works.
+    r.a.pcm.clear()
+    r.listen_for(1000.0, square_wave(1600, 0.0001))
+    r.a.accept()
+    r.a.transcribe()
+    assert r.a.capsule.notice == "No speech heard"
+
+    r.a.opened = 0.0
+    r.listen_for(4900.0, [])
+    assert r.a.phase is .Listening
+    r.listen_for(5100.0, [])
+    assert r.a.phase is .Idle
+    assert r.a.capsule.notice == "No microphone"
     r.close()
 }
 
@@ -491,6 +740,82 @@ priv fn correction_story(root: str) needs { DictationTest } fails { std.sys.IoEr
     r.close()
 }
 
+/// Counts how often the app asked whether the model may stay, and how often it asked for the model.
+priv fn Rig.asked(r: Rig) -> (u64, u64) needs { DictationTest } {
+    let rests: u64 = 0
+    let loads: u64 = 0
+    while r.jobs.try_recv() is .Ok(job) {
+        if job is .Rest { rests += 1 }
+        if job is .Load { .. } { loads += 1 }
+        drop_speech_job(move job)
+    }
+    (rests, loads)
+}
+
+priv fn rest_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.load_engine()
+    r.a.on_speech_event(.Loaded { request: r.a.load_request, ms: 1, gpu: -1 })
+    assert r.asked() == (0, 1)
+
+    // After ten idle minutes, the app asks once a minute whether the model may stay.
+    let due = r.a.rest_at
+    assert due - now_ms() > 599000.0 && due - now_ms() <= 600000.0
+    assert r.a.patience(due - 5000.0) == .Some(5000.0)
+    r.a.tick(due - 1.0, 16.0)
+    assert r.asked() == (0, 0)
+    r.a.tick(due, 16.0)
+    assert r.asked() == (1, 0)
+    assert r.a.patience(due) == .Some(60000.0)
+    r.a.tick(due + 59999.0, 16.0)
+    assert r.asked() == (0, 0)
+    r.a.tick(due + 60000.0, 16.0)
+    assert r.asked() == (1, 0)
+
+    // A dictation starts the ten minutes over, and nobody asks while it goes on.
+    r.dictate(0.1)
+    let _ = r.sent()
+    r.a.tick(due + 200000.0, 16.0)
+    assert r.asked() == (0, 0)
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "hello" })
+    r.a.cancel()
+    assert r.a.rest_at - now_ms() > 599000.0
+
+    // Once the model had to go, there is nothing left to ask about.
+    r.a.on_speech_event(.Unloaded)
+    assert !r.a.engine_loaded && !r.a.engine_warm
+    assert r.a.active_device == ""
+    assert r.a.patience(now_ms()) == .None
+    r.a.tick(now_ms() + 700000.0, 16.0)
+    assert r.asked() == (0, 0)
+
+    // A key can come down while the model is leaving. The load it asked for still counts.
+    r.a.load_engine()
+    r.a.on_speech_event(.Unloaded)
+    r.a.on_speech_event(.Loaded { request: r.a.load_request, ms: 1, gpu: -1 })
+    assert r.a.engine_loaded && r.a.engine_warm
+    let _ = r.asked()
+    r.a.tick(r.a.rest_at, 16.0)
+    assert r.asked() == (1, 0)
+    r.close()
+}
+
+test "an idle model may stay, and the app keeps asking" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try rest_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 test "a failed dictation is kept until a retry succeeds" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
@@ -504,12 +829,51 @@ test "a failed dictation is kept until a retry succeeds" {
     }
 }
 
+test "transcription starts at key release and late speech restarts it" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try early_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "a soft last word at a quiet microphone is not lost" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try soft_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 test "a lost model or microphone keeps finished speech, and clear drops it" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try loss_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+test "the recorder waits for a microphone that opens slowly" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try opening_story(dir.path())
                 dir.close()?
                 ran?
             }
@@ -549,6 +913,78 @@ test "a correction in History updates the dictation and offers its words" {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try correction_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // 1. Back-to-back during Transcribing: first finishes while second listens, both type together.
+    r.dictate(0.1)
+    let job1 = r.a.job
+    assert r.sent() == [32000]
+    r.a.carry_over()
+    r.a.phase = .Listening
+    assert r.a.bg_job == job1
+    r.a.on_speech_event(.Text { job: job1, ms: 1, text: "first" })
+    assert r.a.bg_job == 0 && r.a.queued_text == ["First "]
+    r.dictate(0.1)
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "second" })
+    assert r.a.phase is .Typing && r.a.typing_text == "First Second "
+    r.a.cancel()
+
+    // 2. Slow first finishes only after second ends: second waits, then runs, then both type in order.
+    r.dictate(0.1)
+    let slow1 = r.a.job
+    let _ = r.sent()
+    r.a.carry_over()
+    r.a.phase = .Listening
+    r.dictate(0.1)
+    assert r.a.phase is .Transcribing && r.a.waiting_bg
+    assert r.sent() == []
+    r.a.on_speech_event(.Text { job: slow1, ms: 1, text: "slow first" })
+    assert !r.a.waiting_bg && r.a.bg_job == 0
+    assert r.sent() == [32000]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "next" })
+    assert r.a.phase is .Typing && r.a.typing_text == "Slow first Next "
+    r.a.cancel()
+
+    // 3. Back-to-back during Ending preserves a finished early transcript without re-running it.
+    r.let_go(true)
+    let _ = r.sent()
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "early one" })
+    r.a.carry_over()
+    assert r.a.bg_job == 0 && r.a.queued_text == ["Early one "]
+    // An accidental short tap right after still flushes the queued transcript.
+    r.a.phase = .Listening
+    r.a.held = true
+    r.a.began = now_ms() - 50.0
+    r.a.tapped = 0.0
+    r.a.accept()
+    assert r.a.phase is .Typing && r.a.typing_text == "Early one "
+
+    // 4. Back-to-back during Typing preserves unsent text when interrupted mid-typing.
+    r.a.carry_over()
+    r.a.phase = .Listening
+    assert r.a.queued_text == ["Early one "]
+    r.a.focus_moved("other-window")
+    assert r.a.queued_text.is_empty() && r.a.bg_focus_changed
+    r.a.cancel()
+    r.close()
+}
+
+test "back-to-back dictations carry over without losing text" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try back_to_back_story(dir.path())
                 dir.close()?
                 ran?
             }

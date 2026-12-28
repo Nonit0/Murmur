@@ -120,6 +120,7 @@ pub struct Scene {
     pub mics: Vec<str>
     pub language: str
     pub languages: Vec<str>
+    /// The key to hold. Empty when there is none.
     pub shortcut: str
     pub now: i64
     pub offset: i64
@@ -525,7 +526,9 @@ priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics
         v.hit_in(b, view, .CloseFind)
     }
     if v.rows.is_empty() {
-        let text = if history.is_empty() { "Nothing here yet. Hold ${s.shortcut} and speak." } else { "No matching dictations." }
+        let text = if !history.is_empty() { "No matching dictations." }
+            else if s.shortcut.is_empty() { "Nothing here yet. Click Try dictation and speak." }
+            else { "Nothing here yet. Hold ${s.shortcut} and speak." }
         let y = top + head + m.e * 1.7
         for line in k.fonts.wrap(mono(m.e), text, w) {
             let _ = k.fonts.put(mut c, mono(m.e), line, x, y, 0xfff3ecffu32)
@@ -720,10 +723,13 @@ priv fn choices(s: Scene, what: Target) -> (str, Vec<str>) {
         .Gpu => (s.gpu.clone(), s.gpus.clone()),
         .Mic => (s.mic.clone(), s.mics.clone()),
         .Language => (s.language.clone(), s.languages.clone()),
-        .PasteShortcut => (s.paste_shortcut.clone(), s.paste_shortcuts.clone()),
-        _ => (s.shortcut.clone(), s.shortcuts.clone()),
+        .PasteShortcut => (key_text(s.paste_shortcut), s.paste_shortcuts.clone()),
+        _ => (key_text(s.shortcut), s.shortcuts.clone()),
     }
 }
+
+/// What to write for a shortcut that may not have a key.
+priv fn key_text(key: str) -> str { if key.is_empty() { "Not set" } else { key.clone() } }
 
 /// The row and the column of setting `i`, and how many columns there are.
 priv fn settings_cell(m: Metrics, i: u64) -> (u64, u64, u64) {
@@ -872,6 +878,11 @@ priv fn Window.draw_foot(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     let x = x0
     k.art.icon(mut c, .Mic, x + size * 0.68, cy, size * 1.35, size * 1.35, 0xfa3950ffu32)
     x += size * 1.36 + gap
+    if s.shortcut.is_empty() {
+        let used = k.fonts.put(mut c, small, "No key set", x, cy, color)
+        v.hit(Rect { x: x0, y: cy - size, w: x + used - x0, h: size * 2.0 }, .Hint)
+        return
+    }
     let _ = k.fonts.put(mut c, small, "Hold", x, cy, color)
     x += hold + gap
     let kr = mid(x, cy, key_w, key.size * 1.64 + m.px * 3.0).snap()

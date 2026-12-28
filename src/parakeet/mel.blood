@@ -56,10 +56,28 @@ pub fn ParakeetFft.run(f: ParakeetFft, mut re: [f32], mut im: [f32]) {
 /// How many mel frames `samples` samples produce.
 pub fn pk_mel_frames(samples: u64) -> u64 { samples / PK_HOP + 1 }
 
+/// Nonzero bin span in each mel band.
+priv fn pk_filter_spans(filters: ParakeetFilters, bands: u64) -> Vec<(u64, u64)> {
+    let spans: Vec<(u64, u64)> = []
+    for b in 0..bands {
+        let first = filters.bins
+        let last: u64 = 0
+        for k in 0..filters.bins {
+            if filters.weights[b * filters.bins + k] != 0.0f32 {
+                first = std.num.min(first, k)
+                last = k + 1
+            }
+        }
+        spans.push((std.num.min(first, last), last))
+    }
+    spans
+}
+
 /// Normalized log-mel frames, one row of `bands` values per frame.
 pub fn pk_log_mel(pcm: [f32], filters: ParakeetFilters) -> Vec<f32> needs { std.tasks.Tasks } {
     let size = (filters.bins - 1) * 2
     let bands = filters.weights.len() / filters.bins
+    let spans = pk_filter_spans(filters, bands)
     let lead = size / 2
     let sound = Vec.filled<f32>(pcm.len() + size, 0.0f32)
     for i in 0..pcm.len() { sound[lead + i] = pcm[i] - if i == 0 { 0.0f32 } else { PK_PREEMPHASIS * pcm[i - 1] } }
@@ -80,8 +98,9 @@ pub fn pk_log_mel(pcm: [f32], filters: ParakeetFilters) -> Vec<f32> needs { std.
             fft.run(mut re, mut im)
             for k in 0..filters.bins { re[k] = re[k] * re[k] + im[k] * im[k] }
             for b in 0..bands {
+                let (first, last) = spans[b]
                 let sum: f64 = 0.0
-                for k in 0..filters.bins { sum += (re[k] * filters.weights[b * filters.bins + k]).to_f64() }
+                for k in first..last { sum += (re[k] * filters.weights[b * filters.bins + k]).to_f64() }
                 rows[t * bands + b] = std.f64.ln(sum + PK_LOG_GUARD).to_f32()
             }
         }

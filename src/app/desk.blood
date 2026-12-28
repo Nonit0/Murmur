@@ -81,3 +81,21 @@ pub fn Desk.type_start(mut d: Desk, text: [u32]) -> bool needs { Platform } { if
 pub fn Desk.type_paste(mut d: Desk) -> bool needs { Platform } { if d.on_x11() { d.x11[0].type_paste() } else { d.way[0].type_paste() } }
 pub fn Desk.type_step(mut d: Desk) -> bool needs { Platform } { if d.on_x11() { d.x11[0].type_step() } else { d.way[0].type_step() } }
 pub fn Desk.type_stop(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].type_stop() } else { d.way[0].type_stop() } }
+pub fn Desk.is_typing(d: Desk) -> bool { if d.on_x11() { d.x11[0].is_typing() } else { d.way[0].is_typing() } }
+pub fn Desk.type_cut(mut d: Desk) -> TypeCut needs { Platform } { if d.on_x11() { d.x11[0].type_cut() } else { d.way[0].type_cut() } }
+
+/// How `text` can reach the focused app. X11 lends keys to the characters that have none.
+pub fn Desk.type_way(d: Desk, text: [u32]) -> TypeWay { if d.on_x11() { .Keys } else { d.way[0].type_way(text) } }
+
+/// Whether the desktop tells which modifiers are down. It would mix them into the typed keys.
+pub fn Desk.watch_keys(mut d: Desk) -> bool needs { Platform } { d.on_x11() || d.way[0].watch_keys() }
+pub fn Desk.keys_down(mut d: Desk) -> bool needs { Platform } { if d.on_x11() { d.x11[0].keys_held() } else { d.way[0].keys_down() } }
+
+/// Whether `Clipboard` reaches the clipboard. The connection itself does on every other desktop.
+pub fn Desk.has_data_control(d: Desk) -> bool { !d.on_x11() && d.way[0].has_data_control() }
+pub fn Desk.clip_copy(mut d: Desk, text: str) -> bool needs { Platform } { if d.on_x11() { d.x11[0].write_text(text) } else { d.way[0].clip_copy(text) } }
+pub fn Desk.clip_paste(mut d: Desk) -> str needs { Platform } { if d.on_x11() { d.x11[0].paste() } else { d.way[0].clip_paste() } }
+
+pub fn Desk.is_kwin(d: Desk) -> bool { !d.on_x11() && d.way[0].is_kwin() }
+pub fn Desk.kwin_before(d: Desk, major: u32, minor: u32) -> bool { !d.on_x11() && d.way[0].kwin_before(major, minor) }
+pub fn Desk.set_kwin_version(mut d: Desk, major: u32, minor: u32) { if !d.on_x11() { d.way[0].set_kwin_version(major, minor) } }

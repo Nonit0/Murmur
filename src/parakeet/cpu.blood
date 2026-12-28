@@ -18,14 +18,6 @@ pub const PK_NEAR: u64 = 128
 @derive(Copy, Eq)
 pub enum ParakeetActivation { None, Relu, Silu }
 
-/// 2 to the power of each lane, built by placing the exponent bits.
-@inline(always)
-priv fn pk_power_of_two(n: simd<i32, 8>) -> simd<f32, 8> {
-    let raw: [u8; 32] = [0u8; 32]
-    std.simd.i32x8.store((n + std.simd.i32x8.splat(127)) << std.simd.i32x8.splat(23), mut raw, 0)
-    std.simd.f32x8.load(raw, 0)
-}
-
 /// e to the power of each lane. Inputs clamp to [-87, 88].
 @inline
 pub fn pk_exp(x: simd<f32, 8>) -> simd<f32, 8> {
@@ -44,7 +36,7 @@ pub fn pk_exp(x: simd<f32, 8>) -> simd<f32, 8> {
     p = std.simd.f32x8.fma(p, r, half)
     p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
     p = std.simd.f32x8.fma(p, r, std.simd.f32x8.splat(1.0f32))
-    p * pk_power_of_two(n)
+    p * power_of_two(n)
 }
 
 @inline
@@ -535,14 +527,14 @@ priv fn pk_subsample(file: [u8], s: ParakeetStem<ParakeetTensor>, mel: [f32], ba
 }
 
 /// Encodes mel frames and projects them for the joint network, one row per 80 ms.
-pub fn pk_cpu_encode(file: [u8], net: ParakeetEncoder, h: ParakeetShape, mel: [f32], abort: std.sync.Atomic<bool>) -> Vec<f32> needs { std.tasks.Tasks } fails { ParakeetError } {
+pub fn pk_cpu_encode(file: [u8], net: ParakeetEncoder, h: ParakeetShape, mel: [f32], abort: AbortFlag) -> Vec<f32> needs { std.tasks.Tasks } fails { ParakeetError } {
     let hidden = pk_subsample(file, net.stem, mel, h.mels)
     let positions = pk_positions(pk_reach(hidden.len() / h.state), h.state)
     for block in net.blocks {
-        if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+        if abort.is_set() { fail ParakeetError.Cancelled }
         pk_feed_forward(file, block.before, mut hidden)
         pk_attend(file, block.attention, positions, h.heads, mut hidden)
-        if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+        if abort.is_set() { fail ParakeetError.Cancelled }
         pk_mix_frames(file, block.mixer, mut hidden)
         pk_feed_forward(file, block.after, mut hidden)
         hidden = pk_layer_norm(file, block.norm, hidden)

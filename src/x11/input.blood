@@ -210,6 +210,18 @@ pub fn X11.type_stop(mut x: X11) needs { std.sys.Clock } {
     if !x.lent.is_empty() { x.give_back = now_ms() + X_LEND_MS }
 }
 
+pub fn X11.is_typing(x: X11) -> bool { x.typist.is_some() }
+
+/// Ends typing for a new dictation, and tells what the app does not have yet. The last key still gets its time.
+pub fn X11.type_cut(mut x: X11) -> TypeCut needs { std.sys.Clock } {
+    let left = match x.typist {
+        .Some(t) => if t.paste { .UnsentPaste } else if t.at < t.text.len() { .Unsent { text: chars_text(t.text[t.at..]) } } else { .Finished },
+        .None => TypeCut.Finished,
+    }
+    if !(left is .Finished) { x.type_stop() }
+    left
+}
+
 /// Presses the next key. Returns false once the last one has had time to arrive.
 pub fn X11.type_step(mut x: X11) -> bool needs { X11Os } {
     let taken = std.mem.replace(mut x.typist, .None)
@@ -285,7 +297,7 @@ priv fn X11.cover(mut x: X11, mut t: XTypist, now: f64) -> bool {
     while t.until < t.text.len() {
         let c = t.text[t.until]
         let low = lent_char(c)
-        if !is_text(c) || x.stroke_of(t, c).is_some() || fresh.any(|f| f.1 == low) {
+        if !is_printable(c) || x.stroke_of(t, c).is_some() || fresh.any(|f| f.1 == low) {
             t.until += 1
             continue
         }
@@ -312,7 +324,7 @@ priv fn X11.cover(mut x: X11, mut t: XTypist, now: f64) -> bool {
     false
 }
 
-priv fn is_text(c: u32) -> bool { (c >= 0x20 && c <= 0x7e) || is_typeable(c) }
+priv fn is_printable(c: u32) -> bool { (c >= 0x20 && c <= 0x7e) || is_typeable(c) }
 
 priv fn X11.tap(mut x: X11, stroke: XStroke) {
     let shift = x.code_of([SYM_SHIFT_L])

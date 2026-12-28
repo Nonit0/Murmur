@@ -86,7 +86,8 @@ pub fn Fonts.put(mut f: Fonts, mut c: Canvas, t: Type, text: str, x: f64, cy: f6
 /// Cuts a line short with an ellipsis when it is wider than `max`.
 pub fn Fonts.fit(mut f: Fonts, t: Type, text: str, max: f64) -> str needs { FontHost } {
     let run = f.shape(t, text)
-    if run.width <= max { return text.clone() }
+    // A box made for this very text can come out a hair too narrow after its padding is taken off again.
+    if run.width <= max + 0.01 { return text.clone() }
     let room = max - f.width(t, "…")
     let end: u64 = 0
     for p in run.glyphs {

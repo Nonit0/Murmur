@@ -263,11 +263,7 @@ test "non-blocking clipboard peer writes never stall the main thread and finish 
                 let t0 = std.sys.Clock.now()
                 assert test_wl_send_fd(srv_raw, send_ev.finish(), p.w)
                 let _ = ClipOs.close_fd(p.w)
-                for _ in 0..20 {
-                    c.pump()
-                    if c.has_writes() { break }
-                    std.sys.Clock.sleep(std.time.millis(5))
-                }
+                c.pump()
                 let elapsed_ms = (std.sys.Clock.now() - t0) / 1000000
                 assert elapsed_ms < 200
                 assert c.has_writes()
@@ -294,11 +290,7 @@ test "non-blocking clipboard peer writes never stall the main thread and finish 
                 assert c.is_open()
                 let bad_hdr: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 4u8, 0u8]
                 assert test_wl_send_fd(srv_raw, bad_hdr, -1)
-                for _ in 0..20 {
-                    c.pump()
-                    if !c.is_open() { break }
-                    std.sys.Clock.sleep(std.time.millis(5))
-                }
+                c.pump()
                 assert !c.is_open()
                 c.close()
                 passed = true
@@ -469,7 +461,10 @@ test "cancelling a stalled HTTP download aborts immediately instead of waiting f
                 let dl_progress = progress.share()
                 let dl_checking = checking.share()
                 let dl = fork { run_cancellable_download(paths, model, dl_cancel, dl_progress, dl_checking, 0) }
-                std.sys.Clock.sleep(std.time.millis(120))
+                // Cancel once the first bytes are in, so the download is stuck waiting for more.
+                for _ in 0..2000 {
+                    if std.sync.Shared.with(progress, |a| a.load(.Relaxed)) == 3 || srv_stop.token().wait_timeout(1000000) { break }
+                }
                 cancel.cancel()
                 let result = std.tasks.Task.join_ok(move dl)
                 stop_srv.cancel()
@@ -504,12 +499,97 @@ priv fn run_download(p: Paths, m: Model) -> FetchState needs { http.Client, std.
 }
 
 test "release tail waits for delayed speech and caps on noise" {
-    assert !tail_done(1000.0, 0.0, 1150.0)
-    assert tail_done(1000.0, 0.0, 1220.0)
-    assert !tail_done(1000.0, 1210.0, 1220.0)
-    assert !tail_done(1000.0, 1260.0, 1350.0)
-    assert tail_done(1000.0, 1260.0, 1380.0)
-    assert tail_done(1000.0, 1440.0, 1450.0)
+    assert !tail_done(1000.0, 0.0, TAIL_MS, 1150.0)
+    assert tail_done(1000.0, 0.0, TAIL_MS, 1220.0)
+    assert !tail_done(1000.0, 1210.0, TAIL_MS, 1220.0)
+    assert !tail_done(1000.0, 1100.0, TAIL_MS, 1349.0)
+    assert tail_done(1000.0, 1100.0, TAIL_MS, 1350.0)
+    assert !tail_done(1000.0, 1440.0, TAIL_MS, 1449.0)
+    assert tail_done(1000.0, 1440.0, TAIL_MS, 1450.0)
+    assert tail_wait_ms(TailHint {}) == 220.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(21.0), slow_open: true }) == 220.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(21.0) }) == 61.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(21.0), early_ready: true }) == 46.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(10.0), early_ready: true }) == 45.0
+    assert tail_wait_ms(TailHint { mic_latency: .Some(250.0) }) == 220.0
+    assert tail_remaining_ms(1000.0, 0.0, 60.0, 1020.0) == 40.0
+    assert tail_remaining_ms(1000.0, 0.0, 60.0, 1060.0) == 0.0
+    assert tail_remaining_ms(1000.0, 1050.0, 60.0, 1060.0) == 240.0
+    assert tail_remaining_ms(1000.0, 980.0, 60.0, 1000.0) == 100.0
+    assert tail_remaining_ms(1000.0, 900.0, 60.0, 1000.0) == 60.0
+
+    // Quiet is twice the lowest level of the room, but never as loud as speech. For a quiet voice, everything shrinks alike.
+    for (room, limit) in [(0.001f32, 0.003f64), (0.004f32, 0.008f64), (0.2f32, 0.012f64)] {
+        let pcm: Vec<f32> = []
+        for i in 0..8160 {
+            let level = if i < 1920 { 0.0f32 } else if i < 4800 { room } else { 0.2f32 }
+            pcm.push(if i % 2 == 0 { level } else { -level })
+        }
+        assert std.f64.abs(quiet_limit(pcm) / limit - 1.0) < 0.05
+        for i in 0..pcm.len() { pcm[i] = pcm[i] * 0.05f32 }
+        assert std.f64.abs(quiet_limit(pcm) / std.f64.clamp(room.to_f64() * 0.1, 0.0003, 0.0012) - 1.0) < 0.05
+    }
+}
+
+/// Noise without a pitch, up to 0.3 loud.
+priv fn hiss(samples: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(samples)
+    let seed: u64 = 1
+    for _ in 0..samples {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        out.push(((seed.to_f64() / 1073741824.0 - 1.0) * 0.3).to_f32())
+    }
+    out
+}
+
+test "late speech is told from key clicks and rumble" {
+    // A tone of 25 Hz, as loud as the voice. It repeats itself too.
+    let rumble: Vec<f32> = []
+    for i in 0..3520 { rumble.push((std.f64.sin(i.to_f64() * 0.01) * 0.05).to_f32()) }
+    assert loudest(rumble) > 0.03
+    assert !has_voice(rumble, 0.003)
+    for period in [44u64, 80, 160, 220] {
+        let voice: Vec<f32> = []
+        for i in 0..3520 { voice.push(if i < 1920 || i >= 3200 { 0.0005f32 } else if i % period < period / 3 { 0.05f32 } else { -0.03f32 }) }
+        assert has_voice(voice, 0.003)
+        assert !has_voice(voice, 0.06)
+        for i in 0..voice.len() { voice[i] = voice[i] + rumble[i] }
+        assert has_voice(voice, 0.003)
+    }
+    // A click is a burst of noise that dies away.
+    let click = hiss(3520)
+    for i in 0..click.len() { click[i] = (click[i].to_f64() * std.f64.exp(-(i.to_f64()) / 500.0)).to_f32() }
+    assert loudest(click) > 0.1
+    assert !has_voice(click, 0.003)
+    assert !has_voice([], 0.003)
+}
+
+test "a quiet microphone still holds speech, and a quiet room does not" {
+    // A voice that says four syllables in a room at one twentieth of its level.
+    let speech = hiss(32000)
+    for i in 0..speech.len() {
+        let voice = if i % 6400 < 3200 || i < 6400 { 0.0 } else if i % 130 < 40 { 0.06 } else { -0.03 }
+        speech[i] = (speech[i].to_f64() * 0.01 + voice).to_f32()
+    }
+    let room = hiss(32000)
+    let hum: Vec<f32> = []
+    for i in 0..32000 { hum.push((std.f64.sin(i.to_f64() * 0.0471) * 0.1 + std.f64.sin(i.to_f64() * 0.0942) * 0.05).to_f32()) }
+    let loud = loudest(speech)
+    for level in [0.1f64, 0.0029, 0.001, 0.0005] {
+        assert holds_speech(turned_down(speech, level / loud))
+        if level >= SPEECH_PEAK { continue }
+        assert !holds_speech(turned_down(room, level / loudest(room)))
+        assert !holds_speech(turned_down(hum, level / loudest(hum)))
+    }
+    assert !holds_speech(turned_down(speech, 0.0001 / loud))
+    assert !holds_speech(Vec.filled<f32>(32000, 0.0f32))
+    assert !holds_speech([])
+}
+
+priv fn turned_down(pcm: [f32], gain: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for s in pcm { out.push((s.to_f64() * gain).to_f32()) }
+    out
 }
 
 test "first download fits available video memory" {
@@ -534,6 +614,40 @@ test "active window events name each window, and nothing else does" {
     let events = "windowtitlev2>>5634a1,activewindowv2>>no\nactivewindow>>code,notes\nactivewindowv2>>5634a1\nactivewindowv2>>\nactivewindowv2>>5634b2\n"
     assert active_windows(events) == ["5634a1", "", "5634b2"]
     assert active_windows("openwindow>>5634a1,1,code,notes\n").is_empty()
+}
+
+/// Whether a start gets the control socket, which it lets go of again.
+priv fn gets_socket(path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let claimed = try claim_socket(path)
+    match move claimed {
+        .Ok(.Some(fd)) => {
+            std.sys.Net.close(move fd) ?? ()
+            true
+        },
+        .Ok(.None) => false,
+        .Err(_) => false,
+    }
+}
+
+test "of two Murmurs that start together only one gets the control socket" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "murmur-socket")?
+        let path = std.path.join(dir.path(), "murmur.sock")
+        let claimed = try claim_socket(path)
+        match move claimed {
+            .Ok(.Some(first)) => {
+                assert !gets_socket(path)
+                std.sys.Net.close(move first) ?? ()
+            },
+            .Ok(.None) => assert false,
+            .Err(_) => assert false,
+        }
+        // The file is still there, as after a crash.
+        assert std.sys.Fs.exists(path) ?? false
+        assert gets_socket(path)
+        assert !gets_socket(std.path.join(dir.path(), "missing/murmur.sock"))
+        dir.close()?
+    }
 }
 
 test "unbinding the dictation key leaves cancellation available" {

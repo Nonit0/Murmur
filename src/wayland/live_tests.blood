@@ -258,7 +258,7 @@ test "live: dictation keeps the clipboard until an explicit copy" {
             let root = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
             assert path == std.path.join(root, std.sys.Env.var("WAYLAND_DISPLAY") ?? "")
             let paths = Paths { config: root.clone(), data: root.clone(), runtime: root.clone() }
-            let speech = Speech.start(false)?
+            let speech = Speech.start(SpeechOptions {})?
             let .Some(hands) = connect() else { speech.close(); return }
             let a = App.start(move paths, Desk.of_wayland(move hands), move speech)?
             let .Some(w) = connect() else { a.finish(); return }

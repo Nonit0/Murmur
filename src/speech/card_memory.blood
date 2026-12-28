@@ -1,0 +1,105 @@
+/// Video memory that gives way. The driver moves it to RAM when another program needs the card, so a model
+/// nobody is using can stay loaded without keeping anyone out.
+namespace murmur
+
+/// `CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS`: the driver can move memory while the card works.
+priv const CAN_GIVE_WAY: u64 = 89
+/// `CU_MEM_ATTACH_GLOBAL`
+priv const ANY_STREAM: u64 = 1
+/// 50 ms. Asking for memory that is still on the card takes about 2 ms, even while other programs keep the card busy.
+priv const IN_PLACE_NS: u64 = 50000000
+
+/// One allocation: its address and its size in bytes.
+@derive(Copy)
+pub struct CardBlock { pub at: u64 = 0, pub size: u64 = 0 }
+
+/// The driver calls behind it, and the card they work on. When `give_way` is 0, memory is plain and stays put.
+@derive(Copy)
+pub struct CardMemory {
+    plain: u64
+    release: u64
+    give_way: u64
+    fetch: u64
+    attribute: u64
+    info: u64
+    settle: u64
+    device: u64
+}
+
+pub fn CardMemory.find(lib: std.ffi.MutPtr<u8>) -> CardMemory needs { CudaOs } {
+    CardMemory {
+        plain: CudaOs.sym(lib, c"cuMemAlloc_v2"),
+        release: CudaOs.sym(lib, c"cuMemFree_v2"),
+        give_way: CudaOs.sym(lib, c"cuMemAllocManaged"),
+        fetch: CudaOs.sym(lib, c"cuMemPrefetchAsync"),
+        attribute: CudaOs.sym(lib, c"cuDeviceGetAttribute"),
+        info: CudaOs.sym(lib, c"cuMemGetInfo_v2"),
+        settle: CudaOs.sym(lib, c"cuCtxSynchronize"),
+        device: 0,
+    }
+}
+
+/// Whether the driver has every call that plain memory needs.
+pub fn CardMemory.is_complete(m: CardMemory) -> bool {
+    m.plain != 0 && m.release != 0 && m.attribute != 0 && m.info != 0 && m.settle != 0
+}
+
+/// The same calls for one card, with plain memory if its driver cannot move any.
+pub fn CardMemory.on(m: CardMemory, device: u64) -> CardMemory needs { CudaOs } {
+    let can: [i32; 1] = [0]
+    let _ = CudaOs.read_attribute(m.attribute, mut can, CAN_GIVE_WAY, device)
+    let give_way: u64 = if can[0] == 0 || m.fetch == 0 { 0 } else { m.give_way }
+    CardMemory { device, give_way, ..m }
+}
+
+/// Takes `size` bytes on the card and answers the driver's code. Once the driver refuses memory that gives way,
+/// the model has to leave when it rests, so the rest of it is plain too.
+pub fn CardMemory.take(mut m: CardMemory, mut block: CardBlock, size: u64) -> i32 needs { CudaOs } {
+    let at: [u64; 1] = [0]
+    if m.give_way != 0 {
+        if CudaOs.read_word_two(m.give_way, mut at, size, ANY_STREAM) == 0 {
+            if CudaOs.call_four(m.fetch, at[0], size, m.device, 0) == 0 {
+                block = CardBlock { at: at[0], size }
+                return 0
+            }
+            let _ = CudaOs.call_one(m.release, at[0])
+        }
+        m.give_way = 0
+    }
+    let code = CudaOs.read_word_of(m.plain, mut at, size)
+    if code == 0 { block = CardBlock { at: at[0], size } }
+    code
+}
+
+/// Gives a block back. An empty one is fine.
+pub fn CardMemory.free(m: CardMemory, block: CardBlock) -> i32 needs { CudaOs } {
+    if block.at == 0 { 0 } else { CudaOs.call_one(m.release, block.at) }
+}
+
+/// Brings back what other programs pushed out. Answers false when the card has no room for all of it.
+priv fn CardMemory.bring_back(m: CardMemory, blocks: [CardBlock]) -> bool needs { CudaOs, std.sys.Clock } {
+    if m.give_way == 0 { return true }
+    // Without enough room, one part of the model pushes out another, so a second round takes long as well.
+    for _ in 0..2 {
+        let start = std.sys.Clock.now()
+        for b in blocks { if b.at != 0 { let _ = CudaOs.call_four(m.fetch, b.at, b.size, m.device, 0) } }
+        if CudaOs.call(m.settle) != 0 { return false }
+        if std.sys.Clock.now() - start < IN_PLACE_NS { return true }
+    }
+    false
+}
+
+/// Whether a quarter of the card is free.
+priv fn CardMemory.has_room(m: CardMemory) -> bool needs { CudaOs } {
+    let free: [u64; 1] = [0]
+    let total: [u64; 1] = [0]
+    CudaOs.read_memory(m.info, mut free, mut total) == 0 && free[0] >= total[0] / 4
+}
+
+/// Why the model in `blocks` has to leave the card, or nothing when all of it is there and may stay.
+/// A `resting` model must also leave enough room for other programs.
+pub fn CardMemory.must_go(m: CardMemory, blocks: [CardBlock], resting: bool) -> Option<str> needs { CudaOs, std.sys.Clock } {
+    if resting && m.give_way == 0 { return .Some("its driver cannot move it out of the way") }
+    let fits = if resting { m.has_room() && m.bring_back(blocks) && m.has_room() } else { m.bring_back(blocks) }
+    if fits { .None } else { .Some("its card is short on memory") }
+}

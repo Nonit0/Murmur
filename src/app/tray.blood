@@ -16,6 +16,8 @@ priv const TRAY_READS_PER_PUMP: u64 = 32
 priv const TRAY_MAX_BACKLOG: u64 = 8388608
 priv const TRAY_CONNECT_NS: u64 = 2000000000
 priv const TRAY_PORTAL_NS: u64 = 300000000
+/// KWin took 290 ms to answer during a login.
+priv const TRAY_KWIN_NS: u64 = 3000000000
 
 pub const DBUS_NAME: str = "org.freedesktop.DBus"
 pub const DBUS_PATH: str = "/org/freedesktop/DBus"
@@ -502,6 +504,13 @@ priv fn connect_bus_socket(label: str) -> Option<std.os.Fd> needs { std.sys.Env,
     if places.is_empty() {
         places.push(.Path { path: std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", "bus") })
     }
+    let sock = connect_first(places)
+    if sock.is_none() { log("no session bus for $label") }
+    sock
+}
+
+/// Connects to the first bus that answers.
+pub fn connect_first(places: [BusAddress]) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Net, std.os.Libc } {
     for place in places {
         let got = match place {
             .Path { path } => (try std.sys.Unix.connect(path)).ok(),
@@ -509,7 +518,6 @@ priv fn connect_bus_socket(label: str) -> Option<std.os.Fd> needs { std.sys.Env,
         }
         if move got is .Some(sock) { return .Some(move sock) }
     }
-    log("no session bus for $label")
     .None
 }
 
@@ -519,7 +527,7 @@ pub fn BusClient.connect(deadline: u64, label: str) -> Option<BusClient> needs {
     BusClient.open(move sock, deadline, label)
 }
 
-/// Signs in on an already-connected session-bus socket.
+/// Signs in on an already-connected bus socket.
 pub fn BusClient.open(move sock: std.os.Fd, deadline: u64, label: str) -> Option<BusClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let c = BusClient {
         sock: move sock,
@@ -531,7 +539,7 @@ pub fn BusClient.open(move sock: std.os.Fd, deadline: u64, label: str) -> Option
         closed: false,
     }
     if (try std.sys.Net.set_nonblocking(c.sock, true)).is_err() || !c.sign_in(deadline) || !c.hello(deadline) {
-        log("session bus refused the $label connection")
+        log("the bus refused the $label connection")
         c.close()
         return .None
     }
@@ -585,7 +593,7 @@ pub fn BusClient.close(move c: BusClient) needs { std.sys.Net } {
 }
 
 pub fn BusClient.lose(mut c: BusClient, why: str) needs { std.sys.Stdio } {
-    if !c.closed { log("${c.label} lost the session bus: $why") }
+    if !c.closed { log("${c.label} lost the bus: $why") }
     c.closed = true
 }
 
@@ -763,6 +771,27 @@ pub fn Tray.reduced_motion(mut t: Tray) -> bool needs { std.sys.Net, std.sys.Pol
     }
     let r = std.bytes.Reader.new(m.body)
     m.kind == DBUS_RETURN && m.sig == "v" && bus_sig(mut r) == .Some("u") && bus_u32(mut r) == .Some(1)
+}
+
+/// KWin's major and minor version, waiting up to 3 s for the answer.
+pub fn Tray.kwin_version(mut t: Tray) -> Option<(u32, u32)> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let serial = t.bus.post(BusMsg { kind: DBUS_CALL, path: "/KWin", iface: "org.kde.KWin", member: "supportInformation", dest: "org.kde.KWin" })
+    let m = t.reply_by(serial, std.sys.Clock.now() + TRAY_KWIN_NS)?
+    let r = std.bytes.Reader.new(m.body)
+    kwin_version(bus_str(mut r)?)
+}
+
+/// Finds the version in KWin's support information, in a line such as "KWin version: 6.8.4".
+pub fn kwin_version(info: str) -> Option<(u32, u32)> {
+    let head = "KWin version: "
+    for line in info.lines() {
+        if !line.starts_with(head) { continue }
+        let version = line[head.len()..].clone()
+        let parts = version.split(".")
+        if parts.len() < 2 { return .None }
+        return .Some((std.num.parse_u32(parts[0]) ?? 0, std.num.parse_u32(parts[1]) ?? 0))
+    }
+    .None
 }
 
 /// Handles whatever the bus sent and sends what is queued, without blocking. Returns the tray events since the last call.

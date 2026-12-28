@@ -564,6 +564,35 @@ test "file descriptors nobody claims close with their message" {
     }
 }
 
+test "upstream latency pod converts quantum, rate, and nanoseconds to milliseconds" {
+    let in_dir = Pod.Object { kind: 0x4000d, id: PARAM_LATENCY, props: [pod_prop(LATENCY_DIRECTION, .Id(0)), pod_prop(LATENCY_MAX_NS, .Long(50000000))] }
+    assert parse_latency(in_dir).is_none()
+    let usb = Pod.Object {
+        kind: 0x4000d,
+        id: PARAM_LATENCY,
+        props: [
+            pod_prop(LATENCY_DIRECTION, .Id(1)),
+            pod_prop(LATENCY_MAX_QUANTUM, .Float(2.0f32)),
+            pod_prop(LATENCY_MAX_RATE, .Int(512)),
+            pod_prop(LATENCY_MAX_NS, .Long(0)),
+        ],
+    }
+    let .Some(lat) = parse_latency(usb) else { assert false; return }
+    let ms = latency_in_ms(lat, 512, 48000, 0)
+    assert std.f64.abs(ms - 32.0) < 0.05
+    let bt = Pod.Object {
+        kind: 0x4000d,
+        id: PARAM_LATENCY,
+        props: [
+            pod_prop(LATENCY_DIRECTION, .Id(1)),
+            pod_prop(LATENCY_MAX_QUANTUM, .Float(2.0f32)),
+            pod_prop(LATENCY_MAX_NS, .Long(120000000)),
+        ],
+    }
+    let .Some(bt_lat) = parse_latency(bt) else { assert false; return }
+    assert std.f64.abs(latency_in_ms(bt_lat, 512, 48000, 0) - 141.333) < 0.1
+}
+
 test "without PipeWire the microphone says so and stays closed" {
     let vars = std.sys.EnvMap.from([("XDG_RUNTIME_DIR", "/nonexistent")])?
     provide { std.sys.Host } {

@@ -473,28 +473,46 @@ test "a whole tiny model encodes, decodes and stops when asked" {
     let encoder = file.encoder()?
     let decoder = file.decoder()?
     let mel = pk_wobble(8 * 8 * 20, 7)
-    let go = std.sync.Atomic.new(false)
-    let stop = std.sync.Atomic.new(true)
-    provide { std.tasks.PoolTasks } {
-        let frames = pk_cpu_encode(raw, encoder, file.shape, mel, go)?
-        assert frames.len() == 20 * 32
-        for v in frames { assert v.is_finite() }
-        let tokens = pk_decode(raw, decoder, file.durations, file.shape.burst, frames, go)?
-        assert tokens.len() <= 20 * file.shape.burst
-        for token in tokens { assert token < 3 }
-        assert (try pk_cpu_encode(raw, encoder, file.shape, mel, stop)) is .Err(.Cancelled)
-        assert (try pk_decode(raw, decoder, file.durations, file.shape.burst, frames, stop)) is .Err(.Cancelled)
+    let go = AbortFlag.new()
+    let stop = AbortFlag.new()
+    stop.set(true)
+    let ok = try {
+        provide { std.tasks.PoolTasks } {
+            let frames = pk_cpu_encode(raw, encoder, file.shape, mel, go)?
+            assert frames.len() == 20 * 32
+            for v in frames { assert v.is_finite() }
+            let tokens = pk_decode(raw, decoder, file.durations, file.shape.burst, frames, go)?
+            assert tokens.len() <= 20 * file.shape.burst
+            for token in tokens { assert token < 3 }
+            assert (try pk_cpu_encode(raw, encoder, file.shape, mel, stop)) is .Err(.Cancelled)
+            assert (try pk_decode(raw, decoder, file.durations, file.shape.burst, frames, stop)) is .Err(.Cancelled)
+        }
     }
+    go.close()
+    stop.close()
+    assert ok.is_ok()
 }
 
 test "parakeet weights keep their values on the way to the card" {
-    let packed = pk_word_blocks(pk_hex(PK_GGML_BLOCK))
-    assert packed.len() == 36
-    assert packed[0..2] == pk_hex("161e")
-    assert packed[4..36] == pk_hex(PK_GGML_BLOCK)[2..34]
+    assert pk_ptx().contains(".visible .entry pad_q8(")
+    assert pk_ptx().contains(".visible .entry wide_q8(")
+    assert pk_ptx().contains(".visible .entry wide4_q8(")
+    assert pk_ptx().contains(".visible .entry bias_pair(")
+    assert pk_ptx().contains(".visible .entry embed_q8(")
+    assert pk_ptx().contains(".visible .entry lstm_q8(")
+    assert pk_ptx().contains(".visible .entry matvec_q8(")
+    assert pk_ptx().contains(".visible .entry argmax_tdt(")
     assert pk_half_bytes([1.0f32, -2.0f32]) == pk_hex("003c00c0")
     assert pk_float_bytes([1.0f32]) == pk_hex("0000803f")
     let taps = pk_turn_taps(pk_wobble(18, 1))
     assert taps[1] == pk_wobble(18, 1)[9]
     assert pk_turn_flat([1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32], 2, 3) == [1.0f32, 4.0f32, 2.0f32, 5.0f32, 3.0f32, 6.0f32]
+}
+
+test "Parakeet runs without the NVIDIA driver" {
+    provide { std.Unsafe } { provide { ParakeetCudaOs, CudaOs } { assert ParakeetCudaApi.open_library(c"libmurmur-missing.so").is_none() } }
+}
+
+test "Parakeet turns down a library that lacks the driver's functions" {
+    provide { std.Unsafe } { provide { ParakeetCudaOs, CudaOs } { assert ParakeetCudaApi.open_library(c"libc.so.6").is_none() } }
 }

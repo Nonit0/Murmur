@@ -2,8 +2,9 @@
 namespace murmur
 
 pub shareable extern service ParakeetCudaOs {
-    fn open(name: std.ffi.CStr, flags: i32) -> std.ffi.MutPtr<u8> = "dlopen"
-    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> std.ffi.MutPtr<u8> = "dlsym"
+    fn open(name: std.ffi.CStr, flags: i32) -> Option<std.ffi.MutPtr<u8>> = "dlopen"
+    /// A function's address, or 0 when the library lacks it.
+    fn sym(handle: std.ffi.MutPtr<u8>, name: std.ffi.CStr) -> u64 = "dlsym"
     fn close(handle: std.ffi.MutPtr<u8>) -> i32 = "dlclose"
     @indirect fn call(fp: u64) -> i32
     @indirect fn call_one(fp: u64, a: u64) -> i32
@@ -38,8 +39,7 @@ pub struct ParakeetCudaApi {
     context_use: u64
     context_wait: u64
     memory_info: u64
-    memory_alloc: u64
-    memory_free: u64
+    memory: CardMemory
     memory_fill: u64
     host_alloc: u64
     host_free: u64
@@ -72,33 +72,34 @@ priv const PK_FIRST_CAPACITY: u64 = 512
 priv const PK_WAIT_BLOCKS: u64 = 4
 
 /// Loads the driver, or returns `.None` on a machine without one.
-pub fn ParakeetCudaApi.open() -> Option<ParakeetCudaApi> needs { ParakeetCudaOs } {
-    let lib = ParakeetCudaOs.open(c"libcuda.so.1", PK_RTLD_NOW)
-    if lib.is_null() { return .None }
+pub fn ParakeetCudaApi.open() -> Option<ParakeetCudaApi> needs { ParakeetCudaOs, CudaOs } { ParakeetCudaApi.open_library(c"libcuda.so.1") }
+
+/// Takes the library's name so that tests can ask for one that is missing.
+pub fn ParakeetCudaApi.open_library(name: std.ffi.CStr) -> Option<ParakeetCudaApi> needs { ParakeetCudaOs, CudaOs } {
+    let .Some(lib) = ParakeetCudaOs.open(name, PK_RTLD_NOW) else { return .None }
     let api = ParakeetCudaApi {
         lib,
-        init: ParakeetCudaOs.sym(lib, c"cuInit").raw(),
-        device_count: ParakeetCudaOs.sym(lib, c"cuDeviceGetCount").raw(),
-        device_get: ParakeetCudaOs.sym(lib, c"cuDeviceGet").raw(),
-        device_name: ParakeetCudaOs.sym(lib, c"cuDeviceGetName").raw(),
-        device_bus: ParakeetCudaOs.sym(lib, c"cuDeviceGetPCIBusId").raw(),
-        device_attribute: ParakeetCudaOs.sym(lib, c"cuDeviceGetAttribute").raw(),
-        context_retain: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRetain").raw(),
-        context_release: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRelease_v2").raw(),
-        context_use: ParakeetCudaOs.sym(lib, c"cuCtxSetCurrent").raw(),
-        context_wait: ParakeetCudaOs.sym(lib, c"cuCtxSynchronize").raw(),
-        memory_info: ParakeetCudaOs.sym(lib, c"cuMemGetInfo_v2").raw(),
-        memory_alloc: ParakeetCudaOs.sym(lib, c"cuMemAlloc_v2").raw(),
-        memory_free: ParakeetCudaOs.sym(lib, c"cuMemFree_v2").raw(),
-        memory_fill: ParakeetCudaOs.sym(lib, c"cuMemsetD8_v2").raw(),
-        host_alloc: ParakeetCudaOs.sym(lib, c"cuMemAllocHost_v2").raw(),
-        host_free: ParakeetCudaOs.sym(lib, c"cuMemFreeHost").raw(),
-        upload: ParakeetCudaOs.sym(lib, c"cuMemcpyHtoD_v2").raw(),
-        download: ParakeetCudaOs.sym(lib, c"cuMemcpyDtoH_v2").raw(),
-        module_load: ParakeetCudaOs.sym(lib, c"cuModuleLoadDataEx").raw(),
-        module_unload: ParakeetCudaOs.sym(lib, c"cuModuleUnload").raw(),
-        module_kernel: ParakeetCudaOs.sym(lib, c"cuModuleGetFunction").raw(),
-        launch: ParakeetCudaOs.sym(lib, c"cuLaunchKernel").raw(),
+        init: ParakeetCudaOs.sym(lib, c"cuInit"),
+        device_count: ParakeetCudaOs.sym(lib, c"cuDeviceGetCount"),
+        device_get: ParakeetCudaOs.sym(lib, c"cuDeviceGet"),
+        device_name: ParakeetCudaOs.sym(lib, c"cuDeviceGetName"),
+        device_bus: ParakeetCudaOs.sym(lib, c"cuDeviceGetPCIBusId"),
+        device_attribute: ParakeetCudaOs.sym(lib, c"cuDeviceGetAttribute"),
+        context_retain: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRetain"),
+        context_release: ParakeetCudaOs.sym(lib, c"cuDevicePrimaryCtxRelease_v2"),
+        context_use: ParakeetCudaOs.sym(lib, c"cuCtxSetCurrent"),
+        context_wait: ParakeetCudaOs.sym(lib, c"cuCtxSynchronize"),
+        memory_info: ParakeetCudaOs.sym(lib, c"cuMemGetInfo_v2"),
+        memory: CardMemory.find(lib),
+        memory_fill: ParakeetCudaOs.sym(lib, c"cuMemsetD8_v2"),
+        host_alloc: ParakeetCudaOs.sym(lib, c"cuMemAllocHost_v2"),
+        host_free: ParakeetCudaOs.sym(lib, c"cuMemFreeHost"),
+        upload: ParakeetCudaOs.sym(lib, c"cuMemcpyHtoD_v2"),
+        download: ParakeetCudaOs.sym(lib, c"cuMemcpyDtoH_v2"),
+        module_load: ParakeetCudaOs.sym(lib, c"cuModuleLoadDataEx"),
+        module_unload: ParakeetCudaOs.sym(lib, c"cuModuleUnload"),
+        module_kernel: ParakeetCudaOs.sym(lib, c"cuModuleGetFunction"),
+        launch: ParakeetCudaOs.sym(lib, c"cuLaunchKernel"),
     }
     if !api.is_complete() || ParakeetCudaOs.call_one(api.init, 0) != 0 {
         api.close()
@@ -108,14 +109,14 @@ pub fn ParakeetCudaApi.open() -> Option<ParakeetCudaApi> needs { ParakeetCudaOs 
 }
 
 priv fn ParakeetCudaApi.is_complete(api: ParakeetCudaApi) -> bool {
-    let entries: [u64; 22] = [
+    let entries: [u64; 20] = [
         api.init, api.device_count, api.device_get, api.device_name, api.device_bus, api.device_attribute,
         api.context_retain, api.context_release, api.context_use, api.context_wait, api.memory_info,
-        api.memory_alloc, api.memory_free, api.memory_fill, api.host_alloc, api.host_free, api.upload,
+        api.memory_fill, api.host_alloc, api.host_free, api.upload,
         api.download, api.module_load, api.module_unload, api.module_kernel, api.launch,
     ]
     for entry in entries { if entry == 0 { return false } }
-    true
+    api.memory.is_complete()
 }
 
 pub fn ParakeetCudaApi.close(api: ParakeetCudaApi) needs { ParakeetCudaOs } { let _ = ParakeetCudaOs.close(api.lib) }
@@ -204,28 +205,13 @@ priv fn ParakeetPack.byte_len(p: ParakeetPack) -> u64 {
 
 priv fn ParakeetPack.build(p: ParakeetPack, file: [u8]) -> Vec<u8> {
     match p {
-        .Blocks(t) => pk_word_blocks(t.bytes(file)),
+        .Blocks(_) => [],
         .Halves(t) => pk_half_bytes(t.floats(file)),
         .Floats(t) => pk_float_bytes(t.floats(file)),
         .Taps(t) => pk_float_bytes(pk_turn_taps(t.floats(file))),
         .Flat { t, channels } => pk_half_bytes(pk_turn_flat(t.floats(file), channels, t.cols / channels)),
         .Mixer(m) => pk_float_bytes(pk_fold_batch_norm(file, m)),
     }
-}
-
-/// Pads Q8_0 blocks from 34 to 36 bytes, so that kernels can load whole words.
-priv fn pk_word_blocks(src: [u8]) -> Vec<u8> {
-    let blocks = src.len() / PK_BLOCK_BYTES
-    let out = Vec.filled<u8>(blocks * PK_CUDA_BLOCK, 0u8)
-    for b in 0..blocks {
-        let from = b * PK_BLOCK_BYTES
-        let to = b * PK_CUDA_BLOCK
-        for i in 0..2u64 {
-            out[to + i] = src[from + i]
-            std.simd.u8x16.store(std.simd.u8x16.load(src, from + 2 + i * 16), mut out, to + 4 + i * 16)
-        }
-    }
-    out
 }
 
 priv fn pk_half_bytes(values: [f32]) -> Vec<u8> {
@@ -325,7 +311,38 @@ priv fn ParakeetPlan.block(mut p: ParakeetPlan, b: ParakeetBlock) -> ParakeetCud
     }
 }
 
-@derive(Copy)
+priv struct ParakeetCudaLstm {
+    input: ParakeetCudaTensor
+    hidden: ParakeetCudaTensor
+    bias: ParakeetCudaTensor
+}
+
+priv struct ParakeetCudaDecoder {
+    embedding: ParakeetCudaTensor
+    lstm: Vec<ParakeetCudaLstm>
+    joint: ParakeetLinear<ParakeetCudaTensor>
+    logits: ParakeetLinear<ParakeetCudaTensor>
+}
+
+priv fn pk_decoder_on_gpu(d: ParakeetDecoder) -> bool {
+    if d.embedding.kind != .Q8_0 || d.joint.weight.kind != .Q8_0 || d.logits.weight.kind != .Q8_0 { return false }
+    if d.embedding.cols == 0 || d.embedding.cols % PK_BLOCK != 0 { return false }
+    for l in d.lstm {
+        if l.input.kind != .Q8_0 || l.hidden.kind != .Q8_0 { return false }
+    }
+    true
+}
+
+priv fn ParakeetPlan.decoder(mut p: ParakeetPlan, d: ParakeetDecoder) -> Option<ParakeetCudaDecoder> {
+    if !pk_decoder_on_gpu(d) { return .None }
+    .Some(ParakeetCudaDecoder {
+        embedding: p.matrix(d.embedding),
+        lstm: [ParakeetCudaLstm { input: p.matrix(l.input), hidden: p.matrix(l.hidden), bias: p.vector(l.bias) } for l in d.lstm],
+        joint: p.linear(d.joint),
+        logits: p.linear(d.logits),
+    })
+}
+
 priv struct ParakeetKernels {
     dequantize: u64 = 0
     multiply: u64 = 0
@@ -333,6 +350,14 @@ priv struct ParakeetKernels {
     normalize: u64 = 0
     mix: u64 = 0
     halve: u64 = 0
+    pad_q8: u64 = 0
+    bias_pair: u64 = 0
+    wide_q8: u64 = 0
+    wide4_q8: u64 = 0
+    embed_q8: u64 = 0
+    lstm_q8: u64 = 0
+    matvec_q8: u64 = 0
+    argmax_tdt: u64 = 0
 }
 
 /// Working memory for clips of up to `frames` encoder frames. Sizes are in `lay_out`.
@@ -357,6 +382,13 @@ priv struct ParakeetBuffers {
     weights: u64 = 0
     mixed: u64 = 0
     dense: u64 = 0
+    dec_x: u64 = 0
+    dec_h0: u64 = 0
+    dec_h1: u64 = 0
+    dec_c: u64 = 0
+    dec_said: u64 = 0
+    dec_scores: u64 = 0
+    dec_out: u64 = 0
     size: u64 = 0
 }
 
@@ -366,7 +398,9 @@ priv fn ParakeetBuffers.reserve(mut b: ParakeetBuffers, bytes: u64) -> u64 {
     at
 }
 
-priv fn ParakeetBuffers.lay_out(h: ParakeetShape, frames: u64, base: u64) -> ParakeetBuffers {
+priv fn ParakeetBuffers.block(b: ParakeetBuffers) -> CardBlock { CardBlock { at: b.base, size: b.size } }
+
+priv fn ParakeetBuffers.lay_out(h: ParakeetShape, frames: u64, score_rows: u64, base: u64) -> ParakeetBuffers {
     let b = ParakeetBuffers { base, frames }
     let state = h.state
     let stem = PK_STEM_BATCH + 1
@@ -375,24 +409,33 @@ priv fn ParakeetBuffers.lay_out(h: ParakeetShape, frames: u64, base: u64) -> Par
     b.stem_a = b.reserve(stem * 4 * h.mels / 2 * h.channels * 2)
     b.stem_b = b.reserve(stem * 2 * h.mels / 4 * h.channels * 2)
     b.stem_c = b.reserve(stem * 2 * h.mels / 4 * h.channels * 2)
-    b.hidden = b.reserve(frames * state * 4)
-    b.normed = b.reserve(frames * state * 2)
-    b.wide = b.reserve(frames * state * 8)
-    b.content = b.reserve(frames * state * 2)
-    b.place = b.reserve(frames * state * 2)
-    b.key = b.reserve(frames * state * 2)
-    b.value_t = b.reserve(frames * state * 2)
-    b.angles = b.reserve(frames * 2 * state * 2)
-    b.positions = b.reserve(frames * 2 * state * 2)
+    b.hidden = b.reserve((frames + 64) * state * 4)
+    b.normed = b.reserve((frames + 64) * state * 2)
+    b.wide = b.reserve((frames + 64) * state * 8)
+    b.content = b.reserve((frames + 64) * state * 2)
+    b.place = b.reserve((frames + 64) * state * 2)
+    b.key = b.reserve((frames + 64) * state * 2)
+    b.value_t = b.reserve((frames + 64) * state * 2)
+    b.angles = b.reserve((frames * 2 + 64) * state * 2)
+    b.positions = b.reserve((frames * 2 + 64) * state * 2)
     b.content_scores = b.reserve(h.heads * queries * frames * 4)
     b.place_scores = b.reserve(h.heads * queries * (frames + queries) * 4)
     b.weights = b.reserve(h.heads * queries * frames * 2)
-    b.mixed = b.reserve(frames * state * 2)
+    b.mixed = b.reserve((frames + 64) * state * 2)
     b.dense = b.reserve(state * state * 8)
+    let pred = h.predictor
+    let lstm_bytes = h.predictor_layers * pred * 4
+    b.dec_x = b.reserve(pred * 4)
+    b.dec_h0 = b.reserve(lstm_bytes)
+    b.dec_h1 = b.reserve(lstm_bytes)
+    b.dec_c = b.reserve(lstm_bytes)
+    b.dec_said = b.reserve(pred * 4)
+    b.dec_scores = b.reserve(score_rows * 4)
+    b.dec_out = b.reserve(8)
     b
 }
 
-/// The Parakeet encoder on one card. Strides below count bytes.
+/// The Parakeet encoder (and Q8_0 decoder, when quantized) on one card. Strides below count bytes.
 pub linear struct ParakeetCuda {
     api: ParakeetCudaApi
     device: u64
@@ -400,17 +443,20 @@ pub linear struct ParakeetCuda {
     module: u64
     kernels: ParakeetKernels
     params: u64
-    weights: u64
+    memory: CardMemory
+    weights: CardBlock
     buffers: ParakeetBuffers
     stem: ParakeetStem<ParakeetCudaTensor>
     blocks: Vec<ParakeetCudaBlock>
     joint: ParakeetLinear<ParakeetCudaTensor>
+    decoder: Option<ParakeetCudaDecoder>
+    score_rows: u64
     shape: ParakeetShape
 }
 
-/// Loads the encoder onto `card`. A failed step releases everything it took, except the driver
-/// library, which stays with the caller.
-pub fn ParakeetCuda.open(api: ParakeetCudaApi, card: ParakeetCard, file: [u8], shape: ParakeetShape, encoder: ParakeetEncoder) -> ParakeetCuda needs { ParakeetCudaOs, std.Unsafe, std.tasks.Tasks } fails { ParakeetError } {
+/// Loads the encoder and Q8_0 decoder onto `card`. A failed step releases everything it took,
+/// except the driver library, which stays with the caller.
+pub fn ParakeetCuda.open(api: ParakeetCudaApi, card: ParakeetCard, file: [u8], shape: ParakeetShape, encoder: ParakeetEncoder, decoder: ParakeetDecoder) -> ParakeetCuda needs { ParakeetHost } fails { ParakeetError } {
     let context: [u64; 1] = [0]
     pk_expect("cuDevicePrimaryCtxRetain", ParakeetCudaOs.read_word_of(api.context_retain, mut context, card.device))?
     let none = ParakeetPlan { base: 0, size: 0, uploads: [] }
@@ -421,14 +467,17 @@ pub fn ParakeetCuda.open(api: ParakeetCudaApi, card: ParakeetCard, file: [u8], s
         module: 0,
         kernels: ParakeetKernels {},
         params: 0,
-        weights: 0,
+        memory: api.memory.on(card.device),
+        weights: CardBlock {},
         buffers: ParakeetBuffers {},
         stem: none.stem(encoder.stem),
         blocks: [none.block(b) for b in encoder.blocks],
         joint: none.linear(encoder.joint),
+        decoder: none.decoder(decoder),
+        score_rows: decoder.logits.weight.rows,
         shape: shape.clone(),
     }
-    let ready = try net.fill(file, encoder, none.size)
+    let ready = try net.fill(file, encoder, decoder, none.size)
     match ready {
         .Ok(_) => net,
         .Err(e) => {
@@ -439,9 +488,15 @@ pub fn ParakeetCuda.open(api: ParakeetCudaApi, card: ParakeetCard, file: [u8], s
 }
 
 /// `size` is how much the weights take.
-priv fn ParakeetCuda.fill(mut net: ParakeetCuda, file: [u8], encoder: ParakeetEncoder, size: u64) needs { ParakeetCudaOs, std.Unsafe, std.tasks.Tasks } fails { ParakeetError } {
+priv fn ParakeetCuda.fill(mut net: ParakeetCuda, file: [u8], encoder: ParakeetEncoder, decoder: ParakeetDecoder, size: u64) needs { ParakeetHost } fails { ParakeetError } {
     let api = net.api
     net.enter()?
+    let free: [u64; 1] = [0]
+    let mem_total: [u64; 1] = [0]
+    let need = file.len() + file.len() / 2 + 268435456
+    if ParakeetCudaOs.read_memory(api.memory_info, mut free, mut mem_total) == 0 && free[0] < need {
+        fail ParakeetError.CardFull
+    }
     let word: [u64; 1] = [0]
     pk_expect("cuMemAllocHost", ParakeetCudaOs.read_word_of(api.host_alloc, mut word, PK_PARAM_PAGE))?
     net.params = word[0]
@@ -456,36 +511,70 @@ priv fn ParakeetCuda.fill(mut net: ParakeetCuda, file: [u8], encoder: ParakeetEn
         normalize: net.kernel(c"normalize")?,
         mix: net.kernel(c"mix")?,
         halve: net.kernel(c"halve")?,
+        pad_q8: net.kernel(c"pad_q8")?,
+        bias_pair: net.kernel(c"bias_pair")?,
+        wide_q8: net.kernel(c"wide_q8")?,
+        wide4_q8: net.kernel(c"wide4_q8")?,
+        embed_q8: net.kernel(c"embed_q8")?,
+        lstm_q8: net.kernel(c"lstm_q8")?,
+        matvec_q8: net.kernel(c"matvec_q8")?,
+        argmax_tdt: net.kernel(c"argmax_tdt")?,
     }
     net.grow(PK_FIRST_CAPACITY)?
-    pk_expect("cuMemAlloc", ParakeetCudaOs.read_word_of(api.memory_alloc, mut word, size))?
-    net.weights = word[0]
-    let plan = ParakeetPlan { base: net.weights, size: 0, uploads: [] }
+    let block = CardBlock {}
+    pk_expect("cuMemAlloc", net.memory.take(mut block, size))?
+    net.weights = block
+    let plan = ParakeetPlan { base: net.weights.at, size: 0, uploads: [] }
     net.stem = plan.stem(encoder.stem)
     net.blocks = [plan.block(b) for b in encoder.blocks]
     net.joint = plan.linear(encoder.joint)
+    net.decoder = plan.decoder(decoder)
+    net.upload_weights(file, plan)?
+    pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(api.memory_fill, net.buffers.base, 0, net.buffers.size))?
+    net.wait()?
+}
+
+priv fn ParakeetCuda.upload_q8_tensor(net: ParakeetCuda, file: [u8], t: ParakeetTensor, dst: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    let raw = t.bytes(file)
+    let total_blocks = raw.len() / PK_BLOCK_BYTES
+    let max_blocks = net.buffers.size / PK_BLOCK_BYTES
+    let done: u64 = 0
+    while done < total_blocks {
+        let count = std.num.min(total_blocks - done, max_blocks)
+        let from = done * PK_BLOCK_BYTES
+        pk_expect("cuMemcpyHtoD", ParakeetCudaOs.upload(net.api.upload, net.buffers.base, raw[from..from + count * PK_BLOCK_BYTES], count * PK_BLOCK_BYTES))?
+        net.launch(net.kernels.pad_q8, (pk_round_up(count, 256) / 256, 1, 1), 256, [net.buffers.base, dst + done * PK_CUDA_BLOCK, count])?
+        done += count
+    }
+}
+
+priv fn ParakeetCuda.upload_weights(net: ParakeetCuda, file: [u8], plan: ParakeetPlan) needs { ParakeetGpu, std.tasks.Tasks } fails { ParakeetError } {
+    let cpu_jobs: Vec<ParakeetUpload> = []
+    for u in plan.uploads {
+        if u.pack is .Blocks(t) { net.upload_q8_tensor(file, t, u.at)? } else { cpu_jobs.push(u.clone()) }
+    }
     let at: u64 = 0
-    while at < plan.uploads.len() {
-        let batch = plan.uploads[at..std.num.min(at + 32, plan.uploads.len())]
+    while at < cpu_jobs.len() {
+        let batch = cpu_jobs[at..std.num.min(at + 32, cpu_jobs.len())]
         let packed = std.tasks.par_map(batch, |u| u.pack.build(file))
         for i in 0..batch.len() {
-            pk_expect("cuMemcpyHtoD", ParakeetCudaOs.upload(api.upload, batch[i].at, packed[i], packed[i].len()))?
+            pk_expect("cuMemcpyHtoD", ParakeetCudaOs.upload(net.api.upload, batch[i].at, packed[i], packed[i].len()))?
         }
         at += batch.len()
     }
 }
 
 /// Makes room for clips of `frames` encoder frames.
-priv fn ParakeetCuda.grow(mut net: ParakeetCuda, frames: u64) needs { ParakeetCudaOs } fails { ParakeetError } {
+priv fn ParakeetCuda.grow(mut net: ParakeetCuda, frames: u64) needs { ParakeetCudaOs, CudaOs } fails { ParakeetError } {
     if frames <= net.buffers.frames { return }
-    if net.buffers.base != 0 { pk_expect("cuMemFree", ParakeetCudaOs.call_one(net.api.memory_free, net.buffers.base))? }
+    pk_expect("cuMemFree", net.memory.free(net.buffers.block()))?
     net.buffers = ParakeetBuffers {}
     let room = pk_round_up(frames, PK_FIRST_CAPACITY)
-    let size = ParakeetBuffers.lay_out(net.shape, room, 0).size
-    let word: [u64; 1] = [0]
-    pk_expect("cuMemAlloc", ParakeetCudaOs.read_word_of(net.api.memory_alloc, mut word, size))?
-    net.buffers = ParakeetBuffers.lay_out(net.shape, room, word[0])
-    pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(net.api.memory_fill, word[0], 0, size))?
+    let size = ParakeetBuffers.lay_out(net.shape, room, net.score_rows, 0).size
+    let block = CardBlock {}
+    pk_expect("cuMemAlloc", net.memory.take(mut block, size))?
+    net.buffers = ParakeetBuffers.lay_out(net.shape, room, net.score_rows, block.at)
+    pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(net.api.memory_fill, block.at, 0, size))?
 }
 
 priv fn ParakeetCuda.kernel(net: ParakeetCuda, name: std.ffi.CStr) -> u64 needs { ParakeetCudaOs } fails { ParakeetError } {
@@ -495,22 +584,27 @@ priv fn ParakeetCuda.kernel(net: ParakeetCuda, name: std.ffi.CStr) -> u64 needs 
 }
 
 /// Gives back what the card holds.
-priv fn ParakeetCuda.release(move net: ParakeetCuda) needs { ParakeetCudaOs } {
-    let ParakeetCuda { api, device, context, module, params, weights, buffers, .. } = move net
+priv fn ParakeetCuda.release(move net: ParakeetCuda) needs { ParakeetCudaOs, CudaOs } {
+    let ParakeetCuda { api, device, context, module, params, memory, weights, buffers, .. } = move net
     let _ = ParakeetCudaOs.call_one(api.context_use, context)
     let _ = ParakeetCudaOs.call(api.context_wait)
-    if weights != 0 { let _ = ParakeetCudaOs.call_one(api.memory_free, weights) }
-    if buffers.base != 0 { let _ = ParakeetCudaOs.call_one(api.memory_free, buffers.base) }
+    for block in [weights, buffers.block()] { let _ = memory.free(block) }
     if params != 0 { let _ = ParakeetCudaOs.call_one(api.host_free, params) }
     if module != 0 { let _ = ParakeetCudaOs.call_one(api.module_unload, module) }
     let _ = ParakeetCudaOs.call_one(api.context_use, 0)
     let _ = ParakeetCudaOs.call_one(api.context_release, device)
 }
 
-pub fn ParakeetCuda.close(move net: ParakeetCuda) needs { ParakeetCudaOs } {
+pub fn ParakeetCuda.close(move net: ParakeetCuda) needs { ParakeetCudaOs, CudaOs } {
     let api = net.api
     net.release()
     api.close()
+}
+
+/// Why the model has to leave the card, or nothing when it may stay.
+pub fn ParakeetCuda.must_go(net: ParakeetCuda, resting: bool) -> Option<str> needs { ParakeetCudaOs, CudaOs, std.sys.Clock } {
+    if (try net.enter()) is .Err(err) { return .Some(err.message()) }
+    net.memory.must_go([net.weights, net.buffers.block()], resting)
 }
 
 /// Binds the context to the calling thread, which may differ between calls.
@@ -522,7 +616,7 @@ priv fn ParakeetCuda.wait(net: ParakeetCuda) needs { ParakeetCudaOs } fails { Pa
     pk_expect("cuCtxSynchronize", ParakeetCudaOs.call(net.api.context_wait))?
 }
 
-priv bundle ParakeetGpu = { ParakeetCudaOs, std.Unsafe }
+priv bundle ParakeetGpu = { ParakeetCudaOs, CudaOs, std.Unsafe }
 
 /// Queues a kernel. The driver copies `params` out of the shared page before this returns.
 priv fn ParakeetCuda.launch(net: ParakeetCuda, kernel: u64, grid: (u64, u64, u64), threads: u64, params: [u64]) needs { ParakeetGpu } fails { ParakeetError } {
@@ -574,9 +668,12 @@ priv fn ParakeetCuda.dense(net: ParakeetCuda, t: ParakeetCudaTensor) -> u64 need
     net.buffers.dense
 }
 
-/// `n` rows of half floats through a weight matrix.
+/// `n` rows of half floats through a weight matrix, fusing Q8_0 unpacking when quantized.
 priv fn ParakeetCuda.apply(net: ParakeetCuda, t: ParakeetCudaTensor, bias: u64, x: u64, n: u64, out: u64, flags: u64) needs { ParakeetGpu } fails { ParakeetError } {
     let width: u64 = if flags & PK_OUT_HALF != 0 { 2 } else { 4 }
+    if t.quantized && (t.cols / PK_BLOCK) % 2 == 0 {
+        return net.wide_q8(x, t, out, t.rows * width, n, bias, 0, flags, 1.0f32)?
+    }
     net.multiply(ParakeetProduct {
         x, x_stride: t.cols * 2, w: net.dense(t)?, w_stride: t.cols * 2, out, out_stride: t.rows * width,
         n, m: t.rows, k: t.cols, bias, flags,
@@ -586,10 +683,31 @@ priv fn ParakeetCuda.apply(net: ParakeetCuda, t: ParakeetCudaTensor, bias: u64, 
 /// Adds `scale` times the product to the hidden state.
 priv fn ParakeetCuda.add_to_hidden(net: ParakeetCuda, t: ParakeetCudaTensor, x: u64, n: u64, scale: f32) needs { ParakeetGpu } fails { ParakeetError } {
     let hidden = net.buffers.hidden
+    if t.quantized && (t.cols / PK_BLOCK) % 2 == 0 {
+        return net.wide_q8(x, t, hidden, t.rows * 4, n, 0, hidden, 0, scale)?
+    }
     net.multiply(ParakeetProduct {
         x, x_stride: t.cols * 2, w: net.dense(t)?, w_stride: t.cols * 2, out: hidden, out_stride: t.rows * 4,
         n, m: t.rows, k: t.cols, residual: hidden, flags: 0, scale,
     })?
+}
+
+priv fn ParakeetCuda.wide_q8(
+    net: ParakeetCuda,
+    x: u64, t: ParakeetCudaTensor,
+    out: u64, out_stride: u64,
+    n: u64, bias: u64, residual: u64, flags: u64, scale: f32,
+) needs { ParakeetGpu } fails { ParakeetError } {
+    let blocks = t.cols / PK_BLOCK
+    let params: [u64; 13] = [
+        x, t.cols * 2, t.at, blocks * PK_CUDA_BLOCK, out, out_stride, n, t.rows, blocks,
+        bias, residual, flags, scale.to_bits().to_u64(),
+    ]
+    let grid = (pk_round_up(t.rows, 32) / 32, pk_round_up(n, 64) / 64, 1u64)
+    if blocks >= 8 && blocks % 8 == 0 && n <= 64 {
+        return net.launch(net.kernels.wide4_q8, grid, 128, params)?
+    }
+    net.launch(net.kernels.wide_q8, grid, 32, params)?
 }
 
 /// Normalizes the hidden state into half floats at `normed`, or in place.
@@ -640,7 +758,7 @@ pub fn pk_span(first: u64, count: u64, frames: u64, reach: u64) -> ParakeetSpan 
     ParakeetSpan { first_key, keys, first_place, places, offset }
 }
 
-priv fn ParakeetCuda.attend(net: ParakeetCuda, a: ParakeetAttention<ParakeetCudaTensor>, n: u64, reach: u64, abort: std.sync.Atomic<bool>) needs { ParakeetGpu } fails { ParakeetError } {
+priv fn ParakeetCuda.attend(net: ParakeetCuda, a: ParakeetAttention<ParakeetCudaTensor>, n: u64, reach: u64, abort: AbortFlag) needs { ParakeetGpu } fails { ParakeetError } {
     let b = net.buffers
     let state = net.shape.state
     let heads = net.shape.heads
@@ -648,8 +766,8 @@ priv fn ParakeetCuda.attend(net: ParakeetCuda, a: ParakeetAttention<ParakeetCuda
     let stride = pk_round_up(n, PK_BLOCK) * 2
     let shrink = 1.0f32 / width.to_f32().sqrt()
     net.normalize(a.norm, n, false)?
-    net.apply(a.query, a.content.at, b.normed, n, b.content, PK_OUT_HALF)?
-    net.apply(a.query, a.place.at, b.normed, n, b.place, PK_OUT_HALF)?
+    net.apply(a.query, 0, b.normed, n, b.mixed, PK_OUT_HALF)?
+    net.launch(net.kernels.bias_pair, (pk_round_up(state, 256) / 256, n, 1), 256, [b.mixed, a.content.at, a.place.at, b.content, b.place, n, state])?
     net.apply(a.key, 0, b.normed, n, b.key, PK_OUT_HALF)?
     net.apply(a.position, 0, b.angles, reach * 2 + 1, b.positions, PK_OUT_HALF)?
     net.multiply(ParakeetProduct {
@@ -688,9 +806,9 @@ priv fn ParakeetCuda.attend(net: ParakeetCuda, a: ParakeetAttention<ParakeetCuda
 }
 
 /// Waits for the card, then stops if someone asked for that.
-priv fn ParakeetCuda.pause(net: ParakeetCuda, abort: std.sync.Atomic<bool>) needs { ParakeetCudaOs } fails { ParakeetError } {
+priv fn ParakeetCuda.pause(net: ParakeetCuda, abort: AbortFlag) needs { ParakeetCudaOs } fails { ParakeetError } {
     net.wait()?
-    if abort.load(.Acquire) { fail ParakeetError.Cancelled }
+    if abort.is_set() { fail ParakeetError.Cancelled }
 }
 
 priv fn ParakeetCuda.halve(net: ParakeetCuda, l: ParakeetLinear<ParakeetCudaTensor>, x: u64, frames: u64, bands: u64, inputs: u64, out: u64, relu: u64) needs { ParakeetGpu } fails { ParakeetError } {
@@ -724,8 +842,8 @@ priv fn ParakeetCuda.subsample(net: ParakeetCuda, mel: [f32], n: u64) needs { Pa
     }
 }
 
-/// Encodes mel frames and projects them for the joint network, one row per 80 ms.
-pub fn ParakeetCuda.encode(mut net: ParakeetCuda, mel: [f32], abort: std.sync.Atomic<bool>) -> Vec<f32> needs { ParakeetGpu } fails { ParakeetError } {
+/// Runs the encoder and leaves projected frames in `net.buffers.hidden`. Returns frame count.
+priv fn ParakeetCuda.encode_hidden(mut net: ParakeetCuda, mel: [f32], abort: AbortFlag) -> u64 needs { ParakeetGpu } fails { ParakeetError } {
     net.enter()?
     let h = net.shape
     let n = (mel.len() / h.mels + 7) / 8
@@ -743,9 +861,78 @@ pub fn ParakeetCuda.encode(mut net: ParakeetCuda, mel: [f32], abort: std.sync.At
         net.normalize(block.norm, n, i + 1 < net.blocks.len())?
         if i % PK_WAIT_BLOCKS == PK_WAIT_BLOCKS - 1 { net.pause(abort)? }
     }
-    let count = n * h.predictor
-    let out = Vec.filled<f32>(count, 0.0f32)
     net.apply(net.joint.weight, net.joint.bias.at, net.buffers.normed, n, net.buffers.hidden, 0)?
+    n
+}
+
+/// Encodes mel frames and projects them for the joint network, one row per 80 ms.
+pub fn ParakeetCuda.encode(mut net: ParakeetCuda, mel: [f32], abort: AbortFlag) -> Vec<f32> needs { ParakeetGpu } fails { ParakeetError } {
+    let n = net.encode_hidden(mel, abort)?
+    let count = n * net.shape.predictor
+    let out = Vec.filled<f32>(count, 0.0f32)
     pk_expect("cuMemcpyDtoH", ParakeetCudaOs.download(net.api.download, mut out, net.buffers.hidden, count * 4))?
     out
+}
+
+pub fn ParakeetCuda.has_decoder(net: ParakeetCuda) -> bool { net.decoder.is_some() }
+
+priv fn ParakeetCuda.predict_step(net: ParakeetCuda, d: ParakeetCudaDecoder, token: u64, parity: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    let b = net.buffers
+    let width = net.shape.predictor
+    let blocks = width / PK_BLOCK
+    let h_in = if parity == 0 { b.dec_h0 } else { b.dec_h1 }
+    let h_out = if parity == 0 { b.dec_h1 } else { b.dec_h0 }
+    net.launch(net.kernels.embed_q8, (blocks, 1, 1), 32, [d.embedding.at, token, b.dec_x, blocks])?
+    for i in 0..d.lstm.len() {
+        let l = d.lstm[i]
+        let inp = if i == 0 { b.dec_x } else { h_out + (i - 1) * width * 4 }
+        let off = i * width * 4
+        net.launch(net.kernels.lstm_q8, (width, 1, 1), 128, [
+            l.input.at, inp, l.hidden.at, h_in + off, l.bias.at, h_out + off, b.dec_c + off, width, blocks,
+        ])?
+    }
+    let last = if d.lstm.is_empty() { b.dec_x } else { h_out + (d.lstm.len() - 1) * width * 4 }
+    net.launch(net.kernels.matvec_q8, ((width + 3) / 4, 1, 1), 128, [
+        d.joint.weight.at, last, 0, d.joint.bias.at, b.dec_said, width, blocks,
+    ])?
+}
+
+/// Encodes and decodes on the card without copying encoder frames back to the processor.
+pub fn ParakeetCuda.decode(mut net: ParakeetCuda, mel: [f32], durations: [u64], burst: u64, abort: AbortFlag) -> Vec<u64> needs { ParakeetGpu } fails { ParakeetError } {
+    let n = net.encode_hidden(mel, abort)?
+    let .Some(d) = net.decoder else { return [] }
+    let b = net.buffers
+    let width = net.shape.predictor
+    let blocks = width / PK_BLOCK
+    let blank = d.embedding.rows - 1
+    let rows = d.logits.weight.rows
+    let lstm_bytes = d.lstm.len() * width * 4
+    if lstm_bytes > 0 {
+        pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(net.api.memory_fill, b.dec_h0, 0, lstm_bytes))?
+        pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(net.api.memory_fill, b.dec_c, 0, lstm_bytes))?
+    }
+    let parity: u64 = 0
+    net.predict_step(d, blank, parity)?
+    parity = 1 - parity
+    let tokens: Vec<u64> = []
+    let at = ParakeetCursor { frame: 0, emitted: 0 }
+    let picked: [f32; 2] = [0.0f32, 0.0f32]
+    while at.frame < n {
+        if abort.is_set() { fail ParakeetError.Cancelled }
+        let frame_ptr = b.hidden + at.frame * width * 4
+        net.launch(net.kernels.matvec_q8, ((rows + 3) / 4, 1, 1), 128, [
+            d.logits.weight.at, b.dec_said, frame_ptr, d.logits.bias.at, b.dec_scores, rows, blocks,
+        ])?
+        net.launch(net.kernels.argmax_tdt, (1, 1, 1), 256, [b.dec_scores, blank, rows, b.dec_out])?
+        pk_expect("cuMemcpyDtoH", ParakeetCudaOs.download(net.api.download, mut picked, b.dec_out, 8))?
+        let token = picked[0].to_bits().to_u64()
+        let duration = durations[picked[1].to_bits().to_u64()]
+        if token != blank {
+            tokens.push(token)
+            net.predict_step(d, token, parity)?
+            parity = 1 - parity
+        }
+        at = at.advance(token == blank, duration, burst)
+    }
+    tokens
 }

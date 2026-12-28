@@ -1,7 +1,7 @@
 /// A loaded Parakeet model: sound in, text out.
 namespace murmur
 
-pub bundle ParakeetHost = { ParakeetCudaOs, std.Unsafe, std.tasks.Tasks }
+pub bundle ParakeetHost = { ParakeetCudaOs, CudaOs, std.Unsafe, std.tasks.Tasks }
 
 /// Shorter clips give the spectrum too few frames to normalize.
 priv const PK_SHORTEST_CLIP: u64 = PK_HOP * 10
@@ -29,7 +29,7 @@ pub fn ParakeetModel.load(path: str, gpu_pci: str) -> Result<ParakeetModel, str>
     match move parsed {
         .Ok(parts) => {
             let (file, encoder, decoder) = move parts
-            let (cuda, index, note) = pk_open_card(map.view_of(), file, encoder, gpu_pci)
+            let (cuda, index, note) = pk_open_card(map.view_of(), file, encoder, decoder, gpu_pci)
             .Ok(ParakeetModel { map: move map, file: move file, encoder: move encoder, decoder: move decoder, cuda: move cuda, index, note: move note })
         },
         .Err(e) => {
@@ -48,25 +48,32 @@ priv fn pk_read_model(raw: [u8]) -> (ParakeetFile, ParakeetEncoder, ParakeetDeco
 
 /// Puts the encoder on the card that `wanted` names. Returns the card's place in the driver's
 /// list, or -1 and the reason for staying on the processor.
-priv fn pk_open_card(raw: [u8], file: ParakeetFile, encoder: ParakeetEncoder, wanted: str) -> (Option<ParakeetCuda>, i32, str) needs { ParakeetHost } {
+priv fn pk_open_card(raw: [u8], file: ParakeetFile, encoder: ParakeetEncoder, decoder: ParakeetDecoder, wanted: str) -> (Option<ParakeetCuda>, i32, str) needs { ParakeetHost } {
     if wanted == "cpu" { return (.None, -1, "") }
     let .Some(api) = ParakeetCudaApi.open() else { return (.None, -1, "no usable NVIDIA driver") }
     let cards = api.cards()
     let best: Option<u64> = .None
-    let most_free: u64 = 0
-    for i in 0..cards.len() {
-        if wanted != "auto" && cards[i].id != wanted { continue }
-        let free = api.free_memory(cards[i])
-        if free > most_free {
-            best = .Some(i)
-            most_free = free
+    if wanted != "auto" {
+        for i in 0..cards.len() {
+            if cards[i].id == wanted { best = .Some(i); break }
+        }
+    } else if cards.len() == 1 {
+        best = .Some(0)
+    } else {
+        let most_free: u64 = 0
+        for i in 0..cards.len() {
+            let free = api.free_memory(cards[i])
+            if free > most_free {
+                best = .Some(i)
+                most_free = free
+            }
         }
     }
     let .Some(pick) = best else {
         api.close()
         return (.None, -1, "no card matches $wanted")
     }
-    let net = try ParakeetCuda.open(api, cards[pick], raw, file.shape, encoder)
+    let net = try ParakeetCuda.open(api, cards[pick], raw, file.shape, encoder, decoder)
     match move net {
         .Ok(cuda) => (.Some(cuda), pick.to_i64().to_i32(), ""),
         .Err(e) => {
@@ -82,8 +89,13 @@ pub fn ParakeetModel.device_index(m: ParakeetModel) -> i32 { m.index }
 /// Why the model did not get the card it asked for, or nothing.
 pub fn ParakeetModel.device_note(m: ParakeetModel) -> str { m.note.clone() }
 
+/// Why the model has to leave the card, or nothing when it may stay. `resting` means nobody has dictated for a while.
+pub fn ParakeetModel.must_go(m: ParakeetModel, resting: bool) -> Option<str> needs { ParakeetHost, std.sys.Clock } {
+    if m.cuda is .Some(net) { net.must_go(resting) } else { .None }
+}
+
 /// Turns 16 kHz mono sound into text. Setting `abort` from another thread stops it early.
-pub fn ParakeetModel.transcribe(mut m: ParakeetModel, pcm: [f32], abort: std.sync.Atomic<bool>) -> Result<str, str> needs { ParakeetHost } {
+pub fn ParakeetModel.transcribe(mut m: ParakeetModel, pcm: [f32], abort: AbortFlag) -> Result<str, str> needs { ParakeetHost } {
     let said = try m.run(pcm, abort)
     match move said {
         .Ok(text) => .Ok(text.clone()),
@@ -91,15 +103,29 @@ pub fn ParakeetModel.transcribe(mut m: ParakeetModel, pcm: [f32], abort: std.syn
     }
 }
 
-priv fn ParakeetModel.run(mut m: ParakeetModel, pcm: [f32], abort: std.sync.Atomic<bool>) -> str needs { ParakeetHost } fails { ParakeetError } {
+priv fn ParakeetModel.run(mut m: ParakeetModel, pcm: [f32], abort: AbortFlag) -> str needs { ParakeetHost } fails { ParakeetError } {
     if pcm.len() < PK_SHORTEST_CLIP { return "" }
     let mel = pk_log_mel(pcm, m.file.filters)
+    if m.cuda is .Some(net) && net.has_decoder() {
+        let tokens = m.decode_gpu(mel, abort)?
+        return pk_detokenize(m.file.pieces, tokens)
+    }
     let frames = m.encode(mel, abort)?
     let tokens = pk_decode(m.map.view_of(), m.decoder, m.file.durations, m.file.shape.burst, frames, abort)?
     pk_detokenize(m.file.pieces, tokens)
 }
 
-priv fn ParakeetModel.encode(mut m: ParakeetModel, mel: [f32], abort: std.sync.Atomic<bool>) -> Vec<f32> needs { ParakeetHost } fails { ParakeetError } {
+priv fn ParakeetModel.decode_gpu(mut m: ParakeetModel, mel: [f32], abort: AbortFlag) -> Vec<u64> needs { ParakeetHost } fails { ParakeetError } {
+    let .Some(net) = std.mem.take(mut m.cuda) else { return [] }
+    let decoded = try net.decode(mel, m.file.durations, m.file.shape.burst, abort)
+    if std.mem.replace(mut m.cuda, .Some(move net)) is .Some(stale) { stale.close() }
+    match move decoded {
+        .Ok(tokens) => tokens,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn ParakeetModel.encode(mut m: ParakeetModel, mel: [f32], abort: AbortFlag) -> Vec<f32> needs { ParakeetHost } fails { ParakeetError } {
     let .Some(net) = std.mem.take(mut m.cuda) else {
         return pk_cpu_encode(m.map.view_of(), m.encoder, m.file.shape, mel, abort)?
     }

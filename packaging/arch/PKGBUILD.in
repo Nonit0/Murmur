@@ -15,7 +15,7 @@ package() {
   cd "murmur-v$pkgver-linux-x86_64"
   install -Dm755 murmur "$pkgdir/usr/bin/murmur"
   install -Dm644 murmur.service "$pkgdir/usr/lib/systemd/user/murmur.service"
-  install -Dm644 murmur.desktop "$pkgdir/usr/share/applications/murmur.desktop"
+  install -Dm644 -t "$pkgdir/usr/share/applications" io.github.mattmartinez.Murmur.desktop
   install -Dm644 murmur.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/murmur.svg"
   install -Dm755 -t "$pkgdir/usr/bin" omarchy/omarchy-*
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE *-OFL.txt

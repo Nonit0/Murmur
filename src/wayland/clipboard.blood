@@ -17,6 +17,15 @@ priv const F_SETFL: i32 = 4
 priv const IO_BUF_CAP: u64 = 16384
 priv const CMSG_BUF_CAP: u64 = 256
 priv const MAX_PASTE_BYTES: u64 = 1048576
+priv const PASTE_NS: u64 = 500000000
+/// How much of the user's clipboard Murmur holds, and how long reading it may take. A large picture needs some time.
+priv const MAX_KEPT_BYTES: u64 = 67108864
+priv const KEEP_NS: u64 = 1000000000
+priv const TEXT_MIMES: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+/// What password managers put next to a password, so that KDE's clipboard history leaves it out.
+priv const SECRET_MIME: str = "x-kde-passwordManagerHint"
+/// The formats besides text that Murmur returns after it borrowed the clipboard.
+priv const KEPT_MIMES: [str; 6] = [SECRET_MIME, "text/html", "text/uri-list", "x-special/gnome-copied-files", "application/x-kde-cutselection", "image/png"]
 priv const PEER_WRITE_DEADLINE_NS: u64 = 5000000000
 
 @repr(C) @derive(Copy)
@@ -131,6 +140,23 @@ priv fn wl_get_u64_ptr(p: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsaf
     wl_get_u32_ptr(p, off).to_u64() | (wl_get_u32_ptr(p, off + 4).to_u64() << 32)
 }
 
+/// One format of something on a clipboard.
+priv struct Format {
+    mime: str
+    data: Vec<u8>
+}
+
+priv fn is_text(mime: str) -> bool {
+    for name in TEXT_MIMES { if name == mime { return true } }
+    false
+}
+
+priv fn text_formats(text: str) -> Vec<Format> {
+    let all: Vec<Format> = []
+    for mime in TEXT_MIMES { all.push(Format { mime: mime.clone(), data: std.bytes.of_str(text) }) }
+    all
+}
+
 priv struct PendingWrite {
     fd: i32
     data: Vec<u8>
@@ -170,16 +196,26 @@ pub linear struct Clipboard {
     seat_name: u32
     mgr_name: u32
     mgr_iface: str
+    mgr_version: u32
     mgr_id: u32
+    /// Whether this manager reaches the primary selection, which a middle click pastes.
+    has_primary: bool
     device_id: u32
     sync_id: u32
     sync_done: bool
     active_source: u32
-    sources: Map<u32, str>
+    primary_source: u32
+    /// What each of our sources hands out.
+    sources: Map<u32, Vec<Format>>
     dead_sources: Set<u32>
     pending_offers: Map<u32, Vec<str>>
     current_offer: u32
     current_mimes: Vec<str>
+    primary_offer: u32
+    primary_mimes: Vec<str>
+    /// The user's clipboard and primary selection, while a text for one paste takes their place.
+    kept: Option<(Vec<Format>, Vec<Format>)>
+    read_at: u64
     writes: Vec<PendingWrite>
     closed: bool
 }
@@ -220,16 +256,23 @@ pub fn Clipboard.connect_fd(move sock: std.os.Fd) -> Option<Clipboard> needs { s
         seat_name: 0,
         mgr_name: 0,
         mgr_iface: "",
+        mgr_version: 0,
         mgr_id: 0,
+        has_primary: false,
         device_id: 0,
         sync_id: 0,
         sync_done: false,
         active_source: 0,
-        sources: Map.new<u32, str>(),
+        primary_source: 0,
+        sources: Map.new<u32, Vec<Format>>(),
         dead_sources: Set.new<u32>(),
         pending_offers: Map.new<u32, Vec<str>>(),
         current_offer: 0,
         current_mimes: [],
+        primary_offer: 0,
+        primary_mimes: [],
+        kept: .None,
+        read_at: 0,
         writes: [],
         closed: false,
     }
@@ -248,7 +291,9 @@ pub fn Clipboard.connect_fd(move sock: std.os.Fd) -> Option<Clipboard> needs { s
     let seat_id = c.alloc_id()
     c.bind_global(c.seat_name, "wl_seat", 1u32, seat_id)
     let mgr_id = c.alloc_id()
-    c.bind_global(c.mgr_name, c.mgr_iface, 1u32, mgr_id)
+    let version = if c.mgr_iface == "ext_data_control_manager_v1" { 1u32 } else { std.num.min(c.mgr_version, 2u32) }
+    c.bind_global(c.mgr_name, c.mgr_iface, version, mgr_id)
+    c.has_primary = c.mgr_iface == "ext_data_control_manager_v1" || version == 2
     let dev_id = c.alloc_id()
     let get_dev = WlMsg.new(mgr_id, 1u16)
     get_dev.put_u32(dev_id)
@@ -350,58 +395,57 @@ priv fn Clipboard.send_msg(mut c: Clipboard, data: [u8], fd: i32) -> bool needs 
     false
 }
 
-priv fn Clipboard.recv_once(mut c: Clipboard, nonblock: bool) -> i64 needs { std.sys.Stdio, ClipOs, std.Unsafe } {
-    if c.closed { return -1 }
-    let sock_fd = c.sock.borrow().raw_fd()
+/// Adds what has arrived on a Wayland socket to `rx`, and the file descriptors that came along to `fds`. Returns the number of
+/// bytes, 0 at the end of the stream, -2 when nothing is there yet, and -1 on failure.
+pub fn wl_recv_raw(sock_fd: i32, io_buf: std.ffi.MutPtr<u8>, cmsg_buf: std.ffi.MutPtr<u8>, iov_buf: std.ffi.MutPtr<u8>, nonblock: bool, mut rx: Vec<u8>, mut fds: Vec<i32>) -> i64 needs { ClipOs, std.Unsafe } {
     let flags = MSG_CMSG_CLOEXEC | if nonblock { MSG_DONTWAIT } else { 0 }
-    wl_put_u64_ptr(c.iov_buf, 0, c.io_buf.raw())
-    wl_put_u64_ptr(c.iov_buf, 8, IO_BUF_CAP)
+    wl_put_u64_ptr(iov_buf, 0, io_buf.raw())
+    wl_put_u64_ptr(iov_buf, 8, IO_BUF_CAP)
     let hdr = MsgHdr {
         name: 0,
         namelen: 0,
         _pad0: 0,
-        iov: c.iov_buf.raw(),
+        iov: iov_buf.raw(),
         iovlen: 1,
-        control: c.cmsg_buf.raw(),
+        control: cmsg_buf.raw(),
         controllen: CMSG_BUF_CAP,
         flags: 0,
         _pad1: 0,
     }
-    let res = try ClipOs.recvmsg(sock_fd, mut hdr, flags)
-    match res {
-        .Ok(n) => {
-            if n == 0 {
-                log("clipboard Wayland connection closed")
-                c.closed = true
-                return 0
-            }
-            let got = n.to_u64()
-            c.rx.reserve(got)
-            for i in 0..got { c.rx.push(c.io_buf.byte_add(i).read()) }
-            let off: u64 = 0
-            while off + 16 <= hdr.controllen {
-                let clen = wl_get_u64_ptr(c.cmsg_buf, off)
-                if clen < 16 || off + clen > hdr.controllen { break }
-                let level = wl_get_u32_ptr(c.cmsg_buf, off + 8).to_i64().to_i32()
-                let ctype = wl_get_u32_ptr(c.cmsg_buf, off + 12).to_i64().to_i32()
-                if level == SOL_SOCKET && ctype == SCM_RIGHTS {
-                    let pos = off + 16
-                    while pos + 4 <= off + clen {
-                        c.rx_fds.push(wl_get_u32_ptr(c.cmsg_buf, pos).to_i64().to_i32())
-                        pos += 4
-                    }
-                }
-                off += (clen + 7) / 8 * 8
-            }
-            n
-        },
-        .Err(err) if err.code == std.os.EAGAIN || err.code == std.os.EINTR => -2,
-        .Err(_) => {
-            log("clipboard Wayland socket read failed")
-            c.closed = true
-            -1
-        },
+    let n = match try ClipOs.recvmsg(sock_fd, mut hdr, flags) {
+        .Ok(n) => n,
+        .Err(err) => return if err.code == std.os.EAGAIN || err.code == std.os.EINTR { -2 } else { -1 },
     }
+    if n <= 0 { return n }
+    let got = n.to_u64()
+    rx.reserve(got)
+    for i in 0..got { rx.push(io_buf.byte_add(i).read()) }
+    let off: u64 = 0
+    while off + 16 <= hdr.controllen {
+        let clen = wl_get_u64_ptr(cmsg_buf, off)
+        if clen < 16 || off + clen > hdr.controllen { break }
+        let level = wl_get_u32_ptr(cmsg_buf, off + 8).to_i64().to_i32()
+        let ctype = wl_get_u32_ptr(cmsg_buf, off + 12).to_i64().to_i32()
+        if level == SOL_SOCKET && ctype == SCM_RIGHTS {
+            let pos = off + 16
+            while pos + 4 <= off + clen {
+                fds.push(wl_get_u32_ptr(cmsg_buf, pos).to_i64().to_i32())
+                pos += 4
+            }
+        }
+        off += (clen + 7) / 8 * 8
+    }
+    n
+}
+
+priv fn Clipboard.recv_once(mut c: Clipboard, nonblock: bool) -> i64 needs { std.sys.Stdio, ClipOs, std.Unsafe } {
+    if c.closed { return -1 }
+    let n = wl_recv_raw(c.sock.borrow().raw_fd(), c.io_buf, c.cmsg_buf, c.iov_buf, nonblock, mut c.rx, mut c.rx_fds)
+    if n == 0 || n == -1 {
+        log(if n == 0 { "clipboard Wayland connection closed" } else { "clipboard Wayland socket read failed" })
+        c.closed = true
+    }
+    n
 }
 
 priv fn Clipboard.dispatch(mut c: Clipboard) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
@@ -456,12 +500,11 @@ priv fn try_write_nonblock(fd: i32, data: [u8], start: u64) -> Option<u64> needs
     pending
 }
 
-priv fn Clipboard.queue_peer_write(mut c: Clipboard, fd: i32, text: str) needs { std.sys.Clock, std.sys.Process, ClipOs } {
+priv fn Clipboard.queue_peer_write(mut c: Clipboard, fd: i32, move data: Vec<u8>) needs { std.sys.Clock, std.sys.Process, ClipOs } {
     if !set_nonblocking(fd) {
         let _ = ClipOs.close_fd(fd)
         return
     }
-    let data = std.bytes.of_str(text)
     match try_write_nonblock(fd, data, 0) {
         .Some(sent) => {
             c.writes.push(PendingWrite { fd, data: move data, sent, deadline: std.sys.Clock.now() + PEER_WRITE_DEADLINE_NS })
@@ -495,91 +538,108 @@ pub fn Clipboard.close_write_fds(fds: [i32]) needs { ClipOs } {
 
 priv fn Clipboard.handle_event(mut c: Clipboard, obj: u32, opcode: u16, payload: [u8]) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
     if obj == WL_DISPLAY {
-        if opcode == 0u16 && payload.len() >= 8 {
-            let err_obj = wl_u32(payload, 0)
-            let code = wl_u32(payload, 4)
-            let at: u64 = 8
-            let msg = wl_str(payload, mut at) ?? ""
-            log("clipboard Wayland error on $err_obj ($code): $msg")
-            c.closed = true
-        } else if opcode == 1u16 && payload.len() >= 4 {
-            let _ = c.dead_sources.remove(wl_u32(payload, 0))
-        }
-        return
-    }
-    if obj == WL_REGISTRY {
-        if opcode == 0u16 && payload.len() >= 8 {
-            let name = wl_u32(payload, 0)
-            let at: u64 = 4
-            let .Some(iface) = wl_str(payload, mut at) else { return }
-            if at + 4 > payload.len() { return }
-            if iface == "wl_seat" && c.seat_name == 0 {
-                c.seat_name = name
-            } else if iface == "ext_data_control_manager_v1" {
-                c.mgr_name = name
-                c.mgr_iface = iface
-            } else if iface == "zwlr_data_control_manager_v1" && c.mgr_iface != "ext_data_control_manager_v1" {
-                c.mgr_name = name
-                c.mgr_iface = iface
-            }
-        }
-        return
-    }
-    if obj == c.sync_id && opcode == 0u16 {
+        c.on_display(opcode, payload)
+    } else if obj == WL_REGISTRY {
+        if opcode == 0u16 { c.on_global(payload) }
+    } else if obj == c.sync_id && opcode == 0u16 {
         c.sync_done = true
+    } else if obj == c.device_id {
+        c.on_device(opcode, payload)
+    } else if c.sources.contains(obj) {
+        if opcode == 0u16 { c.on_send(obj, payload) } else if opcode == 1u16 { c.on_cancelled(obj) }
+    } else if c.dead_sources.contains(obj) {
+        let fd = if opcode == 0u16 { c.rx_fds.try_remove(0) ?? -1 } else { -1 }
+        if fd >= 0 { let _ = ClipOs.close_fd(fd) }
+    } else if opcode == 0u16 {
+        c.on_format(obj, payload)
+    }
+}
+
+priv fn Clipboard.on_display(mut c: Clipboard, opcode: u16, payload: [u8]) needs { std.sys.Stdio } {
+    if opcode == 0u16 && payload.len() >= 8 {
+        let at: u64 = 8
+        let msg = wl_str(payload, mut at) ?? ""
+        log("clipboard Wayland error on ${wl_u32(payload, 0)} (${wl_u32(payload, 4)}): $msg")
+        c.closed = true
+    } else if opcode == 1u16 && payload.len() >= 4 {
+        let _ = c.dead_sources.remove(wl_u32(payload, 0))
+    }
+}
+
+priv fn Clipboard.on_global(mut c: Clipboard, payload: [u8]) {
+    if payload.len() < 8 { return }
+    let at: u64 = 4
+    let .Some(iface) = wl_str(payload, mut at) else { return }
+    if at + 4 > payload.len() { return }
+    if iface == "wl_seat" && c.seat_name == 0 { c.seat_name = wl_u32(payload, 0) }
+    if iface == "ext_data_control_manager_v1" || (iface == "zwlr_data_control_manager_v1" && c.mgr_iface != "ext_data_control_manager_v1") {
+        c.mgr_name = wl_u32(payload, 0)
+        c.mgr_iface = iface
+        c.mgr_version = wl_u32(payload, at)
+    }
+}
+
+priv fn Clipboard.on_device(mut c: Clipboard, opcode: u16, payload: [u8]) needs { std.sys.Stdio, ClipOs, std.Unsafe } {
+    if opcode == 2u16 {
+        log("clipboard data device finished")
+        c.closed = true
         return
     }
-    if obj == c.device_id {
-        if opcode == 0u16 && payload.len() >= 4 {
-            let offer_id = wl_u32(payload, 0)
-            c.pending_offers.insert(offer_id, [])
-        } else if opcode == 1u16 && payload.len() >= 4 {
-            let offer_id = wl_u32(payload, 0)
-            if c.current_offer != 0 && c.current_offer != offer_id { c.destroy_offer(c.current_offer) }
-            c.current_offer = offer_id
-            c.current_mimes = if offer_id != 0 { c.pending_offers.remove(offer_id) ?? [] } else { [] }
-        } else if opcode == 2u16 {
-            log("clipboard data device finished")
-            c.closed = true
-        } else if opcode == 3u16 && payload.len() >= 4 {
-            let offer_id = wl_u32(payload, 0)
-            if offer_id != 0 && offer_id != c.current_offer {
-                let _ = c.pending_offers.remove(offer_id)
-                c.destroy_offer(offer_id)
-            }
-        }
-        return
+    if payload.len() < 4 { return }
+    let offer = wl_u32(payload, 0)
+    match opcode {
+        0u16 => { c.pending_offers.insert(offer, []) },
+        1u16 => {
+            c.current_mimes = c.take_offer(c.current_offer, offer)
+            c.current_offer = offer
+        },
+        3u16 => {
+            c.primary_mimes = c.take_offer(c.primary_offer, offer)
+            c.primary_offer = offer
+        },
+        _ => (),
     }
-    if c.sources.get_view(obj) is .Some(t) {
-        if opcode == 0u16 {
-            let fd = c.rx_fds.try_remove(0) ?? -1
-            if fd >= 0 { c.queue_peer_write(fd, t.clone()) }
-        } else if opcode == 1u16 {
-            let _ = c.sources.remove(obj)
-            let _ = c.dead_sources.insert(obj)
-            if c.active_source == obj { c.active_source = 0 }
-            let m = WlMsg.new(obj, 1u16)
-            let _ = c.send_msg(m.finish(), -1)
-        }
-        return
-    }
-    if c.dead_sources.contains(obj) {
-        if opcode == 0u16 {
-            let fd = c.rx_fds.try_remove(0) ?? -1
-            if fd >= 0 { let _ = ClipOs.close_fd(fd) }
-        }
-        return
-    }
-    if opcode == 0u16 {
-        let at: u64 = 0
-        let .Some(mime) = wl_str(payload, mut at) else { return }
-        if obj == c.current_offer {
-            c.current_mimes.push(move mime)
-        } else if c.pending_offers.contains(obj) {
-            let list = c.pending_offers.remove(obj) ?? []
-            list.push(move mime)
-            c.pending_offers.insert(obj, move list)
-        }
+}
+
+/// Lets go of the offer that `next` replaces. Returns the formats of `next`.
+priv fn Clipboard.take_offer(mut c: Clipboard, old: u32, next: u32) -> Vec<str> needs { ClipOs, std.Unsafe } {
+    if old != next { c.destroy_offer(old) }
+    c.pending_offers.remove(next) ?? []
+}
+
+/// An app pastes from one of our sources.
+priv fn Clipboard.on_send(mut c: Clipboard, source: u32, payload: [u8]) needs { std.sys.Clock, std.sys.Process, ClipOs } {
+    let fd = c.rx_fds.try_remove(0) ?? -1
+    let at: u64 = 0
+    let mime = wl_str(payload, mut at) ?? ""
+    let data: Vec<u8> = []
+    if c.sources.get_view(source) is .Some(formats) { for f in formats { if f.mime == mime { data = f.data.clone() } } }
+    if is_text(mime) { c.read_at = std.sys.Clock.now() }
+    if fd >= 0 { c.queue_peer_write(fd, move data) }
+}
+
+/// Another app has copied something.
+priv fn Clipboard.on_cancelled(mut c: Clipboard, source: u32) needs { ClipOs, std.Unsafe } {
+    let _ = c.sources.remove(source)
+    let _ = c.dead_sources.insert(source)
+    if c.active_source == source { c.active_source = 0 }
+    if c.primary_source == source { c.primary_source = 0 }
+    let m = WlMsg.new(source, 1u16)
+    let _ = c.send_msg(m.finish(), -1)
+}
+
+/// An offer names one of its formats.
+priv fn Clipboard.on_format(mut c: Clipboard, offer: u32, payload: [u8]) {
+    let at: u64 = 0
+    let .Some(mime) = wl_str(payload, mut at) else { return }
+    if offer == c.current_offer {
+        c.current_mimes.push(move mime)
+    } else if offer == c.primary_offer {
+        c.primary_mimes.push(move mime)
+    } else if c.pending_offers.contains(offer) {
+        let list = c.pending_offers.remove(offer) ?? []
+        list.push(move mime)
+        c.pending_offers.insert(offer, move list)
     }
 }
 
@@ -617,26 +677,85 @@ priv fn Clipboard.roundtrip(mut c: Clipboard, timeout_ms: u64) -> bool needs { s
     c.sync_done
 }
 
+/// Offers `formats` on the clipboard or the primary selection. An empty list clears it.
+priv fn Clipboard.put(mut c: Clipboard, move formats: Vec<Format>, primary: bool) -> bool needs { ClipOs, std.Unsafe } {
+    let source_id: u32 = 0
+    if !formats.is_empty() {
+        source_id = c.alloc_id()
+        let make = WlMsg.new(c.mgr_id, 0u16)
+        make.put_u32(source_id)
+        if !c.send_msg(make.finish(), -1) { return false }
+        for f in formats {
+            let offer = WlMsg.new(source_id, 0u16)
+            offer.put_str(f.mime)
+            if !c.send_msg(offer.finish(), -1) { return false }
+        }
+        c.sources.insert(source_id, move formats)
+    }
+    let set = WlMsg.new(c.device_id, if primary { 2u16 } else { 0u16 })
+    set.put_u32(source_id)
+    if !c.send_msg(set.finish(), -1) { return false }
+    if primary { c.primary_source = source_id } else { c.active_source = source_id }
+    true
+}
+
 /// Claims the Wayland clipboard selection and serves `text` to apps that paste it.
 pub fn Clipboard.write_text(mut c: Clipboard, text: str) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
     if c.closed || c.mgr_id == 0 || c.device_id == 0 { return false }
     c.pump()
-    let source_id = c.alloc_id()
-    let make = WlMsg.new(c.mgr_id, 0u16)
-    make.put_u32(source_id)
-    if !c.send_msg(make.finish(), -1) { return false }
-    let mimes: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
-    for mime in mimes {
-        let offer = WlMsg.new(source_id, 0u16)
-        offer.put_str(mime)
-        if !c.send_msg(offer.finish(), -1) { return false }
+    c.kept = .None
+    c.put(text_formats(text), false) && c.roundtrip(250)
+}
+
+/// Puts `text` where the next Shift+Insert finds it. Terminals paste the primary selection and other apps the clipboard, so
+/// it goes to both. With `keep`, `give_back` returns what was there.
+pub fn Clipboard.lend(mut c: Clipboard, text: str, keep: bool) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    if c.closed || c.mgr_id == 0 || c.device_id == 0 { return false }
+    c.pump()
+    if !keep { c.kept = .None } else if c.kept.is_none() { c.kept = .Some((c.hold(false), c.hold(true))) }
+    let formats = text_formats(text)
+    // KDE leaves text with this mark out of its clipboard history.
+    if keep { formats.push(Format { mime: SECRET_MIME, data: std.bytes.of_str("secret") }) }
+    c.read_at = 0
+    c.put(formats.clone(), false) && (!c.has_primary || c.put(move formats, true)) && c.roundtrip(250)
+}
+
+/// Returns what `lend` took, except where something else was copied since.
+pub fn Clipboard.give_back(mut c: Clipboard) needs { std.sys.Clock, std.sys.Process, std.sys.Stdio, ClipOs, std.Unsafe } {
+    let taken = std.mem.replace(mut c.kept, .None)
+    let .Some((front, back)) = move taken else { return }
+    c.pump()
+    if c.active_source != 0 { let _ = c.put(move front, false) }
+    if c.primary_source != 0 { let _ = c.put(move back, true) }
+}
+
+/// When an app last read the text that `lend` put out, in nanoseconds, or 0.
+pub fn Clipboard.read_at(c: Clipboard) -> u64 { c.read_at }
+
+/// Copies the user's clipboard or primary selection, as far as `KEPT_MIMES` goes.
+priv fn Clipboard.hold(mut c: Clipboard, primary: bool) -> Vec<Format> needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, ClipOs, std.Unsafe } {
+    if c.sources.get_view(if primary { c.primary_source } else { c.active_source }) is .Some(ours) { return ours.to_owned() }
+    let offer = if primary { c.primary_offer } else { c.current_offer }
+    let mimes = if primary { c.primary_mimes.clone() } else { c.current_mimes.clone() }
+    let formats: Vec<Format> = []
+    let deadline = std.sys.Clock.now() + KEEP_NS
+    let wanted: Vec<str> = []
+    if pick_text_mime(mimes) is .Some(mime) && is_text(mime) { wanted.push(move mime) }
+    for mime in KEPT_MIMES { if mimes.contains(mime) { wanted.push(mime.clone()) } }
+    for mime in wanted {
+        // A new selection ends the old offer.
+        if offer == 0 || offer != (if primary { c.primary_offer } else { c.current_offer }) { break }
+        let .Some(data) = c.receive(offer, mime, deadline, MAX_KEPT_BYTES) else {
+            log("could not hold on to the $mime on the clipboard")
+            continue
+        }
+        if is_text(mime) {
+            for name in TEXT_MIMES { formats.push(Format { mime: name.clone(), data: data.clone() }) }
+        } else {
+            formats.push(Format { mime: mime.clone(), data: move data })
+        }
     }
-    let set = WlMsg.new(c.device_id, 0u16)
-    set.put_u32(source_id)
-    if !c.send_msg(set.finish(), -1) { return false }
-    c.sources.insert(source_id, text.clone())
-    c.active_source = source_id
-    c.roundtrip(250)
+    formats
 }
 
 pub fn pick_text_mime(mimes: [str]) -> Option<str> {
@@ -653,68 +772,66 @@ pub fn Clipboard.paste(mut c: Clipboard) -> str needs { std.sys.Poll, std.sys.Cl
     if c.closed { return "" }
     c.pump()
     if c.closed { return "" }
-    if c.active_source != 0 {
-        if c.sources.get_view(c.active_source) is .Some(t) { return one_line(t.clone()) }
+    if c.sources.get_view(c.active_source) is .Some(formats) {
+        for f in formats { if is_text(f.mime) { return pasted_line(f.data) } }
     }
     if c.current_offer == 0 { return "" }
     let .Some(mime) = pick_text_mime(c.current_mimes) else { return "" }
-    let fds = PipeFds { r: -1, w: -1 }
-    if (try ClipOs.pipe2(mut fds, O_CLOEXEC | O_NONBLOCK)).is_err() { return "" }
-    let recv = WlMsg.new(c.current_offer, 0u16)
+    pasted_line(c.receive(c.current_offer, mime, std.sys.Clock.now() + PASTE_NS, MAX_PASTE_BYTES) ?? [])
+}
+
+/// Text from the clipboard as one line, without a character that was cut in half.
+pub fn pasted_line(raw: [u8]) -> str { one_line(std.text.from_utf8_slice(raw[..utf8_valid_prefix(raw)]) ?? "") }
+
+/// Asks for one format of an offer and reads it to its end. Returns `None` past `deadline`, and at most `limit` bytes.
+priv fn Clipboard.receive(mut c: Clipboard, offer: u32, mime: str, deadline: u64, limit: u64) -> Option<Vec<u8>> needs { std.sys.Poll, std.sys.Clock, ClipOs, std.Unsafe } {
+    let fds = open_pipe()?
+    let recv = WlMsg.new(offer, 0u16)
     recv.put_str(mime)
     let sent = c.send_msg(recv.finish(), fds.w)
     let _ = ClipOs.close_fd(fds.w)
-    if !sent {
-        let _ = ClipOs.close_fd(fds.r)
-        return ""
-    }
+    let got = if sent { read_pipe(fds.r, deadline, limit) } else { Option<Vec<u8>>.None }
+    let _ = ClipOs.close_fd(fds.r)
+    got
+}
+
+/// A pipe to read what another app has copied. That app gets an end that waits, because not every app expects a full pipe.
+priv fn open_pipe() -> Option<PipeFds> needs { ClipOs } {
+    let fds = PipeFds { r: -1, w: -1 }
+    if (try ClipOs.pipe2(mut fds, O_CLOEXEC)).is_err() { return .None }
+    if set_nonblocking(fds.r) { return .Some(fds) }
+    let _ = ClipOs.close_fd(fds.r)
+    let _ = ClipOs.close_fd(fds.w)
+    .None
+}
+
+/// Reads a pipe to its end. Returns `None` past `deadline`, and at most `limit` bytes.
+pub fn read_pipe(fd: i32, deadline: u64, limit: u64) -> Option<Vec<u8>> needs { std.sys.Poll, std.sys.Clock, ClipOs } {
     let out = std.bytes.Bytes.new()
-    let scratch = Vec.filled<u8>(4096, 0u8)
-    let deadline = std.sys.Clock.now() + 500000000
+    let scratch = Vec.filled<u8>(65536, 0u8)
     let done = false
-    let p = (try std.sys.Poll.open()).ok()
-    if move p is .Some(poller) {
-        let reg1 = (try std.sys.Poll.register(mut poller, fds.r, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok()
-        let reg2 = (try std.sys.Poll.register(mut poller, c.fd(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))).is_ok()
-        if reg1 && reg2 {
-            let events: Vec<std.sys.PollEvent> = []
-            while !done && !c.closed && out.len() < MAX_PASTE_BYTES {
-                let now = std.sys.Clock.now()
-                if now >= deadline { break }
-                events.clear()
-                if (try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))).is_err() { break }
-                c.pump()
-                if c.closed { break }
-                loop {
-                    let res = try ClipOs.read_fd(fds.r, mut scratch)
-                    match res {
-                        .Ok(n) if n > 0 => {
-                            let take = std.num.min(n.to_u64(), MAX_PASTE_BYTES - out.len())
-                            out.push_bytes(scratch[..take])
-                            if out.len() >= MAX_PASTE_BYTES {
-                                done = true
-                                break
-                            }
-                        },
-                        .Ok(_) => {
-                            done = true
-                            break
-                        },
-                        .Err(err) if err.code == std.os.EINTR => (),
-                        .Err(err) if err.code == std.os.EAGAIN => break,
-                        .Err(_) => {
-                            done = true
-                            break
-                        },
-                    }
-                }
+    let opened = (try std.sys.Poll.open()).ok()
+    let .Some(poller) = move opened else { return .None }
+    if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok() {
+        let events: Vec<std.sys.PollEvent> = []
+        while !done {
+            let res = try ClipOs.read_fd(fd, mut scratch)
+            match res {
+                .Ok(n) if n > 0 => {
+                    out.push_bytes(scratch[..std.num.min(n.to_u64(), limit - out.len())])
+                    done = out.len() == limit
+                },
+                .Err(err) if err.code == std.os.EINTR => (),
+                .Err(err) if err.code == std.os.EAGAIN => {
+                    let now = std.sys.Clock.now()
+                    if now >= deadline { break }
+                    events.clear()
+                    if (try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))).is_err() { break }
+                },
+                _ => done = true,
             }
         }
-        std.sys.Poll.close(mut poller) ?? ()
     }
-    let _ = ClipOs.close_fd(fds.r)
-    if !done { return "" }
-    let raw = out.view_of()
-    let valid = utf8_valid_prefix(raw)
-    one_line(std.text.from_utf8_slice(raw[..valid]) ?? "")
+    std.sys.Poll.close(mut poller) ?? ()
+    if done { .Some(std.bytes.Bytes.into_vec(move out)) } else { .None }
 }
