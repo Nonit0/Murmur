@@ -5,6 +5,7 @@ priv bundle X11Test = { X11Os, WayOs, std.Unsafe, std.test.Asserts }
 
 priv const TEST_ROOT: u32 = 0x100
 priv const TEST_XI: u32 = 131
+priv const TEST_XKB: u32 = 135
 priv const TEST_CTRL_R: u32 = 105
 priv const TEST_CAPS: u32 = 66
 priv const TEST_NUM: u32 = 77
@@ -206,7 +207,7 @@ priv fn XBench.open() -> XBench needs { X11Test, std.sys.Unix } fails { std.sys.
     let x = X11.over(move near, [])
     x.tx.clear()
     x.setup = XSetup { id_base: 0x400000, max_request: 262140, root: TEST_ROOT, width: 1920, height: 1080, visual: 0x55, depth: 32 }
-    x.exts = XExts { input: TEST_XI, keys: 132 }
+    x.exts = XExts { input: TEST_XI, keys: 132, xkb: TEST_XKB }
     x.helper = 0x400001
     x.keys = XKeys.read(keymap_reply())
     let n: u32 = 200
@@ -238,10 +239,13 @@ priv fn XBench.answer(b: XBench, items: [u32]) needs { X11Test } {
     b.tell(all)
 }
 
-/// Answers for one key of a text with the window that has the focus, and the modifiers and locks.
-priv fn XBench.answer_step(b: XBench, mods: u32, focus: u32) needs { X11Test } {
+/// Answers for one key of a text with the window that has the focus, and the modifiers that keys hold.
+priv fn XBench.answer_step(b: XBench, held: u32, focus: u32) needs { X11Test } { b.answer_state(held, 0, focus) }
+
+/// The same with modifiers that are on although no key holds them.
+priv fn XBench.answer_state(b: XBench, held: u32, stuck: u32, focus: u32) needs { X11Test } {
     b.answer([focus])
-    b.tell([X_REPLY | ((b.x.seq + 2) << 16), 0, 0, 0, 0, 0, mods, 0])
+    b.tell([X_REPLY | ((b.x.seq + 2) << 16), 0, held | stuck | (held << 8) | (stuck << 16), 0, 0, 0, 0, 0])
 }
 
 /// The opcodes and contents of what the client has written.
@@ -380,6 +384,24 @@ test "typing waits for held modifiers and lends keys once" {
         let _ = b.x.pump(now_ms() + X_LEND_MS + 1.0)
         let back = b.sent()
         assert back.len() == 1 && back[0][0] == X_CHANGE_KEYS && x_u32(back[0], 8) == 0
+        b.close()
+    }
+}
+
+test "typing lets go of a modifier that Sticky Keys left on" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        assert b.x.type_start(x_chars("q"))
+        // A key that is really down stays with its owner.
+        b.answer_state(MOD_CTRL, 0, 0x500)
+        assert b.x.type_step_at(1000.0) && b.sent().len() == 2
+        b.answer_state(0, MOD_CTRL, 0x500)
+        assert b.x.type_step_at(1001.0)
+        let last = b.sent()
+        assert last.len() == 3 && last[2][0] == TEST_XKB.to_u8() && last[2][1] == 5u8
+        assert x_u8(last[2], 6) == X_HELD_MODS && x_u8(last[2], 7) == 0 && x_u8(last[2], 10) == X_HELD_MODS && x_u8(last[2], 11) == 0
+        b.answer_state(0, 0, 0x500)
+        assert b.x.type_step_at(1002.0) && b.faked() == [(24, true), (24, false)]
         b.close()
     }
 }

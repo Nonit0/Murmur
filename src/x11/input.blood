@@ -248,9 +248,13 @@ priv fn X11.step_typist(mut x: X11, mut t: XTypist, now: f64) -> bool needs { X1
     if now < t.ready { return true }
     if t.at == t.text.len() && !t.paste { return false }
     x.send_for(.Focus, XReq.new(X_GET_INPUT_FOCUS, 0u8))
-    let .Some(got) = x.ask(XReq.of(X_QUERY_POINTER, 0u8, [x.setup.root])) else { return false }
-    let state = x_u16(got, 24) & (REAL_MODS | (3u32 << 13))
-    if (state & X_HELD_MODS) != 0 || x.lost_focus(mut t, now) { return true }
+    let .Some(got) = x.ask(XReq.of(x.exts.xkb.to_u8(), 4u8, [X_USER_KEYBOARD])) else { return false }
+    let state = x_u8(got, 8) | (x_u8(got, 12) << 13)
+    if (state & X_HELD_MODS) != 0 {
+        if (x_u8(got, 9) & X_HELD_MODS) == 0 { x.unstick() }
+        return true
+    }
+    if x.lost_focus(mut t, now) { return true }
     if t.paste {
         t.paste = false
         x.tap(XStroke { code: x.code_of([SYM_INSERT]), shift: true })
@@ -268,6 +272,11 @@ priv fn X11.step_typist(mut x: X11, mut t: XTypist, now: f64) -> bool needs { X1
     if x.stroke_of(t, c) is .Some(stroke) { x.tap(stroke) }
     t.ready = now + if t.at == t.text.len() { X_KEYMAP_MS } else { X_KEY_MS }
     true
+}
+
+/// Lets go of modifiers that no key holds. Sticky Keys keeps the hold key down until the next key, which would be ours.
+priv fn X11.unstick(mut x: X11) {
+    x.send(XReq.of(x.exts.xkb.to_u8(), 5u8, [X_USER_KEYBOARD | (X_HELD_MODS << 16), X_HELD_MODS << 16, 0]))
 }
 
 /// Whether the keyboard focus just left the app. The window manager names a new active window later, and the keys until
