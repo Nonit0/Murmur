@@ -150,7 +150,8 @@ priv struct XShortcuts {
     /// Keys of each modifier the paste shortcut needs.
     paste_with: Vec<Vec<u32>>
     escape_on: bool
-    grabs: Vec<(u32, u32)>
+    /// The window, key, and modifiers of each grab.
+    grabs: Vec<(u32, u32, u32)>
 }
 
 /// Text on its way to an app.
@@ -186,7 +187,10 @@ pub linear struct X11 {
     /// The answer a caller waits for.
     awaited: u32
     answer: Option<Vec<u8>>
-    grab_seqs: Set<u32>
+    /// The key each grab request is for.
+    grab_seqs: Map<u32, u32>
+    /// Keys another app has grabbed as well. Each one is logged once.
+    shared: Set<u32>
     colormap: u32
     cursor_font: u32
     cursors: Map<i32, u32>
@@ -282,7 +286,8 @@ pub fn X11.over(move sock: std.os.Fd, cookie: [u8]) -> X11 needs { std.sys.Clock
         wants: Map.new<u32, XWant>(),
         awaited: X_NO_SEQ,
         answer: .None,
-        grab_seqs: Set.new<u32>(),
+        grab_seqs: Map.new<u32, u32>(),
+        shared: Set.new<u32>(),
         colormap: 0,
         cursor_font: 0,
         cursors: Map.new<i32, u32>(),
@@ -572,7 +577,9 @@ priv fn X11.on_error(mut x: X11, packet: [u8]) needs { std.sys.Stdio } {
     let seq = x_u16(packet, 2)
     if seq == x.awaited { x.awaited = X_NO_SEQ }
     let _ = x.wants.remove(seq)
-    if x.grab_seqs.remove(seq) && x_u8(packet, 1) == X_BAD_ACCESS { log("another app already uses one of the shortcuts") }
+    if x.grab_seqs.remove(seq) is .Some(code) && x_u8(packet, 1) == X_BAD_ACCESS && x.shared.insert(code) {
+        log("another app acts on ${x.shortcut_text(code)} too")
+    }
 }
 
 priv fn X11.on_reply(mut x: X11, packet: [u8]) {
@@ -624,7 +631,7 @@ priv fn X11.on_event(mut x: X11, e: [u8]) {
     }
 }
 
-/// Hears keys of every app from raw events. While one of our grabs lasts, they come as events of the root window.
+/// Hears keys of every app from raw events. While one of our grabs lasts, they come as events of the window it is on.
 priv fn X11.on_key(mut x: X11, kind: u32, e: [u8]) {
     if kind == X_EV_GENERIC {
         if x_u8(e, 1) != x.exts.input { return }
@@ -635,7 +642,7 @@ priv fn X11.on_key(mut x: X11, kind: u32, e: [u8]) {
         return
     }
     x.time = x_u32(e, 4)
-    let (code, ours) = (x_u8(e, 1), x_u32(e, 12) != x.setup.root)
+    let (code, ours) = (x_u8(e, 1), x_u32(e, 12) == x.panes[0].id)
     if kind == X_EV_KEY && ours { x.type_key(code, x_u16(e, 28)) } else if kind == X_EV_KEY { x.key_down(code) } else if !ours { x.key_up(code) }
 }
 

@@ -110,25 +110,34 @@ priv fn X11.taken_keys(x: X11) -> Vec<(u32, u32)> {
     out
 }
 
+/// Grabs the keys for every app, and once more for the active window. A window manager that waits for keys after Super, as
+/// Cinnamon's does, hands them straight to that window and past the first grab.
 priv fn X11.grab_shortcuts(mut x: X11) {
     // Caps Lock and Num Lock count as modifiers, so every grab needs a copy for each.
     let num = x.mods_at(x.code_of([SYM_NUM_LOCK]))
-    let grabs: Vec<(u32, u32)> = []
-    for (code, mods) in x.taken_keys() {
-        for locks in [0u32, MOD_LOCK, num, num | MOD_LOCK] {
-            let grab = (code, mods | locks)
-            if !grabs.contains(grab) { grabs.push(grab) }
+    let grabs: Vec<(u32, u32, u32)> = []
+    for window in [x.setup.root, x.active] {
+        if window == 0 || window == x.panes[0].id { continue }
+        for (code, mods) in x.taken_keys() {
+            for locks in [0u32, MOD_LOCK, num, num | MOD_LOCK] {
+                let grab = (window, code, mods | locks)
+                if !grabs.contains(grab) { grabs.push(grab) }
+            }
         }
     }
     let old = std.mem.replace(mut x.shortcuts.grabs, grabs.clone())
-    let root = x.setup.root
-    for (code, mods) in old { if !grabs.contains((code, mods)) { x.send(XReq.of(X_UNGRAB_KEY, code.to_u8(), [root, mods])) } }
-    for (code, mods) in grabs {
-        if old.contains((code, mods)) { continue }
+    for (window, code, mods) in old { if !grabs.contains((window, code, mods)) { x.send(XReq.of(X_UNGRAB_KEY, code.to_u8(), [window, mods])) } }
+    for (window, code, mods) in grabs {
+        if old.contains((window, code, mods)) { continue }
         // Neither the pointer nor the keyboard freezes.
-        x.send(XReq.of(X_GRAB_KEY, 0u8, [root, mods | (code << 16) | (1u32 << 24), 1]))
-        x.grab_seqs.insert(x.seq)
+        x.send(XReq.of(X_GRAB_KEY, 0u8, [window, mods | (code << 16) | (1u32 << 24), 1]))
+        x.grab_seqs.insert(x.seq, code)
     }
+}
+
+/// What Settings calls the shortcut of a key.
+pub fn X11.shortcut_text(x: X11, code: u32) -> str {
+    if code == x.shortcuts.escape_code { "Escape" } else { shortcut_name(if code == x.shortcuts.hold_code { x.shortcuts.hold } else { x.shortcuts.paste }) }
 }
 
 /// The hold key is a key that is down now.
@@ -193,6 +202,7 @@ pub fn X11.active_window(x: X11) -> u32 { x.active }
 pub fn X11.find_active(mut x: X11) needs { X11Os } {
     let raw = x.property(x.setup.root, x.atom("_NET_ACTIVE_WINDOW"), false).1
     x.active = x_u32(raw, 0)
+    x.grab_shortcuts()
 }
 
 pub fn X11.set_active(mut x: X11, got: [u8]) {
@@ -200,6 +210,7 @@ pub fn X11.set_active(mut x: X11, got: [u8]) {
     // Between two windows, none is active for a moment.
     if window == 0 || window == x.active { return }
     x.active = window
+    x.grab_shortcuts()
     x.emit(EV_FOCUS, signed(window), 0, 0, 0)
 }
 
