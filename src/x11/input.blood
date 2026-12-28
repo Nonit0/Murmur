@@ -229,6 +229,8 @@ priv fn X11.start_typist(mut x: X11, text: [u32], paste: bool) -> bool needs { s
     x.type_stop()
     if x.closed || x.exts.keys == 0 || x.code_of([SYM_SHIFT_L]) == 0 { return false }
     x.give_back = 0.0
+    // The server never reports what it got while one of our grabs lasted, such as the one for Escape.
+    x.echoes.clear()
     x.typist = .Some(XTypist { text: text.to_vec(), at: 0, until: 0, ready: 0.0, focus: 0, moved: 0.0, drained: false, paste, state: X_NO_SEQ, strokes: Map.new<u32, XStroke>() })
     true
 }
