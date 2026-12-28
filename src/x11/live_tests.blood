@@ -247,6 +247,11 @@ priv fn copy_story() needs { X11Live } {
     assert p.app.write_text(long)
     let _ = x_wait(mut p.x, -1, 30.0)
     assert !p.x.owns_clipboard && p.x.clip.is_empty()
+    // Murmur has not heard of the other copy yet when it copies.
+    assert p.x.write_text("mine") && p.app.write_text("theirs") && p.x.write_text("new")
+    assert p.x.clip == "new"
+    assert p.app.write_text(long)
+    let _ = x_wait(mut p.x, -1, 30.0)
     p.x.ask_for_clip()
     p.x.sync()
     let _ = x_wait(mut p.app, -1, 30.0)

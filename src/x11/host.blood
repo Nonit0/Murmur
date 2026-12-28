@@ -199,6 +199,8 @@ pub linear struct X11 {
     helper: u32
     clip: str
     owns_clipboard: bool
+    /// Murmur is taking a selection, so losing an older one leaves the new text alone.
+    claiming: bool
     owns_primary: bool
     /// The time of the last event, as the server counts it.
     time: u32
@@ -290,6 +292,7 @@ pub fn X11.over(move sock: std.os.Fd, cookie: [u8]) -> X11 needs { std.sys.Clock
         helper: 0,
         clip: "",
         owns_clipboard: false,
+        claiming: false,
         owns_primary: false,
         time: 0,
         received: .None,
@@ -607,7 +610,7 @@ priv fn X11.on_event(mut x: X11, e: [u8]) {
         X_EV_PROPERTY => x.on_property(e),
         X_EV_SELECTION_CLEAR => {
             if x_u32(e, 12) == x.atom("CLIPBOARD") { x.owns_clipboard = false } else { x.owns_primary = false }
-            if !x.owns_clipboard && !x.owns_primary { x.clip = "" }
+            x.forget_clip()
         },
         X_EV_SELECTION_REQUEST => x.hand_over_clip(e),
         X_EV_SELECTION => x.received = .Some(x_u32(e, 20)),

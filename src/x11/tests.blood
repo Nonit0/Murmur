@@ -510,6 +510,44 @@ test "a server that answers late keeps its connection" {
     }
 }
 
+/// Answers three questions like a server, and reports first that another app has taken the clipboard.
+priv fn play_taken_clipboard(peer: std.os.Fd, owner: u32, clipboard: u32) needs { std.sys.Net } {
+    let rx = std.bytes.Bytes.new()
+    let (seq, told) = (0u32, false)
+    while ((try std.sys.Net.recv_upto(peer, mut rx, 65536)).ok() ?? 0) > 0 {
+        while rx.len() >= 4 && rx.len() >= x_u16(rx, 2).to_u64() * 4 {
+            seq += 1
+            let opcode = x_u8(rx, 0)
+            rx.consume(x_u16(rx, 2).to_u64() * 4)
+            if opcode != X_GET_INPUT_FOCUS.to_u32() && opcode != X_GET_SELECTION_OWNER.to_u32() { continue }
+            if !told { std.sys.Net.send(peer, x_words([X_EV_SELECTION_CLEAR, 5, owner, clipboard, 0, 0, 0, 0])) ?? () }
+            told = true
+            std.sys.Net.send(peer, x_words([X_REPLY | (seq << 16), 0, owner, 0, 0, 0, 0, 0])) ?? ()
+            if opcode == X_GET_SELECTION_OWNER.to_u32() { return }
+        }
+    }
+}
+
+test "a copy right after another app copied keeps its text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        let XBench { x, peer } = move b
+        x.owns_clipboard = true
+        x.clip = "old"
+        std.sys.Net.set_nonblocking(peer, false) ?? ()
+        let (helper, clipboard) = (x.helper, x.atom("CLIPBOARD"))
+        let copied = scope {
+            let server = fork { play_taken_clipboard(peer, helper, clipboard) }
+            let copied = x.write_text("new")
+            std.tasks.Task.join_ok(move server)
+            copied
+        }
+        assert copied && x.owns_clipboard && x.clip == "new"
+        std.sys.Net.close(move peer) ?? ()
+        x.close()
+    }
+}
+
 test "a server that refuses the cookie or hangs up ends the handshake" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         let refusal = x_words([0 | (11u32 << 16), 0, 0, 0])

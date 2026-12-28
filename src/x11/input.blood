@@ -210,7 +210,8 @@ pub fn X11.type_start(mut x: X11, text: [u32]) -> bool needs { std.sys.Clock } {
 pub fn X11.type_paste(mut x: X11) -> bool needs { X11Os } {
     if !x.owns_clipboard || x.code_of([SYM_INSERT]) == 0 { return false }
     x.owns_primary = x.own_selection(X_ATOM_PRIMARY)
-    x.owns_primary && x.start_typist([], true)
+    // Another app may have copied something meanwhile.
+    x.owns_primary && x.owns_clipboard && x.start_typist([], true)
 }
 
 priv fn X11.start_typist(mut x: X11, text: [u32], paste: bool) -> bool needs { std.sys.Clock } {

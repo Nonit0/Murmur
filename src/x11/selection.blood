@@ -5,8 +5,12 @@ namespace murmur
 pub fn X11.write_text(mut x: X11, text: str) -> bool needs { X11Os } {
     x.clip = text.clone()
     x.owns_clipboard = x.own_selection(x.atom("CLIPBOARD"))
+    x.forget_clip()
     x.owns_clipboard
 }
+
+/// Drops the text once no selection offers it.
+pub fn X11.forget_clip(mut x: X11) { if !x.claiming && !x.owns_clipboard && !x.owns_primary { x.clip = "" } }
 
 /// Learns the server's time from a change to a property of ours. Without a time, others take a request for an old one.
 pub fn X11.stamp(mut x: X11) needs { X11Os } {
@@ -16,9 +20,11 @@ pub fn X11.stamp(mut x: X11) needs { X11Os } {
 }
 
 pub fn X11.own_selection(mut x: X11, selection: u32) -> bool needs { X11Os } {
+    x.claiming = true
     x.stamp()
     x.send(XReq.of(X_SET_SELECTION_OWNER, 0u8, [x.helper, selection, x.time]))
     let owner = x.ask(XReq.of(X_GET_SELECTION_OWNER, 0u8, [selection]))
+    x.claiming = false
     owner is .Some(got) && x_u32(got, 8) == x.helper
 }
 
