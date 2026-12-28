@@ -103,6 +103,8 @@ priv const SYM_SHIFT_L: u32 = 0xffe1
 priv const SYM_NUM_LOCK: u32 = 0xff7f
 priv const SYM_INSERT: u32 = 0xff63
 priv const SYM_ESCAPE: u32 = 0xff1b
+/// The key right of the space bar on every Linux keyboard.
+priv const X_KEY_RIGHT_ALT: u32 = 108
 
 /// What an answer that nobody waits for is about.
 @derive(Copy)

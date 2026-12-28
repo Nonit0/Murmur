@@ -104,6 +104,10 @@ test "the scale follows the font resolution" {
     assert x_scale("") == 1.0
 }
 
+/// Right Alt as the US layout has it, and AltGr as the Spanish and German ones do. Both have the unseen key 92.
+priv const RIGHT_ALT: [(u32, u32, u32, u32); 2] = [(92, 0x80, 0xfe03, 0), (X_KEY_RIGHT_ALT, 8, 0xffea, 0)]
+priv const ALT_GR: [(u32, u32, u32, u32); 2] = [(92, 0x80, 0xfe03, 0), (X_KEY_RIGHT_ALT, 0, 0xfe03, 0)]
+
 /// One key of a small keymap: its code, the modifier it sets, and its symbols alone and with Shift.
 priv fn small_keys() -> Vec<(u32, u32, u32, u32)> {
     [
@@ -114,7 +118,12 @@ priv fn small_keys() -> Vec<(u32, u32, u32, u32)> {
 }
 
 /// The answer to a keymap request, with the usual two-level types and keys 8 to 201.
-priv fn keymap_reply() -> Vec<u8> {
+priv fn keymap_reply() -> Vec<u8> { keymap_with([]) }
+
+/// The same with `more` keys.
+priv fn keymap_with(more: [(u32, u32, u32, u32)]) -> Vec<u8> {
+    let all = small_keys()
+    for k in more { all.push(k) }
     let body = std.bytes.Bytes.new()
     // Alone. Shift. Shift or Caps Lock.
     body.push_bytes([0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
@@ -123,7 +132,7 @@ priv fn keymap_reply() -> Vec<u8> {
     let mods = std.bytes.Bytes.new()
     for code in 8u32..202u32 {
         let key: (u32, u32, u32, u32) = (code, 0, 0, 0)
-        for k in small_keys() { if k.0 == code { key = k } }
+        for k in all { if k.0 == code { key = k } }
         let (_, mod, low, up) = key
         if low == 0 {
             body.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
@@ -318,6 +327,29 @@ test "grabs cover the locks, leave the hold modifier alone, and go when they cha
         b.tell([X_BAD_ACCESS << 8 | b.x.seq << 16, 0, 0, 0, 0, 0, 0, 0])
         assert b.x.pump(1.0).is_empty() && b.x.is_open()
         b.close()
+    }
+}
+
+test "right alt holds, and AltGr still reaches the app" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        for (keys, mod) in [(RIGHT_ALT, 8u32), (ALT_GR, 0x80u32)] {
+            let b = XBench.open()?
+            b.x.keys = XKeys.read(keymap_with(keys))
+            b.x.shortcuts_bind("Alt_R", "")
+            assert b.x.shortcuts.hold_code == X_KEY_RIGHT_ALT
+            // A grab would take the key from the app.
+            assert b.sent().is_empty()
+            b.x.escape(true)
+            let mods: Vec<u32> = []
+            for r in b.sent() {
+                assert r[0] == X_GRAB_KEY && x_u8(r, 10) == 9
+                mods.push(x_u16(r, 8))
+            }
+            assert mods.contains(0) && mods.contains(mod)
+            for (code, down) in [(X_KEY_RIGHT_ALT, true), (24, true), (24, false), (X_KEY_RIGHT_ALT, false)] { b.key(code, down) }
+            assert x_shortcuts(b.x.pump(1.0)) == [(0, 1), (1, 1), (0, 0)]
+            b.close()
+        }
     }
 }
 

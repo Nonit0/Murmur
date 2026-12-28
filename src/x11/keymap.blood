@@ -83,6 +83,16 @@ pub fn XKeys.codes_of(k: XKeys, syms: [u32]) -> Vec<u32> {
     out
 }
 
+/// The real modifiers a key sets. AltGr borrows them from an unseen key with the same symbol, so its own entry is empty.
+pub fn XKeys.mods_at(k: XKeys, code: u32) -> u32 {
+    let own = k.modmap.get_cloned(code) ?? 0
+    let sym = k.sym_at(code)
+    if own != 0 || sym == 0 { return own }
+    let borrowed: u32 = 0
+    k.modmap.for_each { other, mods => if k.sym_at(other) == sym { borrowed = borrowed | mods } }
+    borrowed
+}
+
 /// Keys that mean nothing, highest first. Murmur lends them characters the layout has no key for.
 pub fn XKeys.spares(k: XKeys) -> Vec<u32> {
     let out: Vec<u32> = []

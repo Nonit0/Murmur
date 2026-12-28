@@ -20,7 +20,7 @@ pub fn X11.code_of(x: X11, syms: [u32]) -> u32 {
     if codes.is_empty() { 0 } else { codes[0] }
 }
 /// The real modifiers a key sets.
-priv fn X11.mods_at(x: X11, code: u32) -> u32 { if x.keys is .Some(k) { k.modmap.get_cloned(code) ?? 0 } else { 0 } }
+priv fn X11.mods_at(x: X11, code: u32) -> u32 { if x.keys is .Some(k) { k.mods_at(code) } else { 0 } }
 priv fn X11.is_modifier(x: X11, code: u32) -> bool { x.mods_at(code) != 0 }
 
 /// The symbols a shortcut's key name stands for. Many layouts turn Right Alt into AltGr.
@@ -58,8 +58,14 @@ pub fn X11.escape(mut x: X11, on: bool) needs { std.sys.Net, std.sys.Stdio } {
     x.flush()
 }
 
+/// The hold key. Layouts give the symbol of AltGr to an unseen key as well, and nobody can press that one.
+priv fn X11.find_hold(x: X11) -> u32 {
+    let syms = shortcut_syms(x.shortcuts.hold)
+    if x.shortcuts.hold == "Alt_R" && x.codes_of(syms).contains(X_KEY_RIGHT_ALT) { X_KEY_RIGHT_ALT } else { x.code_of(syms) }
+}
+
 priv fn X11.find_shortcuts(mut x: X11) {
-    let hold = x.code_of(shortcut_syms(x.shortcuts.hold))
+    let hold = x.find_hold()
     if hold != x.shortcuts.hold_code { x.key_up(x.shortcuts.hold_code) }
     x.shortcuts.hold_code = hold
     x.shortcuts.escape_code = x.code_of([SYM_ESCAPE])
