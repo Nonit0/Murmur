@@ -1,0 +1,115 @@
+/// The colors a desktop shares with every app, through its settings portal.
+namespace murmur
+
+priv const LOOK_IFACE: str = "org.freedesktop.portal.Settings"
+priv const LOOK_COMMON: str = "org.freedesktop.appearance"
+/// KDE also shares the colors of its windows.
+priv const LOOK_KDE: str = "org.kde.kdeglobals.Colors:Window"
+priv const LOOK_LIGHT: u32 = 2
+
+/// What the desktop said about its colors. Many desktops say only a part of it.
+@derive(Copy, Eq)
+pub struct DesktopLook {
+    /// 1 is dark, 2 is light, and 0 means that the user has not chosen.
+    pub scheme: Option<u32> = .None
+    pub accent: Option<u32> = .None
+    pub window: Option<u32> = .None
+    pub text: Option<u32> = .None
+}
+
+/// The match rule for the signal that says a color has changed.
+pub fn look_rule() -> str { "type='signal',interface='$LOOK_IFACE',member='SettingChanged',arg0='$LOOK_COMMON'" }
+pub fn look_changed(m: BusMsg) -> bool { m.iface == LOOK_IFACE && m.member == "SettingChanged" }
+
+/// Asks for the colors.
+pub fn look_request() -> BusMsg {
+    let w = BusWriter.new()
+    let spaces = w.open_array(4)
+    w.put_str(LOOK_COMMON)
+    w.put_str(LOOK_KDE)
+    w.close_array(spaces)
+    BusMsg { kind: DBUS_CALL, path: PORTAL_PATH, iface: LOOK_IFACE, member: "ReadAll", dest: PORTAL_DEST, sig: "as", body: w.finish() }
+}
+
+/// Reads the answer to `look_request`. Two parts of a portal can answer the same question, and the first one counts.
+pub fn read_look(m: BusMsg) -> Option<DesktopLook> {
+    if m.kind != DBUS_RETURN || m.sig != "a{sa{sv}}" { return .None }
+    let look = DesktopLook {}
+    let r = std.bytes.Reader.new(m.body)
+    let end = bus_array_stop(mut r)?
+    while r.pos() < end {
+        bus_align(mut r, 8)?
+        let space = bus_str(mut r)?
+        if space != LOOK_COMMON && space != LOOK_KDE {
+            bus_skip(mut r, std.bytes.of_str("a{sv}"), 0, 0)?
+            continue
+        }
+        let stop = bus_array_stop(mut r)?
+        while r.pos() < stop {
+            bus_align(mut r, 8)?
+            let key = bus_str(mut r)?
+            look.read(key, mut r)?
+        }
+    }
+    .Some(look)
+}
+
+/// Reads the value of one setting. An unknown one is skipped.
+priv fn DesktopLook.read(mut l: DesktopLook, key: str, mut r: std.bytes.Reader) -> Option<()> {
+    let sig = bus_sig(mut r)?
+    match (key, sig) {
+        ("color-scheme", "u") => {
+            let scheme = bus_u32(mut r)?
+            l.scheme = .Some(l.scheme ?? scheme)
+        },
+        ("accent-color", "(ddd)") => {
+            let rgb = [0.0f64, 0.0, 0.0]
+            for i in 0..3 { rgb[i] = std.f64.from_bits(bus_u64(mut r)?) }
+            if l.accent.is_none() { l.accent = channels(rgb) }
+        },
+        ("BackgroundNormal", "s") => {
+            let color = kde_color(bus_str(mut r)?)
+            if l.window.is_none() { l.window = color }
+        },
+        ("ForegroundNormal", "s") => {
+            let color = kde_color(bus_str(mut r)?)
+            if l.text.is_none() { l.text = color }
+        },
+        _ => {
+            let types = std.bytes.of_str(sig)
+            if bus_skip(mut r, types, 0, 0)? != types.len() { return .None }
+        },
+    }
+    .Some(())
+}
+
+/// The opaque color of three channels from 0 to 1. Desktops send other numbers when the user has no accent color.
+priv fn channels(rgb: [f64; 3]) -> Option<u32> {
+    let out = 0u32
+    for v in rgb {
+        if !(v >= 0.0 && v <= 1.0) { return .None }
+        out = (out << 8u32) | std.f64.round(v * 255.0).to_u64().to_u32()
+    }
+    .Some((out << 8u32) | 255u32)
+}
+
+/// Reads a color such as "35,38,41".
+priv fn kde_color(text: str) -> Option<u32> {
+    let parts = text.split(",")
+    if parts.len() < 3 { return .None }
+    let rgb = [0.0f64, 0.0, 0.0]
+    for i in 0..3 { rgb[i] = (try std.num.parse_u32(parts[i].trim())).ok()?.to_f64() / 255.0 }
+    channels(rgb)
+}
+
+/// The theme these colors make. A desktop that shares no window colors gets plain dark or light ones, and one without an
+/// accent color keeps Murmur's red. A desktop that says nothing has no theme.
+pub fn DesktopLook.theme(l: DesktopLook) -> Option<Theme> {
+    let scheme = l.scheme ?? 0
+    if scheme == 0 && l.accent.is_none() && l.window.is_none() { return .None }
+    let (background, foreground) = match (l.window, l.text) {
+        (.Some(window), .Some(text)) => (window, text),
+        _ => if scheme == LOOK_LIGHT { (0xfafafaffu32, 0x2e2e32ffu32) } else { (0x242424ffu32, 0xffffffffu32) },
+    }
+    .Some(Theme { background, foreground, accent: l.accent ?? RecorderColors {}.accent })
+}

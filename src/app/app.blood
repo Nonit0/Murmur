@@ -194,6 +194,8 @@ pub linear struct App {
     rec_leaving: Option<f64>
     notice_until: f64
     rec_canvas: Canvas
+    /// What the desktop said about its colors last.
+    look: DesktopLook
     /// When the recorder looks at the theme again.
     theme_due: f64
 
@@ -321,6 +323,7 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         rec_leaving: .None,
         notice_until: 0.0,
         rec_canvas: Canvas.new(0, 0),
+        look: DesktopLook {},
         theme_due: 0.0,
         win: Window {},
         win_open: false,
@@ -448,6 +451,7 @@ pub fn App.start_tray(mut a: App, argb: [u32], size: i32) -> bool needs { Platfo
                 log("KWin did not tell its version, so Murmur pastes")
             }
         }
+        t.follow_look()
         a.set_tray(.Some(move t))
         return true
     }
@@ -473,6 +477,7 @@ pub fn App.pump_tray(mut a: App) -> bool needs { Platform } {
     let taken = std.mem.replace(mut a.tray, .None)
     let .Some(t) = move taken else { return false }
     let events = t.pump()
+    if t.take_look() is .Some(look) { a.set_look(look) }
     let open = t.is_open()
     a.set_tray(.Some(move t))
     for ev in events {
@@ -1798,11 +1803,37 @@ priv fn App.close_capsule(mut a: App) needs { Platform } {
     a.capsule = Capsule {}
 }
 
+/// Keeps what the desktop said about its colors.
+pub fn App.set_look(mut a: App, look: DesktopLook) needs { Platform } {
+    if look == a.look { return }
+    a.look = look
+    a.theme_due = 0.0
+    a.win_dirty = true
+    let colors = if look.theme() is .Some(t) { "${color_text(t.background)} ${color_text(t.foreground)} ${color_text(t.accent)}" } else { "none" }
+    debug("colors the desktop shares: $colors")
+}
+
+/// Whether Omarchy's theme decides. Someone who logs in to KDE instead still has that folder.
+priv fn App.on_omarchy(a: App) -> bool needs { std.sys.Fs } { a.hypr.is_some() && (std.sys.Fs.exists(a.paths.omarchy) ?? false) }
+
+/// The recorder colors to choose from. "Match desktop" stays out where the desktop shares no colors.
+priv fn App.recorder_choices(a: App) -> Vec<(str, str)> needs { std.sys.Fs } {
+    if !a.way.has_recorder() { return [] }
+    let all = color_choices()
+    let shared = a.on_omarchy() || a.look.theme().is_some() || a.settings.recorder_color == MATCH_DESKTOP
+    if !shared { all.retain(|c| c.0 != MATCH_DESKTOP) }
+    all
+}
+
 /// Omarchy replaces the theme's folder when it switches, so the file can be gone for a moment. The colors stay until then.
 pub fn App.follow_theme(mut a: App, now: f64) needs { Platform } {
     if now < a.theme_due { return }
     a.theme_due = now + THEME_MS
-    a.kit.recolor(if a.settings.omarchy_colors { omarchy_colors(a.paths) ?? a.kit.colors.clone() } else { RecorderColors {} })
+    if a.settings.recorder_color != MATCH_DESKTOP {
+        a.kit.recolor(ready_colors(a.settings.recorder_color))
+    } else if (if a.on_omarchy() { omarchy_theme(a.paths) } else { a.look.theme() }) is .Some(theme) {
+        a.kit.recolor(theme.colors())
+    }
 }
 
 priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
@@ -1886,7 +1917,7 @@ pub fn App.toggle_window(mut a: App) needs { Platform } {
     if a.win_open && a.win_closing.is_none() { a.hide_window() } else { a.show_window() }
 }
 
-priv fn App.scene(a: App) -> Scene needs { Platform } {
+pub fn App.scene(a: App) -> Scene needs { Platform } {
     let wall = std.sys.Clock.wall()
     let names: Vec<str> = []
     for m in models() { names.push(m.name.clone()) }
@@ -1911,6 +1942,8 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     }
     let mic_labels: Vec<str> = []
     for src in a.mics { mic_labels.push(src.name.clone()) }
+    let colors: Vec<str> = []
+    for c in a.recorder_choices() { colors.push(c.1.clone()) }
     let env_mic = std.sys.Env.var_non_empty("MURMUR_SOURCE") ?? ""
     let selected_mic = if !env_mic.is_empty() {
         let found = ""
@@ -1940,7 +1973,8 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
         shortcuts: move keys,
         paste_shortcut: a.paste_key(),
         paste_shortcuts: move paste_keys,
-        omarchy: omarchy_colors(a.paths).is_some(),
+        recorder_color: color_name(a.settings.recorder_color),
+        recorder_colors: move colors,
     }
 }
 
@@ -2026,7 +2060,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         .Remove(i) => {
             if a.settings.words.try_remove(i).is_some() { save_settings(a.paths, a.settings) }
         },
-        .Model | .Gpu | .Language => { if menu != what { a.win.menu = what } },
+        .Model | .Gpu | .Language | .RecorderColor => { if menu != what { a.win.menu = what } },
         .Mic => {
             if menu != what {
                 a.mics = list_audio_sources()
@@ -2057,11 +2091,6 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .ShowRecordingBar => {
             a.settings.show_recording_bar = !a.settings.show_recording_bar
-            save_settings(a.paths, a.settings)
-        },
-        .OmarchyColors => {
-            a.settings.omarchy_colors = !a.settings.omarchy_colors
-            a.theme_due = 0.0
             save_settings(a.paths, a.settings)
         },
         .Hint => a.open_tab(TAB_SETTINGS),
@@ -2132,6 +2161,12 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         a.settings.language = all[i].0.clone()
         log("language set to ${all[i].1}")
         a.check_language()
+    } else if menu is .RecorderColor {
+        let all = a.recorder_choices()
+        if i >= all.len() || all[i].0 == a.settings.recorder_color { return }
+        a.settings.recorder_color = all[i].0.clone()
+        a.theme_due = 0.0
+        log("recorder color set to ${all[i].1}")
     } else {
         a.choose_keys(menu is .PasteShortcut, i)
     }

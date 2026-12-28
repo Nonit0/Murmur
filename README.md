@@ -103,14 +103,14 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 
 | Dictionary | Settings |
 |---|---|
-| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, and recording bar](docs/settings.png) |
+| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, recording bar, and recorder color](docs/settings.png) |
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
 - **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once.
 - **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off.
-- **Match Omarchy theme** gives the recorder the colors of your Omarchy theme and follows every theme switch. It is off at first and shows only on Omarchy.
+- **Recorder color** is red at first. **Match desktop** gives the recorder the colors of your Omarchy or KDE Plasma theme and follows every change. Other desktops share only dark or light mode, and some of them an accent color. The list leaves **Match desktop** out where the desktop shares nothing.
 
 If you switch windows on Hyprland or X11 after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation. On GNOME, copy it from History.
 

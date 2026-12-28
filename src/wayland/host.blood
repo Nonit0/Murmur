@@ -1173,6 +1173,9 @@ pub fn Wayland.shortcuts_register(mut w: Wayland) -> bool needs { std.sys.Stdio,
 /// Whether this is KWin, which types for the apps it trusts.
 pub fn Wayland.is_kwin(w: Wayland) -> bool { w.globals.fake_input != 0 }
 
+/// Whether an app can draw over the others.
+pub fn Wayland.has_layers(w: Wayland) -> bool { w.globals.layer != 0 }
+
 /// Whether the clipboard works without focus, through `Clipboard`.
 pub fn Wayland.has_data_control(w: Wayland) -> bool { w.globals.data_control }
 

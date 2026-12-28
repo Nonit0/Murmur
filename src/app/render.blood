@@ -56,6 +56,8 @@ pub fn sample_scene() -> Scene {
         shortcuts: ["Right Ctrl", "Shift"],
         paste_shortcut: "Super+Alt+V",
         paste_shortcuts: ["Super+Alt+V", "Super+Shift+V", "Alt+Shift+V", "Off"],
+        recorder_color: "Murmur red",
+        recorder_colors: ["Murmur red", "Match desktop", "Blue"],
     }
 }
 

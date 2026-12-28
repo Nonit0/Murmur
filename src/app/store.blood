@@ -15,7 +15,8 @@ pub struct Settings {
     pub preserve_clipboard: bool = true
     pub keep_history: bool = true
     pub show_recording_bar: bool = true
-    pub omarchy_colors: bool = false
+    /// One of `color_choices`.
+    pub recorder_color: str = "red"
     pub language: str = "en"
     pub words: Vec<Word> = []
 }
@@ -28,8 +29,8 @@ pub struct Paths {
     pub config: str
     pub data: str
     pub runtime: str
-    /// The colors of the current Omarchy theme.
-    pub theme: str = ""
+    /// Where Omarchy keeps its current theme.
+    pub omarchy: str = ""
 }
 
 pub fn config_root() -> str needs { std.sys.Env } {
@@ -44,7 +45,7 @@ pub fn Paths.find() -> Paths needs { std.sys.Env } {
         config: std.path.join(config, "murmur"),
         data: std.path.join(data, "murmur"),
         runtime: std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp",
-        theme: std.path.join(home, ".local/state/omarchy/current/theme/colors.toml"),
+        omarchy: std.path.join(home, ".local/state/omarchy/current"),
     }
 }
 
