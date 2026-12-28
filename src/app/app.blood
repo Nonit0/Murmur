@@ -67,6 +67,7 @@ priv const COPIED_MS: f64 = 1350.0
 priv const FRAME_MS: f64 = 15.0
 /// How often the text at the cursor changes where that is the recorder.
 priv const LINE_MS: f64 = 100.0
+priv const THEME_MS: f64 = 300.0
 /// After this long without a dictation, the speech worker decides whether the model may stay.
 priv const REST_AFTER_MS: f64 = 600000.0
 /// How often it decides again.
@@ -193,6 +194,8 @@ pub linear struct App {
     rec_leaving: Option<f64>
     notice_until: f64
     rec_canvas: Canvas
+    /// When the recorder looks at the theme again.
+    theme_due: f64
 
     win: Window
     win_open: bool
@@ -318,6 +321,7 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         rec_leaving: .None,
         notice_until: 0.0,
         rec_canvas: Canvas.new(0, 0),
+        theme_due: 0.0,
         win: Window {},
         win_open: false,
         win_ready: false,
@@ -1754,6 +1758,7 @@ priv fn App.show_capsule(mut a: App) needs { Platform } {
     if a.rec_open && a.rec_leaving.is_some() { a.rec_shown = now }
     a.rec_leaving = .None
     if a.rec_open { return }
+    a.theme_due = 0.0
     if !a.way.rec_open(REC_W, REC_H) {
         a.rec_line = a.open_ibus()
         if !a.rec_line {
@@ -1793,6 +1798,13 @@ priv fn App.close_capsule(mut a: App) needs { Platform } {
     a.capsule = Capsule {}
 }
 
+/// Omarchy replaces the theme's folder when it switches, so the file can be gone for a moment. The colors stay until then.
+pub fn App.follow_theme(mut a: App, now: f64) needs { Platform } {
+    if now < a.theme_due { return }
+    a.theme_due = now + THEME_MS
+    a.kit.recolor(if a.settings.omarchy_colors { omarchy_colors(a.paths) ?? a.kit.colors.clone() } else { RecorderColors {} })
+}
+
 priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
     if a.notice_until > 0.0 && now >= a.notice_until {
         a.notice_until = 0.0
@@ -1817,6 +1829,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
     }
     let shown = if a.still { 1.0 } else if leaving { 1.0 - fade_in } else { fade_in }
     let risen = if a.still { 1.0 } else if leaving { 1.0 - rise } else { rise }
+    a.follow_theme(now)
     draw_recorder(mut a.kit, mut a.rec_canvas, a.capsule, a.rec_scale, shown, risen)
     let c = a.rec_canvas.w.to_i32()
     if a.way.present(SURF_RECORDER, a.rec_canvas.px, c, a.rec_canvas.h.to_i32(), REC_W, REC_H) {
@@ -1927,6 +1940,7 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
         shortcuts: move keys,
         paste_shortcut: a.paste_key(),
         paste_shortcuts: move paste_keys,
+        omarchy: omarchy_colors(a.paths).is_some(),
     }
 }
 
@@ -2043,6 +2057,11 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .ShowRecordingBar => {
             a.settings.show_recording_bar = !a.settings.show_recording_bar
+            save_settings(a.paths, a.settings)
+        },
+        .OmarchyColors => {
+            a.settings.omarchy_colors = !a.settings.omarchy_colors
+            a.theme_due = 0.0
             save_settings(a.paths, a.settings)
         },
         .Hint => a.open_tab(TAB_SETTINGS),

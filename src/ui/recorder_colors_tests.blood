@@ -1,0 +1,29 @@
+namespace murmur
+
+priv fn theme(accent: str, bg: str, fg: str) -> RecorderColors {
+    theme_colors("mode = \"dark\"\n\naccent = \"$accent\"\nbackground         = \"$bg\" # base\nforeground = '$fg'\n") ?? RecorderColors {}
+}
+
+test "a theme colors every part of the recorder" {
+    let c = theme("#F5C518", "#16101f", "#eae2ce")
+    assert c.accent == 0xf5c518ffu32
+    assert c.bottom == 0x16101fffu32
+    assert c.clock == 0xeae2ceffu32
+    assert c.check == c.bottom
+}
+
+test "an accent that fades into the background moves toward the text" {
+    for t in [("#333333", "#222222", "#c2c2b0"), ("#eeeeaa", "#ffffff", "#000000"), ("#1a1b26", "#1a1b26", "#a9b1d6")] {
+        let c = theme(t.0, t.1, t.2)
+        assert contrast(c.accent, c.bottom) >= VISIBLE
+        assert contrast(c.check, c.accent) >= VISIBLE
+    }
+}
+
+test "a file without a usable theme gives no colors" {
+    assert theme_colors("").is_none()
+    assert theme_colors("accent = \"#ffffff\"\nbackground = \"#000000\"\n").is_none()
+    for bad in ["#fff", "#ggggggg", "ffffff", "\"#ffffff", "\"#fffffff\"", "\"#ffff\u{e9}\"", "\""] {
+        assert theme_colors("accent = \"#ffffff\"\nbackground = \"#000000\"\nforeground = $bad\n").is_none()
+    }
+}

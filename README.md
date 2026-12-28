@@ -110,6 +110,7 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 - **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off.
+- **Match Omarchy theme** gives the recorder the colors of your Omarchy theme and follows every theme switch. It is off at first and shows only on Omarchy.
 
 If you switch windows on Hyprland or X11 after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation. On GNOME, copy it from History.
 
