@@ -131,7 +131,7 @@ pub linear struct App {
     mics: Vec<AudioSource>
     reload_pending: bool
     active_device: str
-    way: Wayland
+    way: Desk
     mic: AudioCapture
     speech: Speech
     clipboard: Option<Clipboard>
@@ -217,7 +217,7 @@ priv fn debug(msg: str) needs { std.sys.Env, std.sys.Stdio } {
     if std.sys.Env.var("MURMUR_DEBUG").is_some() { log(msg) }
 }
 
-pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> App needs { Platform } fails { FontError, image.Error } {
+pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App needs { Platform } fails { FontError, image.Error } {
     let art_res = try Art.load()
     let art = match move art_res {
         .Ok(v) => v,
@@ -273,10 +273,10 @@ pub fn App.start(move paths: Paths, move way: Wayland, move speech: Speech) -> A
         mics: list_audio_sources(),
         reload_pending: false,
         active_device: "",
+        clipboard: if way.has_data_control() { Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? "") } else { .None },
         way: move way,
         mic: AudioCapture.new(),
         speech: move speech,
-        clipboard: if way.has_data_control() { Clipboard.connect(paths.runtime, std.sys.Env.var("WAYLAND_DISPLAY") ?? "") } else { .None },
         tray: .None,
         portal: .None,
         portal_reopened: false,
@@ -393,6 +393,7 @@ pub fn App.copy_text(mut a: App, text: str) -> bool needs { Platform } {
 
 /// Puts `text` on the clipboard for a paste. The user's own content comes back afterward, unless they want the text there.
 priv fn App.lend_text(mut a: App, text: str) -> bool needs { Platform } {
+    if a.way.on_x11() { return a.copy_text(text) }
     a.ensure_clipboard()
     let taken = std.mem.replace(mut a.clipboard, .None)
     let .Some(c) = move taken else { return false }
@@ -689,6 +690,11 @@ pub fn App.bind(mut a: App) needs { Platform } {
         return
     }
     a.omarchy = managed
+    if a.way.on_x11() {
+        a.way.x11[0].shortcuts_bind(a.settings.shortcut, a.settings.paste_shortcut)
+        log("hold ${shortcut_name(a.settings.shortcut)} to dictate")
+        return
+    }
     let .Some(dir) = a.hypr else { return }
     if !hypr_eval(dir, rules_lua(19)) { return }
     if hypr_eval(dir, hold_lua(a.settings.shortcut, managed)) {
@@ -706,6 +712,7 @@ pub fn App.mic_jobs(a: App) -> std.sync.Receiver<AudioJob> { a.mic.jobs() }
 
 /// Takes Escape to cancel a dictation, or gives it back.
 priv fn App.escape(mut a: App, on: bool) needs { Platform } {
+    if a.way.on_x11() { a.way.x11[0].escape(on) }
     if a.hypr is .Some(dir) { let _ = hypr_eval(dir, escape_lua(on)) }
     if on { let _ = a.open_ibus() }
     let taken = std.mem.replace(mut a.ibus, .None)
@@ -732,16 +739,19 @@ priv fn App.status(a: App) -> str needs { Platform } {
     }
 }
 
+/// Whether Murmur chooses its own keys. Elsewhere the desktop or the user's own config does.
+priv fn App.binds_keys(a: App) -> bool { a.hypr.is_some() || a.way.on_x11() }
+
 /// The key that starts a dictation. Empty while no key does, because the desktop has bound none or has to bind it itself.
 priv fn App.hold_key(a: App) -> str {
     if a.portal is .Some(p) { return p.hold_key() }
-    if a.hypr.is_some() { shortcut_name(a.settings.shortcut) } else { "" }
+    if a.binds_keys() { shortcut_name(a.settings.shortcut) } else { "" }
 }
 
 /// The key that pastes the last dictation, or empty like `hold_key`.
 priv fn App.paste_key(a: App) -> str {
     if a.portal is .Some(p) { return p.paste_key() }
-    if a.hypr.is_some() { shortcut_name(a.settings.paste_shortcut) } else { "" }
+    if a.binds_keys() { shortcut_name(a.settings.paste_shortcut) } else { "" }
 }
 
 priv fn App.hold_text(a: App) -> str {
@@ -1105,6 +1115,14 @@ priv fn App.on_tap(mut a: App, now: f64) needs { Platform } {
     if a.held { a.tapped = now }
     if a.resume_carried() { return }
     a.cancel()
+}
+
+/// Drops the recording that the hold key began when the key turns out to be part of an app's shortcut. The dictation before
+/// it goes on.
+priv fn App.drop_chord(mut a: App) needs { Platform } {
+    if !(a.phase is .Listening) || !a.held { return }
+    debug("the hold key was part of a shortcut")
+    if !a.resume_carried() { a.cancel() }
 }
 
 /// Resumes a carried background dictation or queued transcript when a follow-up tap or silent clip ends.
@@ -1583,7 +1601,7 @@ priv fn App.await_keys(mut a: App) needs { Platform } {
 
 /// Learns which window has focus before the first event names one.
 pub fn App.find_focus(mut a: App) needs { Platform } {
-    if a.hypr is .Some(dir) { a.active = active_window(dir) }
+    if a.way.on_x11() { a.active = "${a.way.x11[0].active_window()}" } else if a.hypr is .Some(dir) { a.active = active_window(dir) }
 }
 
 /// Stops the text when another window takes focus. A new title on the same window is not a move.
@@ -1808,6 +1826,7 @@ pub fn App.show_window(mut a: App) needs { Platform } {
     a.mics = list_audio_sources()
     if a.win_open {
         a.win_closing = .None
+        a.way.win_raise()
         if a.hypr is .Some(dir) { let _ = hypr_eval(dir, "hl.dispatch(hl.dsp.focus({ window = \"class:^murmur$$\" }))") }
         return
     }
@@ -1860,7 +1879,7 @@ priv fn App.scene(a: App) -> Scene needs { Platform } {
     let keys: Vec<str> = []
     let paste_keys: Vec<str> = []
     // Elsewhere the desktop decides about keys.
-    if a.hypr.is_some() && a.portal.is_none() {
+    if a.binds_keys() && a.portal.is_none() {
         for c in shortcut_choices() { keys.push(c.1.clone()) }
         for c in paste_choices() { paste_keys.push(c.1.clone()) }
     }
@@ -2000,7 +2019,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         .Shortcut | .PasteShortcut => {
             if a.portal.is_some() {
                 a.change_portal_keys()
-            } else if a.hypr.is_none() {
+            } else if !a.binds_keys() {
                 a.notice(if what is .Shortcut { BIND_TOGGLE } else { "Bind a key to murmur paste-last" })
             } else if menu != what {
                 a.win.menu = what
@@ -2368,6 +2387,7 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
         EV_TEXT => a.on_text(e[1]),
         EV_FRAME => if e[1] == SURF_WINDOW { a.win_ready = true } else { a.rec_ready = true },
         EV_REC_CONFIGURE => a.rec_ready = true,
+        EV_FOCUS => a.focus_moved("${bits(e[1])}"),
         EV_SCALE => {
             let s = e[2].to_f64() / 120.0
             if e[1] == SURF_WINDOW { a.win.scale = s } else { a.rec_scale = s }
@@ -2378,6 +2398,8 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
                 if e[2] == 1 { a.cancel() }
             } else if e[1] == 2 {
                 if e[2] == 1 { let _ = a.paste_last() }
+            } else if e[1] == 3 {
+                a.drop_chord()
             } else if e[2] == 1 {
                 // Pressing the key also ends a dictation that began with a click or a double tap.
                 if a.phase is .Listening && !a.held { a.accept() } else { let _ = a.listen(.Hold) }
@@ -2455,7 +2477,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     if a.fetch.is_some() { sooner = std.f64.min(sooner, 250.0) }
     if a.has_clipboard_writes() { sooner = std.f64.min(sooner, 100.0) }
     if a.loan_ends > 0.0 { sooner = std.f64.min(sooner, std.f64.max(1.0, a.loan_due() - now)) }
-    if a.way.next_repeat_ms(now) is .Some(ms) { sooner = std.f64.min(sooner, ms) }
+    if a.way.next_due_ms(now) is .Some(ms) { sooner = std.f64.min(sooner, ms) }
     if a.engine_loaded && a.phase is .Idle { sooner = std.f64.min(sooner, std.f64.max(1.0, a.rest_at - now)) }
     if sooner < 1.0e12 { wait = .Some(sooner) }
     wait
@@ -2479,7 +2501,7 @@ pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
             let text = a.last_text()
             if text.is_empty() { return "error: no recent dictation\n" }
             if !a.copy_text(text) {
-                if a.way.has_data_control() { return "error: clipboard unavailable\n" }
+                if a.way.has_data_control() || a.way.on_x11() { return "error: clipboard unavailable\n" }
                 return "error: this desktop lets only the app in use copy, so run murmur paste-last instead\n"
             }
         },

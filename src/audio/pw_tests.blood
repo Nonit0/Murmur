@@ -274,6 +274,11 @@ priv fn Bench.tell(mut b: Bench, id: u32, opcode: u32, n_fds: u64, move args: Ve
     }
 }
 
+/// Names the server's version, as the answer to hello does.
+priv fn Bench.meet(mut b: Bench, version: str) needs { BenchPlatform } {
+    b.tell(PW_CORE, ON_CORE_INFO, 0, [.Int(0), .Int(1), .Text("me"), .Text("here"), .Text(version.clone()), .Text("pipewire-0"), .Long(31), .Struct([.Int(0)])])
+}
+
 /// Gives link `mix` two buffers and an IO area. Links sit one after another in shared memory.
 priv fn Bench.link(mut b: Bench, mix: u64, async_io: bool) needs { BenchPlatform } {
     let args: Vec<Pod> = [.Int(0), .Int(0), .Int(mix.to_i32()), .Int(0), .Int(2)]
@@ -435,8 +440,11 @@ test "a session answers pings and port settings the way PipeWire expects" {
         let b = Bench.open()?
         assert (try b.s.greet("my-mic")).is_ok()
         let hello = b.sent()
-        assert hello.len() == 5
+        assert hello.len() == 2
         assert hello[0].id == PW_CORE && hello[0].opcode == CORE_HELLO && hello[0].args[0] is .Int(4)
+        b.meet("1.4.2")
+        hello.append_move(b.sent())
+        assert hello.len() == 5 && hello[2].args[2] is .Int(6)
         assert hello[2].args[0] is .Text(factory) && factory == "client-node"
         assert hello[2].args[3] is .Struct(props) && holds_pair(props, "target.object", "my-mic") && holds_pair(props, "node.async", "true")
         assert hello[3].args[2] is .Object { kind: OBJ_FORMAT, .. } && bytes_of(hello[3].args[2]) == unhex(LIBSPA_FORMAT)
@@ -473,7 +481,7 @@ test "the newest generation goes back once with the next message" {
     }
 }
 
-test "server errors, old servers, and bad memory end the session with a reason" {
+test "server errors, servers that wait for us, and bad memory end the session with a reason" {
     provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
         let b = Bench.open()?
         assert b.send(PW_CORE, ON_CORE_ERROR, 0, [.Int(2), .Int(0), .Int(-2), .Text("no target node available")]) is .Some(err) && err.why.contains("no target node available (-2)")
@@ -484,9 +492,60 @@ test "server errors, old servers, and bad memory end the session with a reason" 
             .Int(0), .Int(0), .Int(0), .Int(0), .Int(1),
             .Int(4), .Int(0), .Int(64), .Int(0), .Int(1), .Id(DATA_MEM_PTR), .Int(32), .Int(3), .Int(0), .Int(4096),
         ]) is .Some(bad) && bad.why.contains("outside their buffer")
-        b.mem.put(ACT_AT + ACT_SERVER_VERSION, 0)
-        assert b.send(PW_NODE, ON_NODE_COMMAND, 0, command(START)) is .Some(old) && old.why.contains("PipeWire 1.2")
+        b.mem.put(ACT_AT + ACT_FLAGS, 0)
+        assert b.send(PW_NODE, ON_NODE_COMMAND, 0, command(START)) is .Some(sync) && sync.why.contains("asynchronous")
         b.close()
+    }
+}
+
+test "the stream asks for the interface the server has" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        for (version, wanted) in [("1.0.5", 4i32), ("1.1.82", 4), ("0.3.65", 4), ("1.2.0", 6), ("1.6.1", 6), ("2.0", 6), ("odd", 6)] {
+            let b = Bench.open()?
+            assert (try b.s.greet("")).is_ok()
+            b.meet(version)
+            b.meet(version)
+            let asked: Vec<PwMessage> = []
+            for m in b.sent() { if m.opcode == CORE_CREATE_OBJECT && m.id == PW_CORE { asked.push(m.clone()) } }
+            assert asked.len() == 1 && asked[0].args[2] is .Int(got) && got == wanted
+            b.close()
+        }
+    }
+}
+
+test "PipeWire 1.0 hears the end of every cycle, even a paused one" {
+    provide { std.sys.Host, ClipOs, WayOs, std.Unsafe } {
+        let b = Bench.open()?
+        b.mem.put(ACT_AT + ACT_SERVER_VERSION, 0)
+        b.mem.put(ACT_AT + ACT_FLAGS, 0)
+        b.mem.put(ACT_AT + ACT_CLIENT_VERSION, 0)
+        b.mem.put(ACT_AT + ACT_ACTIVE_DRIVER, 0)
+        let (start, done) = (PipeFds { r: -1, w: -1 }, PipeFds { r: -1, w: -1 })
+        let _ = ClipOs.pipe2(mut start, 0x80800) ?? -1
+        let _ = ClipOs.pipe2(mut done, 0x80800) ?? -1
+        let _ = ClipOs.close_fd(std.mem.replace(mut b.wake, start.w))
+        b.s.rx_fds.push(start.r)
+        b.s.rx_fds.push(done.w)
+        b.tell(PW_NODE, ON_NODE_TRANSPORT, 2, [.Fd(0), .Fd(1), .Int(4), .Int(ACT_AT.to_i32()), .Int(2312)])
+        b.link(0, false)
+        let count: [u8; 8] = [0u8; 8]
+        assert b.turn(1).is_empty()
+        assert (try ClipOs.read_fd(done.r, mut count)) is .Ok(8) && count[0] == 1u8
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(START))
+        // Its activation record is shorter, so the fields of later versions stay untouched.
+        assert b.mem.get(ACT_AT + ACT_CLIENT_VERSION) == 0 && b.mem.get(ACT_AT + ACT_ACTIVE_DRIVER) == 0
+        for i in 0..3 {
+            b.fill(0, i % 2, 0, 0.25f32, 64, 0, 0)
+            assert b.turn(2 + i.to_u32()) == Vec.filled<f32>(64, 0.25f32)
+            assert (try ClipOs.read_fd(done.r, mut count)) is .Ok(8)
+            assert (try ClipOs.read_fd(done.r, mut count)).is_err()
+        }
+        b.tell(PW_NODE, ON_NODE_COMMAND, 0, command(COMMAND_PAUSE))
+        b.fill(0, 0, 0, 0.25f32, 64, 0, 0)
+        assert b.turn(9).is_empty()
+        assert (try ClipOs.read_fd(done.r, mut count)) is .Ok(8)
+        b.close()
+        let _ = ClipOs.close_fd(done.r)
     }
 }
 

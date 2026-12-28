@@ -184,11 +184,13 @@ pub enum TypeCut {
 pub fn Typist.cut(t: Typist) -> TypeCut {
     if t.job == .Paste { return .UnsentPaste }
     if t.job == .Spent || t.at >= t.text.len() { return .Finished }
+    .Unsent { text: chars_text(t.text[t.at..]) }
+}
+
+pub fn chars_text(chars: [u32]) -> str {
     let out = ""
-    for cp in t.text[t.at..] {
-        if std.text.Char.check(cp) is .Some(c) { std.text.push_char(mut out, c) }
-    }
-    .Unsent { text: move out }
+    for cp in chars { if std.text.Char.check(cp) is .Some(c) { std.text.push_char(mut out, c) } }
+    out
 }
 
 pub fn Typist.step(mut t: Typist) -> TypeStep {

@@ -6,7 +6,7 @@
 [![Blood 0.0.24](https://img.shields.io/badge/Blood-0.0.24-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
 [![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
 
-Murmur is background dictation for Linux Wayland desktops, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
+Murmur is background dictation for Linux desktops on Wayland or X11, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
 
 https://github.com/user-attachments/assets/67ac46af-6a3c-4098-8208-2efe9f5362f8
 
@@ -18,8 +18,8 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 
 ## Requirements
 
-- Linux with Wayland and PipeWire 1.2 or later
-- One of the desktops below
+- Linux with PipeWire 1.0 or later
+- One of the desktops below, on Wayland or X11
 - An NVIDIA driver and a GPU with compute capability 7.5 or newer for the fastest results. Murmur runs on the CPU without them.
 
 | Desktop | Dictation key | How the text gets into the app |
@@ -28,6 +28,7 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 | KDE Plasma 6.3 or newer | Hold F9 | Typed from Plasma 6.7 on, pasted before |
 | GNOME 48 or newer | Hold F9 | Typed through IBus |
 | Sway and Wayfire | Hold the key you bind | Typed |
+| Cinnamon and other X11 desktops | Hold Right Ctrl | Typed |
 | Niri, COSMIC, and labwc | Press the key you bind to start and again to finish | Typed |
 
 KDE and GNOME ask you to allow the keys when Murmur starts for the first time. [Desktops](docs/desktops.md) shows how to bind the keys on the others, and what is different on each desktop.
@@ -68,12 +69,14 @@ Download the archive from the [latest release](https://github.com/mattmartinez/M
 
 KDE and GNOME give the keys only to an app with a desktop file, so do not skip it there. On Sway, Wayfire, and labwc, leave out the last command and start Murmur from [their own config](docs/desktops.md).
 
+On Cinnamon and other X11 desktops, add the full path to your copy under **Startup Applications**. Murmur uses X11 when `DISPLAY` is set and the session is not a Wayland one.
+
 ## Use
 
-1. Hold the dictation key and speak. It is Right Ctrl on Hyprland, and F9 on KDE and GNOME.
+1. Hold the dictation key and speak. It is Right Ctrl on Hyprland and X11, and F9 on KDE and GNOME.
 2. Release the key. Murmur types the text into the focused app.
    To talk without holding the key, tap it twice quickly, speak, and press it once to finish.
-3. To cancel, press Escape on Hyprland and GNOME. Elsewhere, click the X on the recorder.
+3. To cancel, press Escape on Hyprland, X11, and GNOME. Elsewhere, click the X on the recorder.
 4. Press Super+Alt+V to type your last dictation again.
 
 The first run downloads a speech model. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
@@ -94,7 +97,7 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off.
 
-If you switch windows on Hyprland after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation. On GNOME, copy it from History.
+If you switch windows on Hyprland or X11 after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation. On GNOME, copy it from History.
 
 If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
 
@@ -130,13 +133,18 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 ## Limits
 
 - The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is. GNOME allows no recorder, so Murmur writes a line at the text cursor there.
+- On X11, Murmur lends unused keys to characters your layout has no key for, such as "á" or "€", and clears them five seconds later. An app that reads the keyboard layout only at startup can miss those characters. Turn off **Preserve clipboard** to paste there instead.
+- On X11, Qt 5 apps can show wrong letters when a text needs more characters than there are unused keys, such as Russian on a US layout. Turn off **Preserve clipboard** to paste there instead.
+- On Cinnamon, Right Super also opens the menu, and the text lands in its search box. Choose another key under **Hold to speak**.
+- On X11, text on the clipboard goes away when Murmur quits, and the scale follows `Xft.dpi` when Murmur starts.
 - The text fields in the Murmur window do not support input methods.
 - Model downloads use IPv4 only and ignore `HTTPS_PROXY`.
-- I use Murmur on Hyprland 0.57. The other desktops are tested in virtual machines, with the versions listed in [Desktops](docs/desktops.md).
+- I use Murmur on Hyprland 0.57. The other Wayland desktops are tested in virtual machines, with the versions listed in [Desktops](docs/desktops.md).
+- X11 is tested on private servers with Metacity and Muffin, and with PipeWire 1.0.5. On a real Cinnamon desktop, only the start, the tray, and the recorder have been checked.
 
 ## Build from source
 
-Murmur is pure Blood, from the PipeWire and Wayland clients to speech recognition. On NVIDIA GPUs it generates its own kernels and loads them through the driver, so you do not need the CUDA toolkit.
+Murmur is pure Blood, from the PipeWire, Wayland, and X11 clients to speech recognition. On NVIDIA GPUs it generates its own kernels and loads them through the driver, so you do not need the CUDA toolkit.
 
 Install [Blood](https://github.com/anomalyco/blood) 0.0.24 and Clang 19 or newer.
 

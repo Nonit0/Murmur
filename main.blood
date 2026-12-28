@@ -381,7 +381,7 @@ priv fn background(move paths: Paths, show: bool) -> u8 needs { Platform } {
 }
 
 priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher, control: std.os.Fd, show: bool) -> u8 needs { Platform } {
-    let .Some(way) = Wayland.open() else { return 1u8 }
+    let .Some(way) = Desk.open() else { return 1u8 }
     let verbose = std.sys.Env.var("MURMUR_DEBUG").is_some()
     let probe_memory = !(std.sys.Fs.exists(paths.settings()) ?? true)
     let speech_res = try Speech.start(SpeechOptions { verbose, probe_memory })
