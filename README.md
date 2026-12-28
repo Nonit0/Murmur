@@ -54,6 +54,20 @@ Both start Murmur now and at every login. On Omarchy, **Right Alt** also works a
 
 To remove Murmur from Omarchy and keep your models, settings, and history, run `omarchy-remove-dictation-murmur`.
 
+## Install on Ubuntu or Debian
+
+You need Ubuntu 24.04, Debian 13, or a newer version.
+
+	wget -O murmur.deb https://github.com/mattmartinez/Murmur/releases/latest/download/murmur-dictation_amd64.deb
+	sudo apt install ./murmur.deb
+
+Open Murmur from your app list. From then on it starts at every login. The table of [Ubuntu flavors](docs/desktops.md#ubuntu-flavors) shows the dictation key on each of them.
+
+To update, run the same two commands and log in again. If you installed Murmur from the archive before, remove that copy first.
+
+	systemctl --user disable --now murmur.service
+	rm ~/.local/bin/murmur ~/.local/share/systemd/user/murmur.service ~/.local/share/applications/io.github.mattmartinez.Murmur.desktop
+
 ## Install on other distributions
 
 Download the archive from the [latest release](https://github.com/mattmartinez/Murmur/releases/latest) and install it for your user. It links only `libc.so.6` and needs glibc 2.36 or newer.
@@ -151,7 +165,7 @@ Install [Blood](https://github.com/anomalyco/blood) 0.0.24 and Clang 19 or newer
 	blood test
 	blood build --release -o ./murmur
 
-Run `tools/package-arch.sh` to build the release archive and the Arch package.
+Run `tools/package-arch.sh` to build the release archive and the Arch package, and then `tools/package-deb.sh` to build the Debian package.
 
 ## Contributing
 
