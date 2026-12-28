@@ -57,6 +57,23 @@ priv fn encode_shortcuts_changed_body(session: str, items: [(str, str)]) -> Vec<
     w.finish()
 }
 
+test "the key is read from GNOME's text in any language" {
+    // How GNOME 50 translates "Press %s", from the languages that put the key in different places.
+    for text in ["Press %s", "Drücken Sie %s", "按 %s", "اضغط %s", "Натиснете „%s“", "Nyomja meg a(z) %s billentyűkombinációt",
+        "%s を押す", "%s 키를 누르십시오", "%s басыңыз", "%s लाई दबाउनु होस्", "%s ਨੂੰ ਦਬਾਓ", "%s بېسىلىدۇ"] {
+        for key in [("<Alt><Super>v", "Alt+Super+V"), ("<Control>space", "Ctrl+space"), ("<Shift><Primary>F12", "Shift+Ctrl+F12"),
+            ("F9", "F9"), ("Scroll_Lock", "Scroll_Lock"), ("XF86Tools", "XF86Tools")] {
+            assert trigger_key(text.replace("%s", key.0)) == key.1
+        }
+    }
+    assert trigger_key("Press Pause") == "Pause"
+    assert trigger_key("Press <Alt><Super>v or F9") == "Alt+Super+V"
+    // KDE names just the key, and nothing has to be read out of that.
+    for key in ["Meta+Alt+V", "Meta+F9", "F9", "Strg+Ö", "Launch (5)", "Media Pause", "ボリューム大", ""] { assert trigger_key(key) == key }
+    // Text that only looks like a key stays as it is.
+    for text in ["<", "<é", "<>", "<Alt>", "<Alt>é", "<Alt", "Press "] { assert trigger_key(text) == (if text == "Press " { "" } else { text }) }
+}
+
 test "portal path helpers and wire codecs match the XDG GlobalShortcuts specification" {
     assert portal_sender_token(":1.142") == "1_142"
     assert portal_request_path(":1.142", "tok") == "/org/freedesktop/portal/desktop/request/1_142/tok"
@@ -64,11 +81,6 @@ test "portal path helpers and wire codecs match the XDG GlobalShortcuts specific
     assert portal_trigger("Pause") == "Pause"
     // Neither GNOME nor KDE can hold one of these.
     for key in ["Control_R", "Alt_R", "Super_R"] { assert portal_trigger(key) == "F9" }
-
-    assert trigger_key("Press F9") == "F9"
-    assert trigger_key("Press <Alt><Super>v") == "Alt+Super+V"
-    assert trigger_key("Press <Control>space") == "Ctrl+space"
-    assert trigger_key("Meta+Alt+V") == "Meta+Alt+V"
 
     let bind = encode_bind_shortcuts("/org/freedesktop/portal/desktop/session/1_7/s", ShortcutKeys { dictate: "F9", paste: "SUPER + ALT + V" }, "h1")
     let r = std.bytes.Reader.new(bind)
@@ -245,12 +257,13 @@ test "keys that GNOME 48 has told stay after it calls the request failed" {
         let ok = false
         if move opened is .Some(p) {
             ok = true
-            let keys: Vec<(str, str)> = [("dictate", "Press F9"), ("paste-last", "Press <Alt><Super>v")]
+            let keys: Vec<(str, str)> = [("dictate", "F9 を押す"), ("paste-last", "<Alt><Super>v を押す")]
             f.signal(PORTAL_PATH, PORTAL_GS_IFACE, "ShortcutsChanged", encode_shortcuts_changed_body(FAKE_SESSION, keys))
             f.respond(8, "bind", encode_shortcuts_resp(2, keys))
             assert p.pump() == [PortalEvent.TriggerChanged]
             assert p.is_known()
             assert p.hold_key() == "F9"
+            assert p.paste_key() == "Alt+Super+V"
             p.close()
         }
         let FakePortal { peer, .. } = move f

@@ -13,7 +13,8 @@ pub struct Art {
 }
 
 pub fn Art.load() -> Art fails { image.Error } {
-    let img = image.decode(font_asset(ASSET_SPLATTER), image.Caps.default())?
+    // `image.decode` would bring the decoders of every other format into the program.
+    let img = image.png_decode(font_asset(ASSET_SPLATTER), image.Caps.default(), .Libpng)?
     Art {
         splatter: Canvas.from_rgba(img.w.to_i64(), img.h.to_i64(), img.pixels),
         ink: Canvas.new(0, 0),

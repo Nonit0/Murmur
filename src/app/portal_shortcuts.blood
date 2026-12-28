@@ -152,14 +152,49 @@ pub fn decode_portal_activation(body: [u8], session: str) -> Option<str> {
     if sess == session && (id == PORTAL_DICTATE || id == PORTAL_PASTE) { .Some(move id) } else { .None }
 }
 
-/// The key in a desktop's description of a trigger. GNOME writes "Press F9" and "Press <Alt><Super>v".
+/// Where the name of a key that starts at `from` ends.
+priv fn key_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (std.text.is_ascii_alnum(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+    i
+}
+
+/// The first name like F9 or Scroll_Lock. A digit or an underscore tells it from the words around it.
+priv fn plain_key(s: str) -> Option<str> {
+    let at: u64 = 0
+    while at < s.len() {
+        let end = key_end(s, at)
+        for i in at..end {
+            if std.text.is_ascii_upper(s.byte(at)) && (s.byte(i) == '_' || std.text.is_ascii_digit(s.byte(i))) { return .Some(s[at..end].clone()) }
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// The key in a desktop's description of a trigger. KDE names just the key, such as "Meta+Alt+V". GNOME puts the key in a
+/// sentence in the user's language, such as "Press F9" or "<Alt><Super>v を押す". Of two keys, the first one counts.
 pub fn trigger_key(desc: str) -> str {
+    if desc.contains("+") { return desc.clone() }
+    let keys = ""
+    let at = desc.find_from("<", 0) ?? desc.len()
+    while at < desc.len() && desc.byte(at) == '<' {
+        let end = key_end(desc, at + 1)
+        if end == desc.len() || desc.byte(end) != '>' { return desc.clone() }
+        let name = desc[at + 1..end]
+        keys.push(if name == "Control" || name == "Primary" { "Ctrl" } else { name })
+        keys.push("+")
+        at = end + 1
+    }
+    if !keys.is_empty() {
+        let end = key_end(desc, at)
+        if end == at { return desc.clone() }
+        keys.push(if end == at + 1 { desc[at..end].upper() } else { desc[at..end].clone() })
+        return keys
+    }
+    if plain_key(desc) is .Some(key) { return key }
     let head = "Press "
-    let key = if desc.starts_with(head) { desc[head.len()..].clone() } else { desc.clone() }
-    if !key.starts_with("<") { return key }
-    let plain = key.replace("<", "").replace(">", "+").replace("Control", "Ctrl").replace("Primary", "Ctrl")
-    let end = plain.len() - 1
-    if plain[..end].ends_with("+") { "${plain[..end]}${plain[end..].upper()}" } else { plain }
+    if desc.starts_with(head) { desc[head.len()..].clone() } else { desc.clone() }
 }
 
 /// Live `org.freedesktop.portal.GlobalShortcuts` session over D-Bus.
