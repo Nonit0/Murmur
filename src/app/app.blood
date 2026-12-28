@@ -432,6 +432,7 @@ pub fn App.paste_text(mut a: App) -> str needs { Platform } {
 }
 
 pub fn App.start_tray(mut a: App, argb: [u32], size: i32) -> bool needs { Platform } {
+    a.way.set_icon(argb, size)
     let started = Tray.start(argb, size)
     if move started is .Some(t) {
         a.set_still(t.reduced_motion())

@@ -62,6 +62,7 @@ priv const X_BAD_ACCESS: u32 = 10
 
 priv const X_ATOM_PRIMARY: u32 = 1
 priv const X_ATOM: u32 = 4
+priv const X_ATOM_CARDINAL: u32 = 6
 priv const X_ATOM_INTEGER: u32 = 19
 priv const X_ATOM_RESOURCES: u32 = 23
 priv const X_ATOM_STRING: u32 = 31
@@ -192,6 +193,8 @@ pub linear struct X11 {
     cursor: i32
     blended: bool
     scale: f64
+    /// The width and height of the window's icon, and then its colors.
+    icon: Vec<u32>
     panes: [XPane; 2]
     focused: bool
     press_at: (i32, i32)
@@ -286,6 +289,7 @@ pub fn X11.over(move sock: std.os.Fd, cookie: [u8]) -> X11 needs { std.sys.Clock
         cursor: CUR_DEFAULT,
         blended: false,
         scale: 1.0,
+        icon: [],
         panes: [XPane {}, XPane {}],
         focused: false,
         press_at: (0, 0),
@@ -373,7 +377,8 @@ pub fn X11.atom_names() -> Vec<str> {
     [
         "UTF8_STRING", "CLIPBOARD", "TARGETS", "TIMESTAMP", "TEXT", "INCR", "text/plain", "text/plain;charset=utf-8",
         "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "_NET_WM_PING", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NOTIFICATION",
-        "_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_MOVERESIZE", "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_WM_CM_S0", "_MOTIF_WM_HINTS", "MURMUR",
+        "_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_MOVERESIZE", "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_WM_CM_S0", "_NET_WM_ICON", "_MOTIF_WM_HINTS",
+        "MURMUR",
     ]
 }
 
@@ -746,6 +751,16 @@ pub fn X11.pixels(x: X11, v: i32) -> i32 { std.f64.round(v.to_f64() * x.scale).t
 
 priv fn X11.tell_scale(mut x: X11, surface: i32) { x.emit(EV_SCALE, surface, std.f64.round(x.scale * 120.0).to_i64().to_i32(), 0, 0) }
 
+/// Gives the window an icon of `size` by `size` pixels, for the panels that take none from the desktop file.
+pub fn X11.set_icon(mut x: X11, argb: [u8], size: i32) {
+    x.icon = [bits(size), bits(size)]
+    for i in 0..argb.len() / 4 {
+        let color: u32 = 0
+        for b in argb[i * 4..i * 4 + 4] { color = (color << 8) | b.to_u32() }
+        x.icon.push(color)
+    }
+}
+
 pub fn X11.win_open(mut x: X11, width: i32, height: i32) -> bool needs { X11Os } {
     if x.closed { return false }
     if x.panes[0].id != 0 { return true }
@@ -763,6 +778,7 @@ pub fn X11.win_open(mut x: X11, width: i32, height: i32) -> bool needs { X11Os }
     sizes[5] = bits(x.pixels(signed(MIN_WINDOW_W)))
     sizes[6] = bits(x.pixels(signed(MIN_WINDOW_H)))
     x.set_property(id, X_ATOM_SIZE_HINTS_PROPERTY, X_ATOM_SIZE_HINTS, sizes)
+    x.set_property(id, x.atom("_NET_WM_ICON"), X_ATOM_CARDINAL, x.icon)
     x.focused = false
     x.send(XReq.of(X_MAP_WINDOW, 0u8, [id]))
     x.win_raise()

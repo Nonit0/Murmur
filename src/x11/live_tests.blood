@@ -57,7 +57,10 @@ priv fn X11.pixel(mut x: X11, px: i32, py: i32) -> u32 needs { X11Live } {
 priv fn x_app() -> Option<X11> needs { X11Live } {
     let opened = private_x11()
     let .Some(app) = move opened else { return .None }
+    app.set_icon([0xffu8, 0xfa, 0x23, 0x41], 1)
     assert app.win_open(400, 460)
+    let icon = app.property(app.panes[0].id, app.atom("_NET_WM_ICON"), false).1
+    assert icon.len() == 12 && x_u32(icon, 0) == 1 && x_u32(icon, 4) == 1 && x_u32(icon, 8) == 0xfffa2341
     app.sync()
     app.send(XReq.of(X_SET_FOCUS, 1u8, [app.panes[0].id, 0]))
     app.sync()
