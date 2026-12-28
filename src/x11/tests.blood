@@ -248,6 +248,18 @@ priv fn XBench.answer_state(b: XBench, held: u32, stuck: u32, focus: u32) needs 
     b.tell([X_REPLY | ((b.x.seq + 2) << 16), 0, held | stuck | (held << 8) | (stuck << 16), 0, 0, 0, 0, 0])
 }
 
+/// Answers that the active window takes pings, and that `fcitx` owns the selection of Fcitx.
+priv fn XBench.answer_reader(b: XBench, fcitx: u32) needs { X11Test } {
+    b.answer([fcitx])
+    b.tell([X_REPLY | (32u32 << 8) | ((b.x.seq + 2) << 16), 2, X_ATOM, 0, 2, 0, 0, 0, b.x.atom("WM_DELETE_WINDOW"), b.x.atom("_NET_WM_PING")])
+}
+
+/// The app has read everything up to ping `n`.
+priv fn XBench.pong(mut b: XBench, n: u32) needs { X11Test } {
+    b.tell([X_EV_CLIENT | 0x80 | (32u32 << 8), TEST_ROOT, b.x.atom("WM_PROTOCOLS"), b.x.atom("_NET_WM_PING"), n, 0x700, 0, 0])
+    let _ = b.x.pump(now_ms())
+}
+
 /// The opcodes and contents of what the client has written.
 priv fn XBench.sent(b: XBench) -> Vec<Vec<u8>> needs { X11Test } {
     let rx = std.bytes.Bytes.new()
@@ -463,6 +475,58 @@ test "typing waits for held modifiers and lends keys once" {
         let _ = b.x.pump(now_ms() + X_LEND_MS + 100.0)
         let back = b.sent()
         assert back.len() == 1 && back[0][0] == X_CHANGE_KEYS && x_u32(back[0], 8) == 0
+        b.close()
+    }
+}
+
+test "with Fcitx every key waits until the app has read the one before" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.active = 0x700
+        b.answer_reader(0x300)
+        assert b.x.type_start(x_chars("vqqv"))
+        let _ = b.sent()
+        b.answer_step(0, 0x700)
+        assert b.x.type_step_at(1000.0)
+        let first = b.sent()
+        let ping = first[first.len() - 1]
+        assert ping[0] == X_SEND_EVENT && x_u32(ping, 4) == 0x700 && x_u32(ping, 24) == b.x.atom("_NET_WM_PING") && x_u32(ping, 28) == 1
+        // The app is busy. The window manager's own ping changes nothing.
+        b.pong(77)
+        assert b.x.type_step_at(1010.0) && b.sent().is_empty() && b.x.next_due_ms(now_ms()).is_none()
+        b.pong(1)
+        assert b.x.next_due_ms(now_ms()) == .Some(0.0)
+        b.answer_step(0, 0x700)
+        assert b.x.type_step_at(1010.0) && b.faked() == [(24, true), (24, false)]
+        // The same key again needs a new moment as well.
+        b.pong(2)
+        b.answer_step(0, 0x700)
+        assert b.x.type_step_at(1010.0) && b.faked().is_empty()
+        b.answer_step(0, 0x700)
+        assert b.x.type_step_at(1012.0) && b.faked() == [(24, true), (24, false)]
+        // An app that hangs does not keep the rest.
+        assert b.x.type_step_at(31000.0) && b.sent().is_empty()
+        for (n, focus) in [(2u32, 0x700u32), (3u32, 0u32)] { b.tell([X_REPLY | ((b.x.seq + n) << 16), 0, focus, 0, 0, 0, 0, 0]) }
+        assert b.x.type_step_at(31012.0) && b.faked() == [(55, true), (55, false)]
+        assert !b.x.type_step_at(31100.0)
+        b.close()
+    }
+}
+
+test "a text with lent keys ends once the app has read it" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.active = 0x700
+        b.answer_reader(0)
+        assert b.x.type_start(x_chars("é"))
+        let _ = b.sent()
+        for now in [1000.0f64, 1040.0] {
+            b.answer_step(0, 0x700)
+            assert b.x.type_step_at(now)
+        }
+        assert b.x.lent.len() == 1 && b.x.type_step_at(9000.0)
+        b.pong(1)
+        assert !b.x.type_step_at(9000.0) && !b.x.is_typing()
         b.close()
     }
 }

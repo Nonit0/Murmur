@@ -128,6 +128,24 @@ priv fn second_text_story() needs { X11Live } {
     p.close()
 }
 
+/// An app that answers pings sets the pace. Lent keys go around as soon as it has read them, and with Fcitx every key waits.
+priv fn paced_story() needs { X11Live } {
+    let opened = XPair.open()
+    let .Some(p) = move opened else { return }
+    p.x.active = p.app.panes[0].id
+    for fcitx in [false, true] {
+        if fcitx { assert p.app.own_selection(p.app.atom("@server=fcitx")) }
+        for text in ["Hello, all! ¿Qué?", far_letters(0x3041, 80)] {
+            let began = now_ms()
+            assert p.x.type_start(x_chars(text))
+            assert (if p.x.typist is .Some(t) { t.careful } else { !fcitx }) == fcitx
+            assert p.typed() == text
+            assert now_ms() - began < X_PONG_MS
+        }
+    }
+    p.close()
+}
+
 /// Any text reaches the focused app, and lent keys go back.
 priv fn text_story() needs { X11Live } {
     let opened = XPair.open()
@@ -305,6 +323,7 @@ test "live x11: a private server runs the whole client" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         text_story()
         second_text_story()
+        paced_story()
         keys_story()
         modifier_story()
         copy_story()
