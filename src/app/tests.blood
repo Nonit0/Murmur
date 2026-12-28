@@ -33,6 +33,47 @@ test "dictionary replaces whole words in any case" {
     assert replace_words("cube controller", words) == "cube controller"
 }
 
+test "the dictionary ignores case in every alphabet" {
+    let words: Vec<Word> = [
+        Word { hear: "über nacht", write: "Übernacht" },
+        Word { hear: "ПРИВЕТ", write: "Hello" },
+        Word { hear: "λόγος", write: "Logos" },
+        Word { hear: "istanbul", write: "IST" },
+    ]
+    assert replace_words("Über Nacht, ÜBER NACHT, über-nacht.", words) == "Übernacht, Übernacht, Übernacht."
+    assert replace_words("Привет, привет.", words) == "Hello, Hello."
+    assert replace_words("ΛΌΓΟΣ und Λόγος", words) == "Logos und Logos"
+    assert replace_words("İstanbul", words) == "IST"
+}
+
+test "a dictionary word may touch any mark" {
+    let words: Vec<Word> = [Word { hear: "hyper land", write: "Hyprland" }]
+    for text in ["“%s”", "‘%s’", "„%s“", "«%s»", "¿%s?", "%s—ja", "ja—%s", "%s…", "%s’s", "%s's", "(%s)", "%s。", "「%s」", "%s™"] {
+        assert replace_words(text.replace("%s", "Hyper land"), words) == text.replace("%s", "Hyprland")
+    }
+}
+
+test "a dictionary word is found in text without spaces" {
+    let words: Vec<Word> = [
+        Word { hear: "hyper land", write: "Hyprland" },
+        Word { hear: "ムルムル", write: "Murmur" },
+        Word { hear: "低语", write: "Murmur" },
+        Word { hear: "มูร์มูร์", write: "Murmur" },
+    ]
+    assert replace_words("私はムルムルを使います。", words) == "私はMurmurを使います。"
+    assert replace_words("我用低语输入文字。", words) == "我用Murmur输入文字。"
+    assert replace_words("ฉันใช้มูร์มูร์ทุกวัน", words) == "ฉันใช้Murmurทุกวัน"
+    assert replace_words("私はHyper landを使います。", words) == "私はHyprlandを使います。"
+    assert replace_words("저는 hyper land를 씁니다.", words) == "저는 Hyprland를 씁니다."
+}
+
+test "a dictionary word is never a part of another word" {
+    for case in [("caf", "café"), ("cafe", "cafe\u{301}"), ("привет", "Приветствие"), ("アイ", "アイスとアイドル"), ("アイ", "ライアイ"), ("사과", "사과나무"),
+        ("हिन", "हिन्दी"), ("दी", "हिन्दी"), ("ที", "ที่"), ("pod", "pod2 pod_a épod"), ("کتاب", "کتابخانه")] {
+        assert replace_words(case.1, [Word { hear: case.0.clone(), write: "X" }]) == case.1
+    }
+}
+
 test "finished text is one line" {
     let words: Vec<Word> = [Word { hear: "blood line", write: "Bloodline" }]
     assert finish_text(" um open the\nblood line demo \n", true, "en", words) == "Open the Bloodline demo"
@@ -65,6 +106,8 @@ test "a correction teaches the phrases it changed" {
     assert learned("push it to github", "push it to GitHub") == "github>GitHub;"
     assert learned("I like Hyperland's bar", "I like Hyprland's bar") == "Hyperland>Hyprland;"
     assert learned("café owe lay", "café olé") == "owe lay>olé;"
+    assert learned("Ich mag „Hyperland“ sehr", "Ich mag „Hyprland“ sehr") == "Hyperland>Hyprland;"
+    assert learned("J'aime «Hyperland»", "J'aime «Hyprland»") == "Hyperland>Hyprland;"
     // The same mistake twice is one phrase.
     assert learned("jason in, jason out", "JSON in, JSON out") == "jason>JSON;"
 }
@@ -73,6 +116,7 @@ test "a correction that is not a spelling teaches nothing" {
     assert learned("same words", "same words") == ""
     assert learned("wait, the pods are fine", "Wait. The pods are fine!") == ""
     assert learned("Run It", "Run it") == ""
+    assert learned("Komm. über uns", "Komm. Über uns") == ""
     assert learned("go to far", "go too far") == ""
     assert learned("the pods", "the new pods") == ""
     assert learned("the the pods", "the pods") == ""
@@ -90,6 +134,9 @@ test "a learned phrase fixes the next dictation" {
     teach(mut words, Word { hear: "Hyper  Land", write: "Hyperland" })
     assert words.len() == 2
     assert words[0].write == "Hyperland"
+    teach(mut words, Word { hear: "über Nacht", write: "Übernacht" })
+    teach(mut words, Word { hear: "Über nacht", write: "über Nacht" })
+    assert words.len() == 3
 }
 
 test "every language in Settings is one that Whisper knows" {
