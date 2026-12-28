@@ -479,6 +479,41 @@ test "typing waits for held modifiers and lends keys once" {
     }
 }
 
+test "a lent key goes around again unless the text needs its character soon" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        for elsewhere in [false, true] {
+            let b = XBench.open()?
+            // Only two keys are free.
+            let taken: Vec<(u32, u32, u32, u32)> = []
+            for code in 8u32..200u32 { if !small_keys().any(|k| k.0 == code) { taken.push((code, 0, 0xf8, 0xd8)) } }
+            b.x.keys = XKeys.read(keymap_with(taken))
+            assert b.x.type_start(x_chars("áéíáé"))
+            for now in [1000.0f64, 1040.0, 1042.0] {
+                b.answer_step(0, 0x500)
+                assert b.x.type_step_at(now)
+            }
+            assert b.faked() == [(201, true), (201, false), (200, true), (200, false)]
+            assert b.x.type_step_at(1043.0) && b.sent().is_empty()
+            if elsewhere {
+                // Another layout has the third character, so no key changes.
+                taken.push((199, 0, 0xed, 0xcd))
+                b.x.keys = XKeys.read(keymap_with(taken))
+                b.answer_step(MOD_LOCK, 0x500)
+                assert b.x.type_step_at(2000.0) && b.x.lent == [(201, 0xe1), (200, 0xe9)]
+                assert b.faked().filter(|k| k.1 && k.0 != 50) == [(199, true), (201, true), (200, true)]
+            } else {
+                b.answer_step(0, 0x500)
+                assert b.x.type_step_at(2000.0) && b.x.lent == [(201, 0xe1), (200, 0xed)]
+                let change = b.sent()[2]
+                assert change[0] == X_CHANGE_KEYS && change[1] == 1u8 && x_u8(change, 4) == 200 && x_u32(change, 8) == 0xed
+                b.answer_step(0, 0x500)
+                assert b.x.type_step_at(2040.0) && b.faked() == [(200, true), (200, false), (201, true), (201, false)]
+            }
+            b.close()
+        }
+    }
+}
+
 test "with Fcitx every key waits until the app has read the one before" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         let b = XBench.open()?

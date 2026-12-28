@@ -421,39 +421,38 @@ priv fn X11.stroke_of(x: X11, t: XTypist, c: u32) -> Option<XStroke> {
 priv fn X11.cover(mut x: X11, mut t: XTypist, now: f64) -> bool {
     let free: Vec<u32> = []
     if x.keys is .Some(k) { free = k.spares() }
-    for (code, _) in x.lent { free.retain(|f| f != code) }
-    let fresh: Vec<(u32, u32)> = []
-    let used: u64 = 0
+    // Once the apps have read them all, lent keys go around again. Those the text needs soon stay, because every change of
+    // the keymap costs all apps time.
+    let again = std.mem.replace(mut t.drained, false)
+    let old: Vec<(u32, u32)> = if again { std.mem.take(mut x.lent) } else { [] }
+    let fresh: Vec<u32> = []
     while t.until < t.text.len() {
         let c = t.text[t.until]
         let low = lent_char(c)
-        if !is_printable(c) || x.stroke_of(t, c).is_some() || fresh.any(|f| f.1 == low) {
-            t.until += 1
-            continue
+        if is_printable(c) && x.stroke_of(t, c).is_none() && !fresh.contains(low) {
+            if x.lent.len() + fresh.len() >= free.len() { break }
+            let has = old.filter(|l| l.1 == low)
+            if has.is_empty() { fresh.push(low) } else { x.lent.push(has[0]) }
         }
-        if used == free.len() { break }
-        fresh.push((free[used], low))
-        used += 1
         t.until += 1
     }
-    if !fresh.is_empty() {
-        x.lend(fresh)
-        for f in fresh { x.lent.push(f) }
+    for l in x.lent { free.retain(|f| f != l.0) }
+    let given: Vec<(u32, u32)> = []
+    for low in fresh { given.push((free[given.len()], low)) }
+    for l in old { if !x.lent.contains(l) && !given.any(|g| g.0 == l.0) { x.lent.push(l) } }
+    for g in given { x.lent.push(g) }
+    if !given.is_empty() {
+        x.lend(given)
         t.ready = now + X_KEYMAP_MS
         return false
     }
     if t.until > t.at { return true }
-    if x.lent.is_empty() {
+    if again || x.lent.is_empty() {
         // No key is free at all, so this character is left out.
         t.until += 1
         return true
     }
-    // The keys lent so far go around again, once every app has read them.
-    t.drained = !t.drained
-    if !t.drained {
-        x.unlend()
-        return false
-    }
+    t.drained = true
     if !x.ping(mut t, now) { t.ready = now + X_RELEND_MS + t.unread.to_f64() * X_READ_MS }
     t.unread = 0
     false
@@ -499,15 +498,11 @@ priv fn X11.lend(mut x: X11, keys: [(u32, u32)]) {
     }
 }
 
-priv fn X11.unlend(mut x: X11) {
+/// Clears the lent keys.
+pub fn X11.return_keys(mut x: X11) {
+    x.give_back = 0.0
     let none: Vec<(u32, u32)> = []
     for (code, _) in x.lent { none.push((code, 0)) }
     x.lent.clear()
     x.lend(none)
-}
-
-/// Clears the lent keys.
-pub fn X11.return_keys(mut x: X11) {
-    x.give_back = 0.0
-    x.unlend()
 }
