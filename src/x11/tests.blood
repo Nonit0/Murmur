@@ -467,6 +467,29 @@ test "a new active window is told once, and a lost server ends the app" {
     }
 }
 
+test "a server that answers late keeps its connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        let XBench { x, peer } = move b
+        let reply = x_words([X_REPLY | ((x.seq + 1) << 16), 0, 0x500, 0, 0, 0, 0, 0])
+        let never = std.tasks.CancelSource.new()
+        let got = scope {
+            let late = fork {
+                // Longer than the two seconds after which Murmur once gave up.
+                let _ = never.token().wait_timeout(2200000000)
+                std.sys.Net.send(peer, reply) ?? ()
+            }
+            let got = x.ask(XReq.new(X_GET_INPUT_FOCUS, 0u8))
+            std.tasks.Task.join_ok(move late)
+            got
+        }
+        never.close()
+        assert got == .Some(reply) && x.is_open()
+        std.sys.Net.close(move peer) ?? ()
+        x.close()
+    }
+}
+
 test "a server that refuses the cookie or hangs up ends the handshake" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         let refusal = x_words([0 | (11u32 << 16), 0, 0, 0])
@@ -521,7 +544,8 @@ priv fn x11_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     r.a.cancel()
     assert !r.a.way.x11[0].shortcuts.escape_on
 
-    // Another window ends the text.
+    // Another window ends the text. Nobody answers the recorder here, so the server hangs up.
+    std.sys.Net.shutdown_write(r.peer) ?? ()
     r.a.phase = .Typing
     r.a.on_event([EV_FOCUS, 0x700, 0, 0, 0])
     assert r.a.active == "1792" && r.a.phase is .Idle

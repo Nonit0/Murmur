@@ -10,10 +10,9 @@ pub fn X11.write_text(mut x: X11, text: str) -> bool needs { X11Os } {
 
 /// Learns the server's time from a change to a property of ours. Without a time, others take a request for an old one.
 pub fn X11.stamp(mut x: X11) needs { X11Os } {
-    x.stamped = false
     x.set_text(x.helper, x.atom("MURMUR"), X_ATOM_STRING, [])
-    let end = now_ms() + X_ANSWER_MS
-    while !x.stamped && !x.closed && now_ms() < end { x.wait(end) }
+    // The news of the change comes before this answer.
+    let _ = x.ask(XReq.new(X_GET_INPUT_FOCUS, 0u8))
 }
 
 pub fn X11.own_selection(mut x: X11, selection: u32) -> bool needs { X11Os } {

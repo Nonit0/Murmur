@@ -82,6 +82,9 @@ priv const X_USER_KEYBOARD: u32 = 0x100
 priv const X_SHAPE_BOUNDS: u32 = 0
 priv const X_SHAPE_INPUT: u32 = 2
 
+/// How long a server may take to accept a connection. One that starts together with the desktop is busy.
+priv const X_GREET_MS: f64 = 30000.0
+/// How long quitting may take, and how long an answer may take before the log says so.
 priv const X_ANSWER_MS: f64 = 2000.0
 priv const X_FRAME_MS: f64 = 16.0
 /// How often a held key is checked against the server, in case its release never arrives.
@@ -197,7 +200,6 @@ pub linear struct X11 {
     owns_primary: bool
     /// The time of the last event, as the server counts it.
     time: u32
-    stamped: bool
     /// The property an app answered a paste with. 0 means it refused.
     received: Option<u32>
     more: bool
@@ -288,7 +290,6 @@ pub fn X11.over(move sock: std.os.Fd, cookie: [u8]) -> X11 needs { std.sys.Clock
         owns_clipboard: false,
         owns_primary: false,
         time: 0,
-        stamped: false,
         received: .None,
         more: false,
         keys: .None,
@@ -310,7 +311,7 @@ pub fn X11.over(move sock: std.os.Fd, cookie: [u8]) -> X11 needs { std.sys.Clock
 
 /// Waits for the server to accept the connection.
 priv fn X11.greet(mut x: X11) -> bool needs { X11Os } {
-    let end = now_ms() + X_ANSWER_MS
+    let end = now_ms() + X_GREET_MS
     loop {
         if x.rx.len() >= 8 && x.rx.len() >= 8 + x_u16(x.rx, 6).to_u64() * 4 { break }
         if x.closed || now_ms() >= end {
@@ -434,7 +435,9 @@ pub fn X11.next_due_ms(x: X11, now: f64) -> Option<f64> {
 pub fn X11.close(move x: X11) needs { X11Os } {
     x.typist = .None
     x.return_keys()
-    if !x.closed { let _ = x.ask(XReq.new(X_GET_INPUT_FOCUS, 0u8)) }
+    let end = now_ms() + X_ANSWER_MS
+    x.begin_ask(XReq.new(X_GET_INPUT_FOCUS, 0u8))
+    while x.is_waiting() && now_ms() < end { x.wait(end) }
     let X11 { sock, .. } = move x
     std.sys.Net.close(move sock) ?? ()
 }
@@ -462,18 +465,29 @@ pub fn X11.send_for(mut x: X11, want: XWant, move r: XReq) {
     x.wants.insert(x.seq, want)
 }
 
-/// Sends a request and waits for its answer. Events that arrive meanwhile stay for the next `pump`.
+/// Sends a request and waits for its answer. Events that arrive meanwhile stay for the next `pump`. A server that is busy, or
+/// that another app has to itself, answers late. One that is gone closes the socket, so the wait has no limit.
 pub fn X11.ask(mut x: X11, move r: XReq) -> Option<Vec<u8>> needs { X11Os } {
-    x.send(move r)
-    x.awaited = x.seq
-    x.answer = .None
-    let end = now_ms() + X_ANSWER_MS
-    while !x.closed && x.awaited != X_NO_SEQ {
-        if now_ms() >= end { x.lose("no answer to a request") } else { x.wait(end) }
+    x.begin_ask(move r)
+    let late = now_ms() + X_ANSWER_MS
+    while x.is_waiting() {
+        x.wait(late)
+        if x.is_waiting() && now_ms() >= late {
+            log("the X server takes long to answer")
+            while x.is_waiting() { x.wait(now_ms() + X_ANSWER_MS) }
+        }
     }
     x.awaited = X_NO_SEQ
     std.mem.replace(mut x.answer, .None)
 }
+
+priv fn X11.begin_ask(mut x: X11, move r: XReq) {
+    x.send(move r)
+    x.awaited = x.seq
+    x.answer = .None
+}
+
+priv fn X11.is_waiting(x: X11) -> bool { !x.closed && x.awaited != X_NO_SEQ }
 
 /// Sends what is queued, then sleeps until the server says something or `end` passes.
 pub fn X11.wait(mut x: X11, end: f64) needs { X11Os } {
@@ -621,7 +635,6 @@ priv fn X11.on_property(mut x: X11, e: [u8]) {
     if x_u32(e, 4) == x.setup.root && atom == x.atom("_NET_ACTIVE_WINDOW") {
         x.send_for(.Active, x.property_request(x.setup.root, atom, false))
     } else if x_u32(e, 4) == x.helper && x_u8(e, 16) == 0 {
-        x.stamped = true
         x.more = true
     }
 }
