@@ -9,7 +9,7 @@ mkdir -p dist/arch
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir "$stage/$name"
-# The runtime that comes with Blood 0.0.24 needs glibc 2.42, which leaves out Debian 13. Naming a processor makes Blood
+# The runtime that comes with Blood 0.0.25 needs glibc 2.42, which leaves out Debian 13. Naming a processor makes Blood
 # compile its own. Haswell has the same instructions as Blood's default. Drop this once Blood has the fix:
 # https://github.com/anomalyco/blood/issues/7041
 BLOOD_CPU=haswell blood build --release -o "$stage/$name/murmur"
