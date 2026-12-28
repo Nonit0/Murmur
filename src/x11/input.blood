@@ -81,7 +81,10 @@ priv fn X11.find_shortcuts(mut x: X11) {
     x.shortcuts.paste_with = []
     for part in x.shortcuts.paste.split(" + ") {
         let syms = shortcut_syms(part)
-        if part.len() == 1 { x.shortcuts.paste_code = x.code_of(syms) } else if !syms.is_empty() {
+        if part.len() == 1 {
+            let code = x.code_of(syms)
+            x.shortcuts.paste_code = if code == 0 { X_KEY_V } else { code }
+        } else if !syms.is_empty() {
             let codes = x.codes_of(syms)
             x.shortcuts.paste_with.push(move codes)
         }

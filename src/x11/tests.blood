@@ -373,6 +373,26 @@ test "right alt holds, and AltGr still reaches the app" {
     }
 }
 
+test "the paste chord works where the first layout, or every layout, has no latin v" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let latin = KeyGroup { type_name: "t2", syms: [XkbSym { sym: 'v', cp: 'v' }, XkbSym { sym: 'V', cp: 'V' }] }
+        let russian = KeyGroup { type_name: "t2", syms: [XkbSym { sym: 0x6cd, cp: 0x43c }, XkbSym { sym: 0x6ed, cp: 0x41c }] }
+        for both in [true, false] {
+            let b = XBench.open()?
+            let groups: Vec<KeyGroup> = [russian.clone()]
+            if both { groups.push(latin.clone()) }
+            let taken = std.mem.replace(mut b.x.keys, .None)
+            if move taken is .Some(k) {
+                k.map.keys.insert(55, XkbKey { groups: move groups, repeats: true, virtual_mods: 0 })
+                b.x.keys = .Some(move k)
+            }
+            b.x.shortcuts_bind("Control_R", "SUPER + ALT + V")
+            assert b.x.shortcuts.paste_code == 55 && b.sent().len() == 4
+            b.close()
+        }
+    }
+}
+
 test "typing waits for held modifiers and lends keys once" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         let b = XBench.open()?

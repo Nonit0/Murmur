@@ -74,11 +74,15 @@ pub fn XKeys.read(data: [u8]) -> Option<XKeys> {
 /// The symbol a key gives on its own in the first layout.
 pub fn XKeys.sym_at(k: XKeys, code: u32) -> u32 { k.map.meaning(code, 0, 0).sym }
 
+/// The keys that give one of `syms` in the first layout that has any of them. A Russian layout has no Latin letters.
 pub fn XKeys.codes_of(k: XKeys, syms: [u32]) -> Vec<u32> {
     let out: Vec<u32> = []
-    for code in k.first..=k.last {
-        let sym = k.sym_at(code)
-        for s in syms { if sym == s { out.push(code) } }
+    for layout in 0u32..4u32 {
+        for code in k.first..=k.last {
+            let sym = k.map.meaning(code, 0, layout).sym
+            if syms.any(|s| s == sym) { out.push(code) }
+        }
+        if !out.is_empty() { break }
     }
     out
 }
