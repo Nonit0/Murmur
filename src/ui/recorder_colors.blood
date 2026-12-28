@@ -1,0 +1,98 @@
+/// What the recorder is painted with: Murmur's own red, or colors made from a desktop theme.
+namespace murmur
+
+@derive(Eq)
+pub struct RecorderColors {
+    pub shadow: u32 = 0x000000aau32
+    pub glow: u32 = 0xf6092930u32
+    pub top: u32 = 0x200b12ffu32
+    pub bottom: u32 = 0x0f090effu32
+    pub edge: u32 = 0xa92c3effu32
+    pub shine: u32 = 0xec798025u32
+    pub cancel: u32 = 0x3b2027ffu32
+    pub cancel_hover: u32 = 0x4c2932ffu32
+    pub cross: u32 = 0xdbc4cbffu32
+    pub cross_hover: u32 = 0xfffeffffu32
+    pub accent: u32 = 0xff2946ffu32
+    pub accent_hover: u32 = 0xff355bffu32
+    /// Every eighth bar.
+    pub peak: u32 = 0xff8986ffu32
+    /// The bars before the microphone opens, and the button while the engine works.
+    pub dim: u32 = 0x8c1a2affu32
+    pub check: u32 = 0x13040affu32
+    pub clock: u32 = 0xffe5e5ffu32
+    pub notice: u32 = 0x170c11ffu32
+    pub notice_edge: u32 = 0x69343affu32
+    pub notice_text: u32 = 0xe9d0d0ffu32
+}
+
+/// The least contrast that WCAG asks of graphics.
+priv const VISIBLE: f64 = 3.0
+
+/// Reads the `colors.toml` of an Omarchy theme. A file without the three colors it needs answers nothing.
+pub fn theme_colors(toml: str) -> Option<RecorderColors> {
+    let .Some(bg) = theme_color(toml, "background") else { return .None }
+    let .Some(fg) = theme_color(toml, "foreground") else { return .None }
+    let .Some(wanted) = theme_color(toml, "accent") else { return .None }
+    let accent = wanted
+    for part in 1..=10 { if contrast(accent, bg) < VISIBLE { accent = mix(wanted, fg, part.to_f64() / 10.0) } }
+    .Some(RecorderColors {
+        shadow: if luminance(bg) > luminance(fg) { 0x00000040u32 } else { 0x000000aau32 },
+        glow: (accent & 0xffffff00u32) | 0x30u32,
+        top: mix(bg, accent, 0.06),
+        bottom: bg,
+        edge: mix(bg, accent, 0.65),
+        shine: (fg & 0xffffff00u32) | 0x25u32,
+        cancel: mix(bg, fg, 0.14),
+        cancel_hover: mix(bg, fg, 0.26),
+        cross: mix(bg, fg, 0.85),
+        cross_hover: fg,
+        accent,
+        accent_hover: mix(accent, fg, 0.25),
+        peak: mix(accent, fg, 0.45),
+        dim: mix(bg, accent, 0.5),
+        check: if contrast(bg, accent) >= contrast(fg, accent) { bg } else { fg },
+        clock: fg,
+        notice: bg,
+        notice_edge: mix(bg, accent, 0.4),
+        notice_text: fg,
+    })
+}
+
+/// The value of a `key = "#rrggbb"` line.
+priv fn theme_color(toml: str, key: str) -> Option<u32> {
+    for line in toml.lines() {
+        let .Some(at) = (try line.find("=")).ok() else { continue }
+        if line[..at].trim() != key { continue }
+        let value = line[at + 1..].trim()
+        if value.len() < 9 || value.byte(1) != '#' || value.byte(8) != value.byte(0) { return .None }
+        let .Some(rgb) = hex_value(value[2..8]) else { return .None }
+        return .Some((rgb << 8u32) | 255u32)
+    }
+    .None
+}
+
+/// Moves `from` toward `to` by `part` of the way. Both are opaque.
+priv fn mix(from: u32, to: u32, part: f64) -> u32 {
+    let out = 255u32
+    for s in [24u32, 16u32, 8u32] {
+        let a = ((from >> s) & 255u32).to_f64()
+        let b = ((to >> s) & 255u32).to_f64()
+        out |= std.f64.round(a + (b - a) * part).to_u64().to_u32() << s
+    }
+    out
+}
+
+/// The WCAG contrast ratio, from 1 to 21.
+priv fn contrast(a: u32, b: u32) -> f64 {
+    let x = luminance(a) + 0.05
+    let y = luminance(b) + 0.05
+    std.f64.max(x, y) / std.f64.min(x, y)
+}
+
+priv fn luminance(c: u32) -> f64 { 0.2126 * linear_light(c >> 24u32) + 0.7152 * linear_light(c >> 16u32) + 0.0722 * linear_light(c >> 8u32) }
+
+priv fn linear_light(channel: u32) -> f64 {
+    let v = (channel & 255u32).to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}

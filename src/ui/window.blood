@@ -39,6 +39,7 @@ pub enum Target {
     PreserveClipboard,
     KeepHistory,
     ShowRecordingBar,
+    OmarchyColors,
     /// The row of a setting around its control. It only shows a tip.
     Row(u64),
     Choice(u64),
@@ -55,6 +56,13 @@ pub struct Kit {
     pub art: Art
     /// The empty capsule with its shadow, kept because it is the same in every frame.
     pub plate: Canvas = Canvas.new(0, 0)
+    pub colors: RecorderColors = RecorderColors {}
+}
+
+pub fn Kit.recolor(mut k: Kit, move colors: RecorderColors) {
+    if k.colors == colors { return }
+    k.colors = move colors
+    k.plate = Canvas.new(0, 0)
 }
 
 /// A corrected phrase of a history entry that could join the dictionary.
@@ -128,6 +136,8 @@ pub struct Scene {
     pub shortcuts: Vec<str>
     pub paste_shortcut: str
     pub paste_shortcuts: Vec<str>
+    /// Whether Omarchy has a theme to take colors from.
+    pub omarchy: bool = false
 }
 
 /// Sizes for one frame, in device pixels.
@@ -686,10 +696,11 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
     y - view.y + v.scroll
 }
 
-/// The settings from top to bottom.
-priv const SETTINGS: [(str, Target); 10] = [
+/// The settings from top to bottom. The last one shows only on Omarchy.
+priv const SETTINGS: [(str, Target); 11] = [
     ("Model", .Model), ("GPU", .Gpu), ("Microphone", .Mic), ("Language", .Language), ("Hold to speak", .Shortcut), ("Paste last", .PasteShortcut),
     ("Clean up speech", .CleanUp), ("Keep history", .KeepHistory), ("Preserve clipboard", .PreserveClipboard), ("Show recording bar", .ShowRecordingBar),
+    ("Match Omarchy theme", .OmarchyColors),
 ]
 
 /// What a control does, for the tip that shows when the pointer rests on it. Controls that say it themselves have none.
@@ -706,6 +717,7 @@ pub fn tip_text(what: Target) -> str {
         .KeepHistory => "Keeps your last $HISTORY_MAX dictations on this computer.",
         .PreserveClipboard => "Types the text and leaves your clipboard alone. When off, Murmur pastes the text and it stays on your clipboard.",
         .ShowRecordingBar => "Shows the recorder at the bottom of the screen while you talk.",
+        .OmarchyColors => "Colors the recorder like your Omarchy theme. When off, the recorder is red.",
         .Edit(_) => "Click to fix this text",
         .Copy(_) => "Copy",
         .Save => "Save",
@@ -731,20 +743,21 @@ priv fn choices(s: Scene, what: Target) -> (str, Vec<str>) {
 /// What to write for a shortcut that may not have a key.
 priv fn key_text(key: str) -> str { if key.is_empty() { "Not set" } else { key.clone() } }
 
-/// The row and the column of setting `i`, and how many columns there are.
-priv fn settings_cell(m: Metrics, i: u64) -> (u64, u64, u64) {
-    let rows = SETTINGS.len() / 2
+/// The row and the column of setting `i` of `count`, and how many columns there are.
+priv fn settings_cell(m: Metrics, count: u64, i: u64) -> (u64, u64, u64) {
+    let rows = (count + 1) / 2
     if m.narrow { (i, 0, 1) } else { (i % rows, i / rows, 2) }
 }
 
 priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, s: Scene, st: Settings) -> f64 needs { FontHost } {
     let rows: u64 = 0
-    for i in 0..SETTINGS.len() { rows = std.num.max(rows, settings_cell(m, i).0 + 1) }
+    let count = if s.omarchy { SETTINGS.len() } else { SETTINGS.len() - 1 }
+    for i in 0..count { rows = std.num.max(rows, settings_cell(m, count, i).0 + 1) }
     let row = std.f64.clamp(view.h / rows.to_f64(), m.e * 1.95, m.e * if m.narrow { 4.4 } else { 3.6 })
     let gap = m.e * 2.4
-    for i in 0..SETTINGS.len() {
+    for i in 0..count {
         let (label, what) = SETTINGS[i]
-        let (at, column, columns) = settings_cell(m, i)
+        let (at, column, columns) = settings_cell(m, count, i)
         let w = (view.w - m.gutter * 2.0 - gap * (columns - 1).to_f64()) / columns.to_f64()
         let x = view.x + m.gutter + (w + gap) * column.to_f64()
         let y = view.y - v.scroll + row * at.to_f64()
@@ -756,6 +769,7 @@ priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metric
             .KeepHistory => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, what),
             .PreserveClipboard => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, what),
             .ShowRecordingBar => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, what),
+            .OmarchyColors => v.draw_switch(mut c, m, view, x + w, cy, st.omarchy_colors, what),
             _ => v.draw_select(mut k, mut c, m, view, row, x + w, cy, w - used - m.e, s, what),
         }
         if at + 1 < rows { c.fill(Rect { x, y: y + row - m.px, w, h: m.px }.snap(), 0.0, 0x311c23ffu32) }

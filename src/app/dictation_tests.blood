@@ -1024,3 +1024,63 @@ test "a tip shows once the pointer rests on a setting" {
         }
     }
 }
+
+/// Clicks the switch that shows only on Omarchy.
+priv fn Rig.switch_theme(mut r: Rig) needs { DictationTest } {
+    let s = sample_scene()
+    r.a.win.tab = TAB_SETTINGS
+    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, s, r.a.settings, r.a.history, 1.0)
+    for h in r.a.win.hits { assert h.what != Target.OmarchyColors }
+    s.omarchy = true
+    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, s, r.a.settings, r.a.history, 1.0)
+    for h in r.a.win.hits.clone() {
+        if h.what != Target.OmarchyColors { continue }
+        r.a.on_button(SURF_WINDOW, true, h.r.x + 3.0, h.r.cy())
+        r.a.on_button(SURF_WINDOW, false, h.r.x + 3.0, h.r.cy())
+        return
+    }
+    assert false
+}
+
+priv fn theme_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let red = RecorderColors {}
+    r.a.win_open = true
+    r.a.paths.theme = std.path.join(root, "colors.toml")
+    std.sys.write_text(r.a.paths.theme, "accent = \"#89b4fa\"\nbackground = \"#1e1e2e\"\nforeground = \"#cdd6f4\"\n") ?? ()
+    r.a.follow_theme(1000.0)
+    assert r.a.kit.colors == red
+    r.switch_theme()
+    r.a.follow_theme(1001.0)
+    assert r.a.kit.colors.accent == 0x89b4faffu32
+
+    // A switch takes the file away for a moment.
+    std.sys.Fs.remove(r.a.paths.theme) ?? ()
+    r.a.follow_theme(2000.0)
+    assert r.a.kit.colors.accent == 0x89b4faffu32
+    std.sys.write_text(r.a.paths.theme, "accent = \"#1e66f5\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\n") ?? ()
+    r.a.follow_theme(3000.0)
+    assert r.a.kit.colors.accent == 0x1e66f5ffu32
+    assert r.a.kit.colors.bottom == 0xeff1f5ffu32
+
+    r.switch_theme()
+    r.a.follow_theme(3001.0)
+    assert r.a.kit.colors == red
+    r.close()
+}
+
+test "the recorder follows the Omarchy theme only when asked" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try theme_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}

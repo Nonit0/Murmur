@@ -15,6 +15,7 @@ pub struct Settings {
     pub preserve_clipboard: bool = true
     pub keep_history: bool = true
     pub show_recording_bar: bool = true
+    pub omarchy_colors: bool = false
     pub language: str = "en"
     pub words: Vec<Word> = []
 }
@@ -23,7 +24,13 @@ pub struct Settings {
 @derive(std.Json, Eq)
 pub struct Entry { pub at: i64, pub text: str }
 
-pub struct Paths { pub config: str, pub data: str, pub runtime: str }
+pub struct Paths {
+    pub config: str
+    pub data: str
+    pub runtime: str
+    /// The colors of the current Omarchy theme.
+    pub theme: str = ""
+}
 
 pub fn config_root() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".config")
@@ -37,6 +44,7 @@ pub fn Paths.find() -> Paths needs { std.sys.Env } {
         config: std.path.join(config, "murmur"),
         data: std.path.join(data, "murmur"),
         runtime: std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp",
+        theme: std.path.join(home, ".local/state/omarchy/current/theme/colors.toml"),
     }
 }
 

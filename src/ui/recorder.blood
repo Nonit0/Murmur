@@ -88,7 +88,7 @@ pub fn draw_recorder(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, shown: f
     let h = std.f64.round(REC_H.to_f64() * scale).to_i64()
     let drop = std.f64.round((1.0 - risen) * PILL_H * 0.3 * scale)
     if q.notice.is_empty() {
-        if k.plate.w != w || k.plate.h != h { k.plate = draw_plate(w, h, scale) }
+        if k.plate.w != w || k.plate.h != h { k.plate = draw_plate(w, h, scale, k.colors) }
         if drop == 0.0 {
             c = Canvas { w, h, px: k.plate.px.clone(), clip: k.plate.clip }
         } else {
@@ -111,52 +111,43 @@ priv fn draw_notice(mut k: Kit, mut c: Canvas, text: str, scale: f64, drop: f64)
     let w = k.fonts.width(t, line) + e * 2.0 + px * 2.0
     let h = e * 2.8 + px * 2.0
     let r = Rect { x: (c.w.to_f64() - w) * 0.5, y: c.h.to_f64() - (BELOW * scale) - h + drop, w, h }.snap()
-    c.fill(r, e * 0.45, 0x170c11ffu32)
-    c.border(r, e * 0.45, px, 0x69343affu32)
-    let _ = k.fonts.put(mut c, t, line, r.x + px + e, r.cy(), 0xe9d0d0ffu32)
+    c.fill(r, e * 0.45, k.colors.notice)
+    c.border(r, e * 0.45, px, k.colors.notice_edge)
+    let _ = k.fonts.put(mut c, t, line, r.x + px + e, r.cy(), k.colors.notice_text)
 }
 
 priv fn scaled(r: Rect, scale: f64, drop: f64) -> Rect {
     Rect { x: r.x * scale, y: r.y * scale + drop, w: r.w * scale, h: r.h * scale }
 }
 
-/// CSS `brightness(1.3)`.
-priv fn brighter(c: u32) -> u32 {
-    let out = c & 255u32
-    for s in [24u32, 16u32, 8u32] {
-        let v = ((c >> s) & 255u32) * 13u32 / 10u32
-        out |= (if v > 255u32 { 255u32 } else { v }) << s
-    }
-    out
-}
-
-priv fn draw_plate(w: i64, h: i64, scale: f64) -> Canvas {
+priv fn draw_plate(w: i64, h: i64, scale: f64, colors: RecorderColors) -> Canvas {
     let c = Canvas.new(w, h)
     let e = REC_EM * scale
     let px = std.f64.max(1.0, std.f64.round(scale))
     let p = scaled(pill_rect(), scale, 0.0)
     let radius = p.h * 0.5
-    c.shadow(Rect { y: p.y + e * 1.2, ..p }, radius, e * 3.3, 0x000000aau32)
-    c.shadow(p, radius, e * 2.4, 0xf6092930u32)
-    c.fill_gradient(p, radius, css_gradient(p.grow(-px), 173.0, 0x200b12ffu32, 0x0f090effu32, 0.55))
-    c.border(p, radius, px, 0xa92c3effu32)
-    c.inset_top(p.grow(-px), radius - px, px, 0xec798025u32)
+    c.shadow(Rect { y: p.y + e * 1.2, ..p }, radius, e * 3.3, colors.shadow)
+    c.shadow(p, radius, e * 2.4, colors.glow)
+    c.fill_gradient(p, radius, css_gradient(p.grow(-px), 173.0, colors.top, colors.bottom, 0.55))
+    c.border(p, radius, px, colors.edge)
+    c.inset_top(p.grow(-px), radius - px, px, colors.shine)
     c
 }
 
 priv fn draw_pill(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, drop: f64) needs { FontHost } {
     let e = REC_EM * scale
+    let colors = k.colors.clone()
     let p = scaled(pill_rect(), scale, drop)
     let (b0, b1) = buttons()
     let cancel = scaled(b0, scale, drop)
     let accept = scaled(b1, scale, drop)
     let off = q.hover is .Cancel
     let hot = q.hover is .Accept
-    c.disk(cancel.cx(), cancel.cy(), cancel.w * 0.5, if off { brighter(0x3b2027ffu32) } else { 0x3b2027ffu32 })
-    k.art.icon(mut c, .Cross, cancel.cx(), cancel.cy(), e * 1.35, e * 1.35, if off { brighter(0xdbc4cbffu32) } else { 0xdbc4cbffu32 })
-    let go = if q.thinking { 0x8c1a2affu32 } else if hot { brighter(0xff2946ffu32) } else { 0xff2946ffu32 }
+    c.disk(cancel.cx(), cancel.cy(), cancel.w * 0.5, if off { colors.cancel_hover } else { colors.cancel })
+    k.art.icon(mut c, .Cross, cancel.cx(), cancel.cy(), e * 1.35, e * 1.35, if off { colors.cross_hover } else { colors.cross })
+    let go = if q.thinking { colors.dim } else if hot { colors.accent_hover } else { colors.accent }
     c.disk(accept.cx(), accept.cy(), accept.w * 0.5, go)
-    k.art.icon(mut c, .Check, accept.cx(), accept.cy(), e * 1.35, e * 1.35, 0x13040affu32)
+    k.art.icon(mut c, .Check, accept.cx(), accept.cy(), e * 1.35, e * 1.35, colors.check)
 
     let unit = e * 10.0 / 400.0
     let x0 = cancel.right() + e * 1.12
@@ -165,12 +156,12 @@ priv fn draw_pill(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, drop: f64) 
         let reach = bar_reach(q, j) * unit
         let half = 3.5 * unit
         let r = Rect { x: x - half, y: p.cy() - reach - half, w: half * 2.0, h: (reach + half) * 2.0 }
-        c.fill(r, half, if q.opening { 0x8c1a2affu32 } else if j % 8 == 0 { 0xff8986ffu32 } else { 0xff2946ffu32 })
+        c.fill(r, half, if q.opening { colors.dim } else if j % 8 == 0 { colors.peak } else { colors.accent })
     }
 
     let t = Type { face: FACE_MONO, size: e * 1.04 }
     let text = if q.opening { "wait" } else { clock_text(q.ms) }
     let left = x0 + e * 11.12
     let room = accept.x - e * 1.12 - left
-    let _ = k.fonts.put(mut c, t, text, left + (room - k.fonts.width(t, text)) * 0.5, p.cy(), 0xffe5e5ffu32)
+    let _ = k.fonts.put(mut c, t, text, left + (room - k.fonts.width(t, text)) * 0.5, p.cy(), colors.clock)
 }
