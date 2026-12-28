@@ -276,13 +276,29 @@ test "the hold key starts and ends once, and other keys with it cancel" {
         for down in [true, true, true, false, false] { b.key(TEST_CTRL_R, down) }
         assert x_shortcuts(b.x.pump(1.0)) == [(0, 1), (0, 0)]
         for (code, down) in [(TEST_CTRL_R, true), (50, true), (24, true), (24, false), (TEST_CTRL_R, false)] { b.key(code, down) }
-        assert x_shortcuts(b.x.pump(2.0)) == [(0, 1), (1, 1), (0, 0)]
+        assert x_shortcuts(b.x.pump(2.0)) == [(0, 1), (3, 1), (0, 0)]
         // The chord needs all of its keys.
         for code: u32 in [133u32, 55u32] { b.key(code, true) }
         b.key(55, false)
         b.key(64, true)
         b.key(55, true)
         assert x_shortcuts(b.x.pump(3.0)) == [(2, 1)]
+        b.close()
+    }
+}
+
+test "keys that Murmur types do not pass for a shortcut with the hold key" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.shortcuts_bind("Control_R", "")
+        assert b.x.type_start(x_chars("q"))
+        b.answer_step(0, 0x500)
+        assert b.x.type_step_at(1000.0)
+        b.x.type_stop()
+        for (code, down) in [(TEST_CTRL_R, true), (24, true), (24, false)] { b.key(code, down) }
+        assert x_shortcuts(b.x.pump(1.0)) == [(0, 1)]
+        b.key(24, true)
+        assert x_shortcuts(b.x.pump(2.0)) == [(3, 1)]
         b.close()
     }
 }
@@ -351,7 +367,7 @@ test "right alt holds, and AltGr still reaches the app" {
             }
             assert mods.contains(0) && mods.contains(mod)
             for (code, down) in [(X_KEY_RIGHT_ALT, true), (24, true), (24, false), (X_KEY_RIGHT_ALT, false)] { b.key(code, down) }
-            assert x_shortcuts(b.x.pump(1.0)) == [(0, 1), (1, 1), (0, 0)]
+            assert x_shortcuts(b.x.pump(1.0)) == [(0, 1), (3, 1), (0, 0)]
             b.close()
         }
     }

@@ -207,6 +207,8 @@ pub linear struct X11 {
     checked: f64
     shortcuts: XShortcuts
     typist: Option<XTypist>
+    /// Presses and releases of ours that the server has yet to report.
+    echoes: Vec<(u32, bool)>
     lent: Vec<(u32, u32)>
     give_back: f64
     active: u32
@@ -295,6 +297,7 @@ pub fn X11.over(move sock: std.os.Fd, cookie: [u8]) -> X11 needs { std.sys.Clock
         checked: 0.0,
         shortcuts: XShortcuts { hold: "", paste: "", hold_code: 0, paste_code: 0, escape_code: 0, paste_with: [], escape_on: false, grabs: [] },
         typist: .None,
+        echoes: [],
         lent: [],
         give_back: 0.0,
         active: 0,
@@ -601,7 +604,10 @@ priv fn X11.on_event(mut x: X11, e: [u8]) {
 priv fn X11.on_key(mut x: X11, kind: u32, e: [u8]) {
     if kind == X_EV_GENERIC {
         if x_u8(e, 1) != x.exts.input { return }
-        if x_u16(e, 8) == X_RAW_PRESS { x.key_down(x_u32(e, 16)) } else if x_u16(e, 8) == X_RAW_RELEASE { x.key_up(x_u32(e, 16)) }
+        let (code, down) = (x_u32(e, 16), x_u16(e, 8) == X_RAW_PRESS)
+        if !x.echoes.is_empty() && x.echoes[0] == (code, down) {
+            let _ = x.echoes.try_remove(0)
+        } else if down { x.key_down(code) } else if x_u16(e, 8) == X_RAW_RELEASE { x.key_up(code) }
         return
     }
     x.time = x_u32(e, 4)

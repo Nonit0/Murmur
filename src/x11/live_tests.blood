@@ -145,7 +145,7 @@ priv fn keys_story() needs { X11Live } {
         p.app.play('c', true)
         p.app.play('c', false)
         p.app.play(SYM_CONTROL_R, false)
-        assert x_shortcuts(x_wait(mut p.x, -1, 60.0)) == [(0, 1), (1, 1), (0, 0)]
+        assert x_shortcuts(x_wait(mut p.x, -1, 60.0)) == [(0, 1), (3, 1), (0, 0)]
         assert x_keys(p.app.pump(now_ms())).contains((99, 1))
 
         // Escape is the app's own, unless Murmur is busy.

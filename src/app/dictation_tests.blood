@@ -976,6 +976,26 @@ priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.Io
     r.a.focus_moved("other-window")
     assert r.a.queued_text.is_empty() && r.a.bg_focus_changed
     r.a.cancel()
+
+    // 5. The hold key can turn out to be part of a shortcut such as Ctrl+C. The dictation before it goes on.
+    r.dictate(0.1)
+    let kept = r.a.job
+    r.a.carry_over()
+    r.a.phase = .Listening
+    r.a.held = true
+    r.a.on_event([EV_SHORTCUT, 3, 1, 0, 0])
+    r.a.on_event([EV_SHORTCUT, 0, 0, 0, 0])
+    assert r.a.phase is .Transcribing && r.a.job == kept
+    r.a.on_speech_event(.Text { job: kept, ms: 1, text: "kept" })
+    assert r.a.phase is .Typing && r.a.typing_text == "Kept "
+    r.a.on_event([EV_SHORTCUT, 3, 1, 0, 0])
+    assert r.a.phase is .Typing
+    r.a.cancel()
+    // With nothing before it, only the recording ends.
+    r.a.phase = .Listening
+    r.a.held = true
+    r.a.on_event([EV_SHORTCUT, 3, 1, 0, 0])
+    assert r.a.phase is .Idle
     r.close()
 }
 

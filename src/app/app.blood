@@ -1117,6 +1117,14 @@ priv fn App.on_tap(mut a: App, now: f64) needs { Platform } {
     a.cancel()
 }
 
+/// Drops the recording that the hold key began when the key turns out to be part of an app's shortcut. The dictation before
+/// it goes on.
+priv fn App.drop_chord(mut a: App) needs { Platform } {
+    if !(a.phase is .Listening) || !a.held { return }
+    debug("the hold key was part of a shortcut")
+    if !a.resume_carried() { a.cancel() }
+}
+
 /// Resumes a carried background dictation or queued transcript when a follow-up tap or silent clip ends.
 priv fn App.resume_carried(mut a: App) -> bool needs { Platform } {
     if a.bg_job != 0 {
@@ -2390,6 +2398,8 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
                 if e[2] == 1 { a.cancel() }
             } else if e[1] == 2 {
                 if e[2] == 1 { let _ = a.paste_last() }
+            } else if e[1] == 3 {
+                a.drop_chord()
             } else if e[2] == 1 {
                 // Pressing the key also ends a dictation that began with a click or a double tap.
                 if a.phase is .Listening && !a.held { a.accept() } else { let _ = a.listen(.Hold) }

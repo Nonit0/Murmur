@@ -135,9 +135,9 @@ pub fn X11.key_down(mut x: X11, code: u32) {
         x.emit(EV_SHORTCUT, 1, 1, 0, 0)
     } else if code == x.shortcuts.paste_code && x.has_paste_mods() {
         x.emit(EV_SHORTCUT, 2, 1, 0, 0)
-    } else if x.holds() && x.typist.is_none() && x.is_modifier(hold) && !x.is_modifier(code) {
+    } else if x.holds() && x.is_modifier(hold) && !x.is_modifier(code) {
         // Ctrl+C with Right Ctrl is a shortcut of the app, not speech.
-        x.emit(EV_SHORTCUT, 1, 1, 0, 0)
+        x.emit(EV_SHORTCUT, 3, 1, 0, 0)
     }
 }
 
@@ -344,10 +344,16 @@ priv fn is_printable(c: u32) -> bool { (c >= 0x20 && c <= 0x7e) || is_typeable(c
 
 priv fn X11.tap(mut x: X11, stroke: XStroke) {
     let shift = x.code_of([SYM_SHIFT_L])
-    if stroke.shift { x.fake_key(shift, true) }
-    x.fake_key(stroke.code, true)
-    x.fake_key(stroke.code, false)
-    if stroke.shift { x.fake_key(shift, false) }
+    if stroke.shift { x.press(shift, true) }
+    x.press(stroke.code, true)
+    x.press(stroke.code, false)
+    if stroke.shift { x.press(shift, false) }
+}
+
+/// Presses a key that is not to pass for one of the user's when the server reports it.
+priv fn X11.press(mut x: X11, code: u32, down: bool) {
+    if x.exts.input != 0 { x.echoes.push((code, down)) }
+    x.fake_key(code, down)
 }
 
 pub fn X11.fake_key(mut x: X11, code: u32, down: bool) {

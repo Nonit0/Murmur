@@ -11,6 +11,7 @@ pub const EV_AXIS: i32 = 7
 pub const EV_KEY: i32 = 8
 pub const EV_TEXT: i32 = 9
 pub const EV_FRAME: i32 = 10
+/// 0 is the hold key, 1 cancels, 2 pastes the last dictation, and 3 is another key next to the hold key.
 pub const EV_SHORTCUT: i32 = 12
 pub const EV_SCALE: i32 = 17
 pub const EV_REC_CONFIGURE: i32 = 18
