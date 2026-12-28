@@ -27,11 +27,11 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 | Hyprland 0.57 | Hold Right Ctrl | Typed |
 | KDE Plasma 6.3 or newer | Hold F9 | Typed from Plasma 6.7 on, pasted before |
 | GNOME 48 or newer | Hold F9 | Typed through IBus |
+| Cinnamon, MATE, Xfce, LXQt, Unity, and other X11 desktops | Hold Right Ctrl | Typed, through IBus where it runs |
 | Sway and Wayfire | Hold the key you bind | Typed |
-| Cinnamon and other X11 desktops | Hold Right Ctrl | Typed |
-| Niri, COSMIC, and labwc | Press the key you bind to start and again to finish | Typed |
+| GNOME 46, Budgie 10.10, Niri, COSMIC, and labwc | Press the key you bind to start and again to finish | Typed |
 
-KDE and GNOME ask you to allow the keys when Murmur starts for the first time. [Desktops](docs/desktops.md) shows how to bind the keys on the others, and what is different on each desktop.
+KDE and GNOME ask you to allow the keys when Murmur starts for the first time. [Desktops](docs/desktops.md) shows how to bind the keys on the others, what is different on each desktop, and how to dictate on the [Ubuntu flavors](docs/desktops.md#ubuntu-flavors).
 
 ## Install on Omarchy or Arch Linux
 
@@ -79,7 +79,7 @@ On Cinnamon and other X11 desktops, add the full path to your copy under **Start
 3. To cancel, press Escape on Hyprland, X11, and GNOME. Elsewhere, click the X on the recorder.
 4. Press Super+Alt+V to type your last dictation again.
 
-The first run downloads a speech model. The first load on a new GPU can take a minute while the driver compiles its code. Later loads take about a second.
+The first run downloads a speech model. After that, loading it takes about a second.
 
 A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
 
@@ -133,14 +133,12 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 ## Limits
 
 - The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is. GNOME allows no recorder, so Murmur writes a line at the text cursor there.
-- On X11, Murmur lends unused keys to characters your layout has no key for, such as "á" or "€", and clears them five seconds later. An app that reads the keyboard layout only at startup can miss those characters. Turn off **Preserve clipboard** to paste there instead.
-- On X11, Qt 5 apps can show wrong letters when a text needs more characters than there are unused keys, such as Russian on a US layout. Turn off **Preserve clipboard** to paste there instead.
+- In X11 apps that do not use IBus, Murmur lends unused keys to characters your layout has no key for, such as "á" or "€", and clears them five seconds later. An app that reads the keyboard layout only at startup can miss those characters. A Qt 5 app can show wrong letters when a text needs more characters than there are unused keys, such as Russian on a US layout. Turn off **Preserve clipboard** to paste there instead.
 - On Cinnamon, Right Super also opens the menu, and the text lands in its search box. Choose another key under **Hold to speak**.
 - On X11, text on the clipboard goes away when Murmur quits, and the scale follows `Xft.dpi` when Murmur starts.
 - The text fields in the Murmur window do not support input methods.
 - Model downloads use IPv4 only and ignore `HTTPS_PROXY`.
-- I use Murmur on Hyprland 0.57. The other Wayland desktops are tested in virtual machines, with the versions listed in [Desktops](docs/desktops.md).
-- X11 is tested on private servers with Metacity and Muffin, and with PipeWire 1.0.5. On a real Cinnamon desktop, only the start, the tray, and the recorder have been checked.
+- I use Murmur on Hyprland 0.57. The other desktops are tested in virtual machines, with the versions listed in [Desktops](docs/desktops.md).
 
 ## Build from source
 

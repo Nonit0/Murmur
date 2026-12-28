@@ -223,6 +223,11 @@ test "the tray signs in, registers, and answers a tray host" {
             let props = "org.freedesktop.DBus.Properties"
             let all = bus_ask(mut t, peer, bus_call(props, "GetAll", "s", bus_strings([TEST_ITEM])))
             assert all.kind == 2 && all.sig == "a{sv}"
+            t.icon_name = tray_icon_name("Unity:Unity7:ubuntu")
+            let named = bus_ask(mut t, peer, bus_call(props, "Get", "ss", bus_strings([TEST_ITEM, "IconName"])))
+            let n = std.bytes.Reader.new(named.body)
+            assert bus_sig(mut n) == .Some("s") && bus_str(mut n) == .Some("murmur")
+            assert tray_icon_name("KDE").is_empty() && tray_icon_name("").is_empty()
             let icon = bus_ask(mut t, peer, bus_call(props, "Get", "ss", bus_strings([TEST_ITEM, "IconPixmap"])))
             let r = std.bytes.Reader.new(icon.body)
             assert bus_sig(mut r) == .Some("a(iiay)")

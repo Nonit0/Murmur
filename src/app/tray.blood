@@ -677,7 +677,15 @@ pub linear struct Tray {
     name: str
     icon: Vec<u8>
     icon_size: i32
+    icon_name: str
     tip: str
+}
+
+/// The name of our icon in the icon theme, for the trays that ignore pixels. The others get none, because they would
+/// prefer it, and the drop would lose its margin.
+pub fn tray_icon_name(desktops: str) -> str {
+    for desktop in desktops.split(":") { if desktop == "Budgie" || desktop == "MATE" || desktop == "Unity" { return "murmur" } }
+    ""
 }
 
 /// Puts the icon in the tray. Waits up to two seconds for the session bus, and returns `None` without one.
@@ -688,6 +696,7 @@ pub fn Tray.start(argb: [u32], size: i32) -> Option<Tray> needs { std.sys.Env, s
     }
     let area = size.to_u64() * size.to_u64()
     let t = Tray.connect(tray_pixmap(argb[..area]), size)?
+    t.icon_name = tray_icon_name(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "")
     t.announce()
     .Some(move t)
 }
@@ -713,6 +722,7 @@ priv fn Tray.wrap(move bus: BusClient, move icon: Vec<u8>, size: i32) -> Tray ne
         name: "org.kde.StatusNotifierItem-${std.sys.Process.pid()}-1",
         icon: move icon,
         icon_size: size,
+        icon_name: "",
         tip: "Ready",
     }
 }
@@ -942,7 +952,7 @@ priv fn Tray.put_property(t: Tray, item: bool, prop: str, mut w: BusWriter) {
         "Id" => w.put_str_variant("s", "murmur"),
         "Title" => w.put_str_variant("s", "Murmur"),
         "Status" => w.put_str_variant("s", if item { "Active" } else { "normal" }),
-        "IconName" => w.put_str_variant("s", ""),
+        "IconName" => w.put_str_variant("s", t.icon_name),
         "TextDirection" => w.put_str_variant("s", "ltr"),
         "Menu" => w.put_str_variant("o", MENU_PATH),
         "Version" => {

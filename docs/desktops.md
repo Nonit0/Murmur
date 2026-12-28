@@ -1,6 +1,20 @@
 # Desktops
 
-Murmur types into Wayland and X11 apps on every desktop here. I use it on Hyprland 0.57. I tested the others in virtual machines, with KDE Plasma 6.8 and 6.3, GNOME 51 and 48, Sway 1.12, Wayfire 0.11, Niri 26.04, COSMIC 1.12, and labwc 0.20.
+Murmur types into Wayland and X11 apps on every desktop here. I use it on Hyprland 0.57. I tested the others in virtual machines, with KDE Plasma 6.8 and 6.3, GNOME 51 and 48, Sway 1.12, Wayfire 0.11, Niri 26.04, COSMIC 1.12, labwc 0.20, and the Ubuntu flavors below.
+
+## Ubuntu flavors
+
+I tested these flavors in the session they start by default, with 26.04.1 and 24.04.5.
+
+| Flavor | 26.04 | 24.04 |
+|---|---|---|
+| Ubuntu | Hold F9 | Press the key you bind to start and again to finish |
+| Kubuntu | Hold F9 | Hold Right Ctrl |
+| Xubuntu, Lubuntu, Ubuntu Cinnamon, Ubuntu MATE, and Ubuntu Unity | Hold Right Ctrl | Hold Right Ctrl |
+| Ubuntu Budgie | Press the key you bind to start and again to finish | Hold Right Ctrl |
+| Ubuntu Kylin | Hold Right Ctrl | Not tested |
+
+To hold a key on Ubuntu 24.04, choose **Ubuntu on Xorg** at the login screen. Murmur then works as on [Cinnamon and other X11 desktops](#cinnamon-and-other-x11-desktops).
 
 ## Hyprland
 
@@ -20,8 +34,21 @@ GNOME asks once whether Murmur may use F9 and Super+Alt+V. If you cancel, it ask
 
 - Murmur types through IBus, which most distributions install with GNOME. It becomes your input method while you dictate, and then puts yours back. During that time it sees which keys you press. It acts on Escape only and keeps nothing.
 - GNOME lets no app draw over the others, so there is no recorder. Murmur writes a line at the text cursor, or in the top left corner when no text field is in use.
-- GNOME has no tray. Open the window from the app list, or with `murmur open`.
+- GNOME has no tray. Open the window from the app list, or with `murmur open`. Ubuntu adds a tray.
 - Only the app in front may use the clipboard, so `murmur copy-last` does not work from a terminal. Copy the text from History.
+
+GNOME 46 lets no app ask for keys. In Settings, open **Keyboard** and **View and Customize Shortcuts**, and add a custom shortcut for `murmur toggle` and one for `murmur paste-last`. Press the first one to start, and again to finish.
+
+## Cinnamon and other X11 desktops
+
+These are Cinnamon, MATE, Xfce, LXQt, Unity, UKUI, Budgie 10.9, and the X11 sessions of KDE Plasma and GNOME. Hold Right Ctrl to dictate, and press Super+Alt+V to paste the last dictation. Murmur takes both keys by itself, and you can change them in Settings.
+
+- Where IBus runs, Murmur types through it. It becomes your input method while you dictate, and then puts yours back. During that time it sees which keys you press. It acts on Escape only and keeps nothing. Apps that do not use IBus get the text key by key.
+- Xfce and KDE Plasma use Ctrl+Escape themselves. When you cancel with Escape while you hold Right Ctrl, they act on it too.
+
+## Budgie
+
+Budgie 10.10 runs on labwc. In its Control Center, open **Keyboard**, and add a custom shortcut for `murmur toggle` and one for `murmur paste-last`. Press the first one to start, and again to finish. Budgie 10.9 is an X11 desktop.
 
 ## Sway
 

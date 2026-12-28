@@ -299,6 +299,17 @@ test "keys that Murmur types do not pass for a shortcut with the hold key" {
         assert x_shortcuts(b.x.pump(1.0)) == [(0, 1)]
         b.key(24, true)
         assert x_shortcuts(b.x.pump(2.0)) == [(3, 1)]
+        for code: u32 in [24u32, TEST_CTRL_R] { b.key(code, false) }
+        let _ = b.x.pump(3.0)
+        // The server keeps back what arrives while Escape is down. The next text starts afresh.
+        for text in ["qq", "q"] {
+            assert b.x.type_start(x_chars(text))
+            b.answer_step(0, 0x500)
+            assert b.x.type_step_at(2000.0)
+            b.x.type_stop()
+        }
+        for (code, down) in [(TEST_CTRL_R, true), (24, true), (24, false)] { b.key(code, down) }
+        assert x_shortcuts(b.x.pump(4.0)) == [(0, 1)] && b.x.echoes.is_empty()
         b.close()
     }
 }
@@ -346,6 +357,36 @@ test "grabs cover the locks, leave the hold modifier alone, and go when they cha
         // Another app may own a chord already. That costs the chord only.
         b.tell([X_BAD_ACCESS << 8 | b.x.seq << 16, 0, 0, 0, 0, 0, 0, 0])
         assert b.x.pump(1.0).is_empty() && b.x.is_open()
+        assert b.x.shared.contains(75) && b.x.shortcut_text(75) == "F9" && b.x.shortcut_text(9) == "Escape"
+        b.close()
+    }
+}
+
+test "the active window gets the grabs too, and its keys are no text for ours" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.panes[0].id = 0x400009
+        b.x.shortcuts_bind("Control_R", "SUPER + ALT + V")
+        let before = 0u32
+        for window in [0x500u32, 0x600u32] {
+            let _ = b.sent()
+            let reply = x_words([X_REPLY | (32u32 << 8), 1, X_ATOM, 0, 1, 0, 0, 0, window])
+            b.x.set_active(reply)
+            b.x.flush()
+            let moved: Vec<(u32, u32)> = []
+            for r in b.sent() { moved.push((r[0].to_u32(), x_u32(r, 4))) }
+            for (kind, on) in moved { assert (kind == X_UNGRAB_KEY.to_u32() && on == before) || (kind == X_GRAB_KEY.to_u32() && on == window) }
+            assert moved.len() == if before == 0 { 4 } else { 8 }
+            before = window
+        }
+        let _ = b.x.pump(1.0)
+        for code: u32 in [133u32, 64u32] { b.key(code, true) }
+        b.tell([X_EV_KEY | (55u32 << 8), 90, TEST_ROOT, before, 0, 0, 0, 0x48])
+        assert b.x.pump(2.0) == [[EV_SHORTCUT, 2, 1, 0, 0]]
+        b.tell([X_EV_KEY_UP | (55u32 << 8), 91, TEST_ROOT, before, 0, 0, 0, 0x48])
+        b.tell([X_EV_KEY | (55u32 << 8), 92, TEST_ROOT, 0x400009, 0, 0, 0, 0])
+        assert b.x.pump(3.0) == [[EV_KEY, 'v', 0, 0, 0], [EV_TEXT, 'v', 0, 0, 0]]
+        b.x.panes[0].id = 0
         b.close()
     }
 }

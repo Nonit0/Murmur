@@ -61,6 +61,9 @@ pub fn Desk.win_close(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0]
 pub fn Desk.win_move(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].win_move() } else { d.way[0].win_move() } }
 pub fn Desk.win_resize(mut d: Desk, edges: i32) needs { Platform } { if d.on_x11() { d.x11[0].win_resize(edges) } else { d.way[0].win_resize(edges) } }
 
+/// Sets the window's icon on X11. Wayland takes it from the desktop file.
+pub fn Desk.set_icon(mut d: Desk, argb: [u32], size: i32) { if d.on_x11() { d.x11[0].set_icon(tray_pixmap(argb), size) } }
+
 /// Brings an open window to the front. Wayland leaves that to the compositor.
 pub fn Desk.win_raise(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].win_raise() } }
 

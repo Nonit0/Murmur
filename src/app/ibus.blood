@@ -1,5 +1,5 @@
 /// Typing on GNOME, which lets no app press keys for another. Its input methods may write into the text field in use, so
-/// Murmur becomes one through IBus for as long as a dictation takes.
+/// Murmur becomes one through IBus for as long as a dictation takes. On X11 it does so for the apps that listen to IBus.
 namespace murmur
 
 priv const IBUS_DEST: str = "org.freedesktop.IBus"
@@ -13,6 +13,8 @@ priv const IBUS_PLAIN: str = "xkb:us::eng"
 priv const IBUS_NO_FIELD: str = "/InputContext_1"
 /// How long to wait for IBus itself, and for a text field to take focus.
 priv const IBUS_ANSWER_NS: u64 = 300000000
+/// How long the app in use may take to turn up once Murmur is the input method. On X11, many apps never do.
+priv const IBUS_TURN_UP_NS: u64 = 100000000
 /// How much text to write at once, and how long to wait before the next part. An app closes when one Wayland message brings
 /// it more than 4096 bytes, and GNOME drops a part that comes before it has passed on the last one.
 priv const IBUS_PART: (u64, u64) = (3000, 100000000)
@@ -35,6 +37,8 @@ pub enum IbusTyping {
 pub linear struct Ibus {
     bus: BusClient
     places: Vec<BusAddress>
+    /// When Murmur took over.
+    since: u64
     /// The input method to go back to. Empty until IBus names it.
     before: str
     before_serial: u32
@@ -60,7 +64,9 @@ pub linear struct Ibus {
 /// Where IBus listens, with the one for this desktop first.
 priv fn ibus_places() -> Vec<BusAddress> needs { std.sys.Env, std.sys.Fs } {
     let dir = std.path.join(config_root(), "ibus/bus")
-    let own = "-unix-${std.sys.Env.var("WAYLAND_DISPLAY") ?? ""}"
+    let screen = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    if screen.is_empty() && x_display(std.sys.Env.var("DISPLAY") ?? "") is .Some(x) { screen = x.1.clone() }
+    let own = "-unix-$screen"
     let first: Vec<BusAddress> = []
     let others: Vec<BusAddress> = []
     for entry in std.sys.Fs.list(dir) ?? [] {
@@ -72,10 +78,13 @@ priv fn ibus_places() -> Vec<BusAddress> needs { std.sys.Env, std.sys.Fs } {
     first
 }
 
-/// Reads the addresses in the file IBus leaves for its clients.
+/// Reads the addresses in the file IBus leaves for its clients. `fcitx5` leaves the same file, with a mark in its address,
+/// but takes no input method from another app.
 pub fn ibus_addresses(text: str) -> Vec<BusAddress> {
     let head = "IBUS_ADDRESS="
-    for line in text.lines() { if line.starts_with(head) { return bus_addresses(line[head.len()..]) } }
+    for line in text.lines() {
+        if line.starts_with(head) && !line.contains("fcitx_random_string") { return bus_addresses(line[head.len()..]) }
+    }
     []
 }
 
@@ -158,8 +167,9 @@ pub fn Ibus.open() -> Option<Ibus> needs { std.sys.Env, std.sys.Fs, std.sys.Unix
 }
 
 /// Does the same on a connection that has signed in. `places` is where to connect again at the end.
-pub fn Ibus.open_on(move bus: BusClient, move places: Vec<BusAddress>) -> Ibus needs { std.sys.Net, std.sys.Stdio } {
+pub fn Ibus.open_on(move bus: BusClient, move places: Vec<BusAddress>) -> Ibus needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let i = Ibus.wrap(move bus, move places)
+    i.since = std.sys.Clock.now()
     let _ = i.call("RegisterComponent", "v", ibus_component())
     i.take_over()
     i.bus.flush()
@@ -170,6 +180,7 @@ priv fn Ibus.wrap(move bus: BusClient, move places: Vec<BusAddress>) -> Ibus {
     Ibus {
         bus: move bus,
         places: move places,
+        since: 0,
         before: "",
         before_serial: 0,
         made: 0,
@@ -343,9 +354,10 @@ priv fn Ibus.in_field(mut i: Ibus) -> bool needs { std.sys.Net, std.sys.Poll, st
     bus_sig(mut r) == .Some("o") && bus_str(mut r) is .Some(path) && !path.ends_with(IBUS_NO_FIELD)
 }
 
-/// Begins writing `text` where the user's cursor is. Returns false when no text field takes focus in time.
-pub fn Ibus.type_text(mut i: Ibus, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let deadline = std.sys.Clock.now() + IBUS_ANSWER_NS
+/// Begins writing `text` where the user's cursor is. Returns false when no text field takes focus in time. With `or_keys`
+/// there is another way to type, so an app that has not turned up by now gets the text that way.
+pub fn Ibus.type_text(mut i: Ibus, text: str, or_keys: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let deadline = if or_keys { i.since + IBUS_TURN_UP_NS } else { std.sys.Clock.now() + IBUS_ANSWER_NS }
     // The user can have switched to another input method since the dictation began.
     if i.made > 0 && i.engine.is_empty() { i.take_over() }
     while !i.in_field() { if !i.bus.is_open() || !i.bus.wait(deadline) { return false } }
