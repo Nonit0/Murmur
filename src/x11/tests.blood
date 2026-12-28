@@ -327,25 +327,22 @@ test "typing waits for held modifiers and lends keys once" {
         assert b.x.type_start(x_chars("qÁq"))
         // Shift is down.
         b.answer_step(MOD_SHIFT, 0x500)
-        assert b.x.type_step() && b.faked().is_empty()
+        assert b.x.type_step_at(1000.0) && b.faked().is_empty()
         b.answer_step(0, 0x500)
-        assert b.x.type_step()
+        assert b.x.type_step_at(1000.0)
         let lent = b.sent()
         assert lent.len() == 3 && lent[2][0] == X_CHANGE_KEYS && x_u8(lent[2], 4) == 201 && x_u32(lent[2], 8) == 0xe1 && x_u32(lent[2], 12) == 0xc1
         // The apps get a moment to read the new keymap.
-        assert b.x.type_step() && b.sent().is_empty()
-        std.sys.Clock.sleep(std.time.millis(45))
+        assert b.x.type_step_at(1010.0) && b.sent().is_empty()
         // Another window has the focus for a moment.
         b.answer_step(0, 0x600)
-        assert b.x.type_step() && b.faked().is_empty()
-        for _ in 0..3 {
+        assert b.x.type_step_at(1045.0) && b.faked().is_empty()
+        for now in [1050.0f64, 1053.0, 1056.0] {
             b.answer_step(0, 0x500)
-            assert b.x.type_step()
-            std.sys.Clock.sleep(std.time.millis(3))
+            assert b.x.type_step_at(now)
         }
         assert b.faked() == [(24, true), (24, false), (50, true), (201, true), (201, false), (50, false), (24, true), (24, false)]
-        std.sys.Clock.sleep(std.time.millis(45))
-        assert !b.x.type_step()
+        assert !b.x.type_step_at(1100.0)
         // The key goes back once slow apps had their time.
         assert b.sent().is_empty() && b.x.next_due_ms(now_ms()).is_some()
         let _ = b.x.pump(now_ms() + X_LEND_MS + 1.0)
@@ -390,7 +387,7 @@ test "a server that refuses the cookie or hangs up ends the handshake" {
     }
 }
 
-/// Lets the app work for a while, and tells it that the keys in `held` are down.
+/// Lets the app take 30 steps, and tells it that the keys in `held` are down.
 priv fn run_app(mut a: App, peer: std.os.Fd, held: u32) -> Vec<(u32, bool)> needs { Platform } {
     let out: Vec<(u32, bool)> = []
     for _ in 0..30 {
@@ -405,7 +402,6 @@ priv fn run_app(mut a: App, peer: std.os.Fd, held: u32) -> Vec<(u32, bool)> need
             rx.consume(x_u16(rx, 2).to_u64() * 4)
         }
         if a.phase is .Idle { break }
-        std.sys.Clock.sleep(std.time.millis(3))
     }
     out
 }

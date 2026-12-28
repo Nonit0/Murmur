@@ -223,10 +223,12 @@ pub fn X11.type_cut(mut x: X11) -> TypeCut needs { std.sys.Clock } {
 }
 
 /// Presses the next key. Returns false once the last one has had time to arrive.
-pub fn X11.type_step(mut x: X11) -> bool needs { X11Os } {
+pub fn X11.type_step(mut x: X11) -> bool needs { X11Os } { x.type_step_at(now_ms()) }
+
+pub fn X11.type_step_at(mut x: X11, now: f64) -> bool needs { X11Os } {
     let taken = std.mem.replace(mut x.typist, .None)
     let .Some(t) = move taken else { return false }
-    let going = x.step_typist(mut t)
+    let going = x.step_typist(mut t, now)
     x.typist = .Some(move t)
     if !going || x.closed {
         x.type_stop()
@@ -236,8 +238,7 @@ pub fn X11.type_step(mut x: X11) -> bool needs { X11Os } {
     true
 }
 
-priv fn X11.step_typist(mut x: X11, mut t: XTypist) -> bool needs { X11Os } {
-    let now = now_ms()
+priv fn X11.step_typist(mut x: X11, mut t: XTypist, now: f64) -> bool needs { X11Os } {
     if now < t.ready { return true }
     if t.at == t.text.len() && !t.paste { return false }
     x.send_for(.Focus, XReq.new(X_GET_INPUT_FOCUS, 0u8))
