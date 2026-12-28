@@ -134,6 +134,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 - The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is. GNOME allows no recorder, so Murmur writes a line at the text cursor there.
 - On X11, Murmur lends unused keys to characters your layout has no key for, such as "á" or "€", and clears them five seconds later. An app that reads the keyboard layout only at startup can miss those characters. Turn off **Preserve clipboard** to paste there instead.
+- On X11, Qt 5 apps can show wrong letters when a text needs more characters than there are unused keys, such as Russian on a US layout. Turn off **Preserve clipboard** to paste there instead.
 - On Cinnamon, Right Super also opens the menu, and the text lands in its search box. Choose another key under **Hold to speak**.
 - On X11, text on the clipboard goes away when Murmur quits, and the scale follows `Xft.dpi` when Murmur starts.
 - The text fields in the Murmur window do not support input methods.
