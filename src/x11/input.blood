@@ -231,14 +231,14 @@ priv fn X11.start_typist(mut x: X11, text: [u32], paste: bool) -> bool needs { s
     x.give_back = 0.0
     // The server never reports what it got while one of our grabs lasted, such as the one for Escape.
     x.echoes.clear()
-    x.typist = .Some(XTypist { text: text.to_vec(), at: 0, until: 0, ready: 0.0, focus: 0, moved: 0.0, drained: false, paste, state: X_NO_SEQ, strokes: Map.new<u32, XStroke>() })
+    x.typist = .Some(XTypist { text: text.to_vec(), at: 0, until: 0, ready: 0.0, focus: 0, moved: 0.0, drained: false, unread: 0, paste, state: X_NO_SEQ, strokes: Map.new<u32, XStroke>() })
     true
 }
 
 pub fn X11.type_stop(mut x: X11) needs { std.sys.Clock } {
-    if x.typist.is_none() { return }
+    let unread: u64 = if x.typist is .Some(t) { t.unread } else { return }
     x.typist = .None
-    if !x.lent.is_empty() { x.give_back = now_ms() + X_LEND_MS }
+    if !x.lent.is_empty() { x.give_back = now_ms() + X_LEND_MS + unread.to_f64() * X_READ_MS }
 }
 
 pub fn X11.is_typing(x: X11) -> bool { x.typist.is_some() }
@@ -292,11 +292,26 @@ priv fn X11.step_typist(mut x: X11, mut t: XTypist, now: f64) -> bool needs { X1
         if x.keys is .Some(k) { t.strokes = k.strokes(state) }
     }
     if t.at == t.until && !x.cover(mut t, now) { return true }
-    let c = t.text[t.at]
-    t.at += 1
-    if x.stroke_of(t, c) is .Some(stroke) { x.tap(stroke) }
-    t.ready = now + if t.at == t.text.len() { X_KEYMAP_MS } else { X_KEY_MS }
+    x.tap_burst(mut t)
+    t.ready = now + if t.at == t.text.len() { X_KEYMAP_MS } else { X_BURST_MS }
     true
+}
+
+/// Presses the next few keys in one go. The server takes them together, so no key or focus change of the user gets between.
+/// A key that repeats waits for the next burst, because apps take two presses at the same moment for a held key.
+priv fn X11.tap_burst(mut x: X11, mut t: XTypist) {
+    let last: u32 = 0
+    for _ in 0..X_BURST {
+        if t.at == t.until { return }
+        let stroke = x.stroke_of(t, t.text[t.at])
+        if stroke is .Some(s) {
+            if s.code == last { return }
+            last = s.code
+            x.tap(s)
+        }
+        t.at += 1
+        t.unread += 1
+    }
 }
 
 /// Lets go of modifiers that no key holds. Sticky Keys keeps the hold key down until the next key, which would be ours.
@@ -361,7 +376,12 @@ priv fn X11.cover(mut x: X11, mut t: XTypist, now: f64) -> bool {
     }
     // The keys lent so far go around again, once every app has read them.
     t.drained = !t.drained
-    if t.drained { t.ready = now + X_RELEND_MS } else { x.unlend() }
+    if t.drained {
+        t.ready = now + X_RELEND_MS + t.unread.to_f64() * X_READ_MS
+        t.unread = 0
+    } else {
+        x.unlend()
+    }
     false
 }
 

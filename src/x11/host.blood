@@ -92,8 +92,11 @@ priv const X_FRAME_MS: f64 = 16.0
 priv const X_CHECK_KEYS_MS: f64 = 500.0
 /// Apps need a moment to read a changed keymap.
 priv const X_KEYMAP_MS: f64 = 40.0
-/// The gap between two keys. A server takes them far faster than an app can.
-priv const X_KEY_MS: f64 = 2.0
+/// How many keys go out together, and the gap to the next ones.
+priv const X_BURST: u64 = 16
+priv const X_BURST_MS: f64 = 2.0
+/// How long a slow app may take to read each key. The keys wait in its queue, but lent keys must not change meanwhile.
+priv const X_READ_MS: f64 = 2.0
 /// How long the window manager may take to name a new active window.
 priv const X_FOCUS_MS: f64 = 300.0
 /// Lent keys go back late, because a slow app looks characters up in the keymap of the moment.
@@ -167,6 +170,8 @@ priv struct XTypist {
     moved: f64
     /// The apps have had time to read every key lent so far.
     drained: bool
+    /// Keys pressed since the apps last had time to read them all.
+    unread: u64
     paste: bool
     /// The locks and layout that `strokes` counts on.
     state: u32
