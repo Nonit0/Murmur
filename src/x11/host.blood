@@ -118,10 +118,12 @@ priv const SYM_ESCAPE: u32 = 0xff1b
 priv const X_KEY_RIGHT_ALT: u32 = 108
 /// The key with the V on every Linux keyboard that has Latin letters.
 priv const X_KEY_V: u32 = 55
+/// The first key code. No keyboard has a key for it.
+priv const X_KEY_NONE: u32 = 8
 
 /// What an answer that nobody waits for is about.
 @derive(Copy)
-priv enum XWant { Frame { surface: u64 }, Keys, Active, Focus, Fcitx }
+priv enum XWant { Frame { surface: u64 }, Keys, Active, Focus, Fcitx, Layout }
 
 /// Major opcodes of the extensions Murmur uses. 0 means the server lacks one.
 @derive(Copy)
@@ -129,6 +131,7 @@ priv struct XExts {
     shape: u32 = 0
     randr: u32 = 0
     input: u32 = 0
+    input_event: u32 = 0
     xkb: u32 = 0
     xkb_event: u32 = 0
     keys: u32 = 0
@@ -233,6 +236,10 @@ pub linear struct X11 {
     more: bool
     keys: Option<XKeys>
     keys_stale: bool
+    /// The keyboard whose key went down last, or 0. Fake keys come from it.
+    keyboard: u32
+    /// The request that chose it for a text.
+    chosen: u32
     down: Vec<bool>
     checked: f64
     shortcuts: XShortcuts
@@ -330,6 +337,8 @@ pub fn X11.over(move sock: std.os.Fd, cookie: [u8]) -> X11 needs { std.sys.Clock
         more: false,
         keys: .None,
         keys_stale: false,
+        keyboard: 0,
+        chosen: X_NO_SEQ,
         down: Vec.filled<bool>(256, false),
         checked: 0.0,
         shortcuts: XShortcuts { hold: "", paste: "", hold_code: 0, paste_code: 0, escape_code: 0, paste_with: [], escape_on: false, grabs: [] },
@@ -376,10 +385,12 @@ priv fn X11.greet(mut x: X11) -> bool needs { X11Os } {
 /// Finds the extensions and atoms, reads the keymap, and starts listening for keys and focus.
 priv fn X11.prepare(mut x: X11) needs { X11Os } {
     let (xkb, xkb_event) = x.extension("XKEYBOARD")
+    let (input, input_event) = x.extension("XInputExtension")
     x.exts = XExts {
         shape: x.extension("SHAPE").0,
         randr: x.extension("RANDR").0,
-        input: x.extension("XInputExtension").0,
+        input,
+        input_event,
         xkb,
         xkb_event,
         keys: x.extension("XTEST").0,
@@ -606,6 +617,11 @@ priv fn X11.on_error(mut x: X11, packet: [u8]) needs { std.sys.Stdio } {
     let seq = x_u16(packet, 2)
     if seq == x.awaited { x.awaited = X_NO_SEQ }
     let _ = x.wants.remove(seq)
+    if seq == x.chosen && x.keyboard != 0 {
+        // It was unplugged since.
+        x.keyboard = 0
+        x.choose_keyboard()
+    }
     if x.grab_seqs.remove(seq) is .Some(code) && x_u8(packet, 1) == X_BAD_ACCESS && x.shared.insert(code) {
         log("another app acts on ${x.shortcut_text(code)} too")
     }
@@ -624,6 +640,7 @@ priv fn X11.on_reply(mut x: X11, packet: [u8]) {
         .Active => x.set_active(packet),
         .Focus => x.focus = x_u32(packet, 8),
         .Fcitx => x.fcitx = x_u32(packet, 8) != 0,
+        .Layout => x.take_keys(packet),
         .Keys => {
             let code = x.shortcuts.hold_code
             if (x_u8(packet, 8 + (code / 8).to_u64()) >> (code % 8)) & 1 == 0 { x.key_up(code) }
@@ -668,7 +685,10 @@ priv fn X11.on_key(mut x: X11, kind: u32, e: [u8]) {
         let (code, down) = (x_u32(e, 16), x_u16(e, 8) == X_RAW_PRESS)
         if !x.echoes.is_empty() && x.echoes[0] == (code, down) {
             let _ = x.echoes.try_remove(0)
-        } else if down { x.key_down(code) } else if x_u16(e, 8) == X_RAW_RELEASE { x.key_up(code) }
+        } else if down {
+            x.keyboard = x_u16(e, 20)
+            x.key_down(code)
+        } else if x_u16(e, 8) == X_RAW_RELEASE { x.key_up(code) }
         return
     }
     x.time = x_u32(e, 4)
