@@ -572,10 +572,11 @@ priv fn App.set_ibus(mut a: App, move next: Option<Ibus>) needs { Platform } {
     debug("gave the input method back in ${std.f64.round(now_ms() - began)} ms")
 }
 
-/// Becomes the input method where that is the only way to type. Returns false on any other desktop.
+/// Becomes the input method on GNOME, where that is the only way to type, and on X11, where apps that take their keys from
+/// IBus mix up letters that come fast. Returns false where IBus does not run, and on any other desktop.
 priv fn App.open_ibus(mut a: App) -> bool needs { Platform } {
     if a.ibus.is_some() { return true }
-    if !(a.way.type_way([]) is .None) { return false }
+    if !a.way.on_x11() && !(a.way.type_way([]) is .None) { return false }
     let began = now_ms()
     let opened = Ibus.open()
     if move opened is .Some(i) {
@@ -584,7 +585,7 @@ priv fn App.open_ibus(mut a: App) -> bool needs { Platform } {
         debug("became an input method in ${std.f64.round(now_ms() - began)} ms")
         return true
     }
-    log("cannot type here, because IBus does not run")
+    if !a.way.on_x11() { log("cannot type here, because IBus does not run") }
     false
 }
 
@@ -618,7 +619,7 @@ priv fn App.write_text(mut a: App, text: str) -> bool needs { Platform } {
     if !a.open_ibus() { return false }
     let taken = std.mem.replace(mut a.ibus, .None)
     let .Some(i) = move taken else { return false }
-    let ok = i.type_text(text)
+    let ok = i.type_text(text, a.way.on_x11())
     a.set_ibus(.Some(move i))
     ok
 }
@@ -1576,7 +1577,7 @@ priv fn App.start_typing(mut a: App) needs { Platform } {
     let way = a.way.type_way(keys)
     if way is .PasteOnly { debug("KWin cannot type this text, so it gets pasted") }
     a.pasting = !(way is .None) && (way is .PasteOnly || !a.settings.preserve_clipboard) && a.lend_text(text) && a.way.type_paste()
-    if a.pasting || (way is .Keys && a.way.type_start(keys)) || a.write_text(text) { return }
+    if a.pasting || (a.way.on_x11() && a.write_text(text)) || (way is .Keys && a.way.type_start(keys)) || a.write_text(text) { return }
     if a.ibus.is_some() {
         log("no text field has focus")
         a.settle()
@@ -1617,6 +1618,7 @@ pub fn App.focus_moved(mut a: App, window: str) needs { Platform } {
     if a.phase is .Ending | .Transcribing { a.focus_changed = true }
     if a.phase is .Typing {
         a.way.type_stop()
+        let _ = a.write_cut()
         a.prevent_insertion()
     }
 }

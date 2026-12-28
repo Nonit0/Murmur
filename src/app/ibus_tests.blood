@@ -209,7 +209,7 @@ test "text is written in parts, and what finds no text field comes back" {
                 f.answer_field(6, TEST_FIELD)
                 let state = IbusTyping.Busy
                 provide { std.sys.Clock.Test } {
-                    assert i.type_text(text)
+                    assert i.type_text(text, false)
                     assert i.type_step() is .Busy
                     let asked: u32 = 6
                     while state is .Busy {
@@ -245,7 +245,12 @@ test "text stays out when no text field takes focus" {
             ok = true
             let _ = bus_inbox(f.peer)
             f.answer_field(6, "/org/freedesktop/IBus/InputContext_1")
-            assert !i.type_text("hello")
+            assert !i.type_text("hello", false)
+            // Where keys can do the job instead, they do it at once.
+            i.since = 0
+            f.answer_field(i.bus.serial + 1, "/org/freedesktop/IBus/InputContext_1")
+            let began = std.sys.Clock.now()
+            assert !i.type_text("hello", true) && std.sys.Clock.now() - began < IBUS_TURN_UP_NS
             assert (bus_inbox(f.peer).filter { m => m.member == "CommitText" }).is_empty()
             i.close()
         }
@@ -276,6 +281,7 @@ test "the address of IBus comes from the file it leaves" {
     let file = "# This file is created by ibus-daemon.\n# Do not change it.\nIBUS_ADDRESS=unix:path=/home/x/.cache/ibus/dbus-Ab1,guid=5\nIBUS_DAEMON_PID=812\n"
     assert ibus_addresses(file) == [BusAddress.Path { path: "/home/x/.cache/ibus/dbus-Ab1" }]
     assert ibus_addresses("IBUS_DAEMON_PID=812\n").is_empty()
+    assert ibus_addresses("IBUS_ADDRESS=unix:path=/run/user/1000/bus,fcitx_random_string=dcac96a6\nIBUS_DAEMON_PID=2051\n").is_empty()
 }
 
 test "the recorder reads as one line of text" {
