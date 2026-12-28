@@ -6,6 +6,8 @@ pub const DBUS_RETURN: u8 = 2
 pub const DBUS_ERROR: u8 = 3
 pub const DBUS_SIGNAL: u8 = 4
 pub const DBUS_NO_REPLY: u8 = 1
+/// Keeps the bus from starting a service that has stopped.
+pub const DBUS_NO_AUTO_START: u8 = 2
 
 priv const DBUS_MAX_FIELDS: u64 = 67108864
 priv const DBUS_MAX_MESSAGE: u64 = 134217728

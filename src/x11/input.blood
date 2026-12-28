@@ -5,9 +5,13 @@ namespace murmur
 pub fn X11.read_keys(mut x: X11) needs { X11Os } {
     x.keys_stale = false
     if x.exts.xkb == 0 { return }
-    // Key types, symbols, and the modifier map.
-    let reply = x.ask(XReq.of(x.exts.xkb.to_u8(), 8u8, [X_USER_KEYBOARD | (7u32 << 16), 0, 0, 0, 0, 0]))
-    let .Some(got) = reply else { return }
+    if x.ask(x.keys_request()) is .Some(got) { x.take_keys(got) }
+}
+
+/// Asks for key types, symbols, and the modifier map.
+priv fn X11.keys_request(x: X11) -> XReq { XReq.of(x.exts.xkb.to_u8(), 8u8, [X_USER_KEYBOARD | (7u32 << 16), 0, 0, 0, 0, 0]) }
+
+pub fn X11.take_keys(mut x: X11, got: [u8]) {
     if XKeys.read(got) is .Some(keys) {
         x.set_aside_lent(mut keys)
         x.keys = .Some(keys)
@@ -215,7 +219,7 @@ pub fn X11.set_active(mut x: X11, got: [u8]) {
 }
 
 /// Begins typing. Returns false when the server takes no fake keys.
-pub fn X11.type_start(mut x: X11, text: [u32]) -> bool needs { std.sys.Clock } { x.start_typist(text, false) }
+pub fn X11.type_start(mut x: X11, text: [u32]) -> bool needs { X11Os } { x.start_typist(text, false) }
 
 /// Begins a paste of the clipboard. Terminals paste the selection with the same keys, so it holds the text as well.
 pub fn X11.type_paste(mut x: X11) -> bool needs { X11Os } {
@@ -225,20 +229,94 @@ pub fn X11.type_paste(mut x: X11) -> bool needs { X11Os } {
     x.owns_primary && x.owns_clipboard && x.start_typist([], true)
 }
 
-priv fn X11.start_typist(mut x: X11, text: [u32], paste: bool) -> bool needs { std.sys.Clock } {
+priv fn X11.start_typist(mut x: X11, text: [u32], paste: bool) -> bool needs { X11Os } {
     x.type_stop()
     if x.closed || x.exts.keys == 0 || x.code_of([SYM_SHIFT_L]) == 0 { return false }
     x.give_back = 0.0
     // The server never reports what it got while one of our grabs lasted, such as the one for Escape.
     x.echoes.clear()
-    x.typist = .Some(XTypist { text: text.to_vec(), at: 0, until: 0, ready: 0.0, focus: 0, moved: 0.0, drained: false, paste, state: X_NO_SEQ, strokes: Map.new<u32, XStroke>() })
+    x.choose_keyboard()
+    let (reader, careful) = if paste { (0u32, false) } else { x.find_reader() }
+    x.typist = .Some(XTypist {
+        text: text.to_vec(),
+        at: 0,
+        until: 0,
+        ready: 0.0,
+        focus: 0,
+        moved: 0.0,
+        drained: false,
+        unread: 0,
+        reader,
+        asked: 0.0,
+        careful,
+        last: 0,
+        paste,
+        state: X_NO_SEQ,
+        strokes: Map.new<u32, XStroke>(),
+    })
     true
 }
 
+/// The server has a keyboard of its own for fake keys, but that one can have another layout than the user's. So the keys
+/// come from the keyboard used last. Letting go of a key makes the layout of its keyboard the current one, and no app hears
+/// of a key that was not down.
+pub fn X11.choose_keyboard(mut x: X11) {
+    x.fake_key(X_KEY_NONE, false)
+    x.chosen = x.seq
+    x.send_for(.Layout, x.keys_request())
+}
+
+/// The active window, if its app answers pings, and whether every key has to wait for that. Fcitx sees each key before the
+/// app does, and Qt apps can mix up keys that wait for it together.
+priv fn X11.find_reader(mut x: X11) -> (u32, bool) needs { X11Os } {
+    if x.active == 0 { return (0, false) }
+    x.send_for(.Fcitx, XReq.of(X_GET_SELECTION_OWNER, 0u8, [x.atom("@server=fcitx")]))
+    let (_, protocols) = x.property(x.active, x.atom("WM_PROTOCOLS"), false)
+    for i in 0..protocols.len() / 4 {
+        if x_u32(protocols, i * 4) != x.atom("_NET_WM_PING") { continue }
+        if x.fcitx { debug("Fcitx runs, so every key waits for the app") }
+        x.watch_root(X_PROPERTY_EVENTS | X_PONG_EVENTS)
+        return (x.active, x.fcitx)
+    }
+    (0, false)
+}
+
+/// Asks the app to answer once it has read every key so far. Returns false when it is not known to answer.
+priv fn X11.ping(mut x: X11, mut t: XTypist, now: f64) -> bool {
+    if t.reader == 0 { return false }
+    x.pings += 1
+    x.answered = false
+    t.asked = now
+    let e = std.bytes.Bytes.new()
+    for v in [X_EV_CLIENT | (32u32 << 8), t.reader, x.atom("WM_PROTOCOLS"), x.atom("_NET_WM_PING"), x.pings, t.reader, 0, 0] { e.push_u32_le(v) }
+    x.send_event(t.reader, 0, e)
+    true
+}
+
+/// Whether the app still has keys to read. One that takes too long is not asked again.
+priv fn X11.is_reading(mut x: X11, mut t: XTypist, now: f64) -> bool needs { std.sys.Stdio } {
+    if t.asked == 0.0 { return false }
+    if !x.answered {
+        if now < t.asked + X_PONG_MS { return true }
+        log("the app takes long to read its keys, so the rest goes out without waiting")
+        x.forget_reader(mut t)
+    }
+    t.asked = 0.0
+    false
+}
+
+priv fn X11.forget_reader(mut x: X11, mut t: XTypist) {
+    if t.reader == 0 { return }
+    t.reader = 0
+    t.careful = false
+    x.watch_root(X_PROPERTY_EVENTS)
+}
+
 pub fn X11.type_stop(mut x: X11) needs { std.sys.Clock } {
-    if x.typist.is_none() { return }
-    x.typist = .None
-    if !x.lent.is_empty() { x.give_back = now_ms() + X_LEND_MS }
+    let taken = std.mem.replace(mut x.typist, .None)
+    let .Some(t) = move taken else { return }
+    x.forget_reader(mut t)
+    if !x.lent.is_empty() { x.give_back = now_ms() + X_LEND_MS + t.unread.to_f64() * X_READ_MS }
 }
 
 pub fn X11.is_typing(x: X11) -> bool { x.typist.is_some() }
@@ -270,7 +348,7 @@ pub fn X11.type_step_at(mut x: X11, now: f64) -> bool needs { X11Os } {
 }
 
 priv fn X11.step_typist(mut x: X11, mut t: XTypist, now: f64) -> bool needs { X11Os } {
-    if now < t.ready { return true }
+    if now < t.ready || x.is_reading(mut t, now) { return true }
     if t.at == t.text.len() && !t.paste { return false }
     x.send_for(.Focus, XReq.new(X_GET_INPUT_FOCUS, 0u8))
     let .Some(got) = x.ask(XReq.of(x.exts.xkb.to_u8(), 4u8, [X_USER_KEYBOARD])) else { return false }
@@ -292,11 +370,36 @@ priv fn X11.step_typist(mut x: X11, mut t: XTypist, now: f64) -> bool needs { X1
         if x.keys is .Some(k) { t.strokes = k.strokes(state) }
     }
     if t.at == t.until && !x.cover(mut t, now) { return true }
-    let c = t.text[t.at]
-    t.at += 1
-    if x.stroke_of(t, c) is .Some(stroke) { x.tap(stroke) }
-    t.ready = now + if t.at == t.text.len() { X_KEYMAP_MS } else { X_KEY_MS }
+    let pressed = x.tap_burst(mut t)
+    let ends = t.at == t.text.len()
+    // Lent keys go back only after the app has read the whole text.
+    let asks = if t.careful { pressed } else { ends && !x.lent.is_empty() }
+    let waits = asks && x.ping(mut t, now)
+    t.ready = now + if ends { X_KEYMAP_MS } else if waits { 0.0 } else { X_BURST_MS }
     true
+}
+
+/// Presses the next few keys in one go. The server takes them together, so no key or focus change of the user gets between.
+/// A key that repeats waits for the next burst, because apps take two presses at the same moment for a held key. Returns
+/// whether any key went out.
+priv fn X11.tap_burst(mut x: X11, mut t: XTypist) -> bool {
+    let pressed = false
+    if !t.careful { t.last = 0 }
+    for _ in 0..if t.careful { 1u64 } else { X_BURST } {
+        if t.at == t.until { break }
+        let stroke = x.stroke_of(t, t.text[t.at])
+        if stroke is .Some(s) {
+            if s.code == std.mem.replace(mut t.last, s.code) {
+                t.last = 0
+                break
+            }
+            x.tap(s)
+            pressed = true
+        }
+        t.at += 1
+        t.unread += 1
+    }
+    pressed
 }
 
 /// Lets go of modifiers that no key holds. Sticky Keys keeps the hold key down until the next key, which would be ours.
@@ -332,36 +435,40 @@ priv fn X11.stroke_of(x: X11, t: XTypist, c: u32) -> Option<XStroke> {
 priv fn X11.cover(mut x: X11, mut t: XTypist, now: f64) -> bool {
     let free: Vec<u32> = []
     if x.keys is .Some(k) { free = k.spares() }
-    for (code, _) in x.lent { free.retain(|f| f != code) }
-    let fresh: Vec<(u32, u32)> = []
-    let used: u64 = 0
+    // Once the apps have read them all, lent keys go around again. Those the text needs soon stay, because every change of
+    // the keymap costs all apps time.
+    let again = std.mem.replace(mut t.drained, false)
+    let old: Vec<(u32, u32)> = if again { std.mem.take(mut x.lent) } else { [] }
+    let fresh: Vec<u32> = []
     while t.until < t.text.len() {
         let c = t.text[t.until]
         let low = lent_char(c)
-        if !is_printable(c) || x.stroke_of(t, c).is_some() || fresh.any(|f| f.1 == low) {
-            t.until += 1
-            continue
+        if is_printable(c) && x.stroke_of(t, c).is_none() && !fresh.contains(low) {
+            if x.lent.len() + fresh.len() >= free.len() { break }
+            let has = old.filter(|l| l.1 == low)
+            if has.is_empty() { fresh.push(low) } else { x.lent.push(has[0]) }
         }
-        if used == free.len() { break }
-        fresh.push((free[used], low))
-        used += 1
         t.until += 1
     }
-    if !fresh.is_empty() {
-        x.lend(fresh)
-        for f in fresh { x.lent.push(f) }
+    for l in x.lent { free.retain(|f| f != l.0) }
+    let given: Vec<(u32, u32)> = []
+    for low in fresh { given.push((free[given.len()], low)) }
+    for l in old { if !x.lent.contains(l) && !given.any(|g| g.0 == l.0) { x.lent.push(l) } }
+    for g in given { x.lent.push(g) }
+    if !given.is_empty() {
+        x.lend(given)
         t.ready = now + X_KEYMAP_MS
         return false
     }
     if t.until > t.at { return true }
-    if x.lent.is_empty() {
+    if again || x.lent.is_empty() {
         // No key is free at all, so this character is left out.
         t.until += 1
         return true
     }
-    // The keys lent so far go around again, once every app has read them.
-    t.drained = !t.drained
-    if t.drained { t.ready = now + X_RELEND_MS } else { x.unlend() }
+    t.drained = true
+    if !x.ping(mut t, now) { t.ready = now + X_RELEND_MS + t.unread.to_f64() * X_READ_MS }
+    t.unread = 0
     false
 }
 
@@ -383,7 +490,9 @@ priv fn X11.press(mut x: X11, code: u32, down: bool) {
 
 pub fn X11.fake_key(mut x: X11, code: u32, down: bool) {
     let kind = if down { X_EV_KEY } else { X_EV_KEY_UP }
-    x.send(XReq.of(x.exts.keys.to_u8(), 2u8, [kind | (code << 8), 0, 0, 0, 0, 0, 0, 0]))
+    // Events of the input extension name their keyboard. They count from a press at 1.
+    if x.keyboard != 0 { kind += x.exts.input_event - 1 }
+    x.send(XReq.of(x.exts.keys.to_u8(), 2u8, [kind | (code << 8), 0, 0, 0, 0, 0, 0, x.keyboard << 24]))
 }
 
 /// Gives keys their characters. Keys in a row share a request, because every request makes all apps read the keymap.
@@ -405,15 +514,11 @@ priv fn X11.lend(mut x: X11, keys: [(u32, u32)]) {
     }
 }
 
-priv fn X11.unlend(mut x: X11) {
+/// Clears the lent keys.
+pub fn X11.return_keys(mut x: X11) {
+    x.give_back = 0.0
     let none: Vec<(u32, u32)> = []
     for (code, _) in x.lent { none.push((code, 0)) }
     x.lent.clear()
     x.lend(none)
-}
-
-/// Clears the lent keys.
-pub fn X11.return_keys(mut x: X11) {
-    x.give_back = 0.0
-    x.unlend()
 }

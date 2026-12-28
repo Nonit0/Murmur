@@ -3,7 +3,7 @@
 [![CI](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/ci.yml)
 [![Blood Security](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml/badge.svg)](https://github.com/mattmartinez/Murmur/actions/workflows/blood-security.yml)
 [![Latest release](https://img.shields.io/github/v/release/mattmartinez/Murmur?style=flat-square&label=release&color=2da44e)](https://github.com/mattmartinez/Murmur/releases/latest)
-[![Blood 0.0.24](https://img.shields.io/badge/Blood-0.0.24-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
+[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
 [![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
 
 Murmur is background dictation for Linux desktops on Wayland or X11, written in [Blood](https://github.com/anomalyco/blood). Hold a key, speak, and release. The text appears at your cursor.
@@ -53,6 +53,20 @@ On other Arch desktops, start the service. Sway, Wayfire, and labwc start Murmur
 Both start Murmur now and at every login. On Omarchy, **Right Alt** also works as a hold key and **Alt+Space** toggles dictation.
 
 To remove Murmur from Omarchy and keep your models, settings, and history, run `omarchy-remove-dictation-murmur`.
+
+## Install on Ubuntu or Debian
+
+You need Ubuntu 24.04, Debian 13, or a newer version.
+
+	wget -O murmur.deb https://github.com/mattmartinez/Murmur/releases/latest/download/murmur-dictation_amd64.deb
+	sudo apt install ./murmur.deb
+
+Open Murmur from your app list. From then on it starts at every login. The table of [Ubuntu flavors](docs/desktops.md#ubuntu-flavors) shows the dictation key on each of them.
+
+To update, run the same two commands and log in again. If you installed Murmur from the archive before, remove that copy first.
+
+	systemctl --user disable --now murmur.service
+	rm ~/.local/bin/murmur ~/.local/share/systemd/user/murmur.service ~/.local/share/applications/io.github.mattmartinez.Murmur.desktop
 
 ## Install on other distributions
 
@@ -133,7 +147,7 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 ## Limits
 
 - The recorder stays at the bottom of the screen, because Wayland does not say where the text cursor is. GNOME allows no recorder, so Murmur writes a line at the text cursor there.
-- In X11 apps that do not use IBus, Murmur lends unused keys to characters your layout has no key for, such as "á" or "€", and clears them five seconds later. An app that reads the keyboard layout only at startup can miss those characters. A Qt 5 app can show wrong letters when a text needs more characters than there are unused keys, such as Russian on a US layout. Turn off **Preserve clipboard** to paste there instead.
+- In X11 apps that do not use IBus, Murmur lends unused keys to characters your layout has no key for, such as "á" or "€", and clears them five seconds later. An app that reads the keyboard layout only at startup can miss those characters. Turn off **Preserve clipboard** to paste there instead.
 - On Cinnamon, Right Super also opens the menu, and the text lands in its search box. Choose another key under **Hold to speak**.
 - On X11, text on the clipboard goes away when Murmur quits, and the scale follows `Xft.dpi` when Murmur starts.
 - The text fields in the Murmur window do not support input methods.
@@ -144,14 +158,14 @@ Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 
 Murmur is pure Blood, from the PipeWire, Wayland, and X11 clients to speech recognition. On NVIDIA GPUs it generates its own kernels and loads them through the driver, so you do not need the CUDA toolkit.
 
-Install [Blood](https://github.com/anomalyco/blood) 0.0.24 and Clang 19 or newer.
+Install [Blood](https://github.com/anomalyco/blood) 0.0.25 and Clang 19 or newer.
 
 	export PATH="$HOME/.blood/bin:$PATH"
 	blood pkg fetch
 	blood test
 	blood build --release -o ./murmur
 
-Run `tools/package-arch.sh` to build the release archive and the Arch package.
+Run `tools/package-arch.sh` to build the release archive and the Arch package, and then `tools/package-deb.sh` to build the Debian package.
 
 ## Contributing
 

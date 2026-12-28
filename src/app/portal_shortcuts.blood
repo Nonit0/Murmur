@@ -275,9 +275,11 @@ pub fn PortalShortcuts.configure(mut p: PortalShortcuts) -> bool needs { std.sys
 /// Closes the portal session and releases the D-Bus connection.
 pub fn PortalShortcuts.close(move p: PortalShortcuts) needs { std.sys.Net, std.sys.Stdio } {
     if p.bus.is_open() && !p.session.is_empty() {
+        // GNOME stops the portal at logout. Without this flag the call starts it again, and after a quick login the portal
+        // then answers nobody.
         let _ = p.bus.post(BusMsg {
             kind: DBUS_CALL,
-            flags: DBUS_NO_REPLY,
+            flags: DBUS_NO_REPLY | DBUS_NO_AUTO_START,
             path: p.session.clone(),
             iface: PORTAL_SES_IFACE,
             member: "Close",

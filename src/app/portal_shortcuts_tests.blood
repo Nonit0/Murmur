@@ -204,6 +204,9 @@ test "an older portal works without a name, and has no dialog to change a key" {
             assert p.paste_key() == ""
             assert !p.configure()
             p.close()
+            // The portal may have stopped by now, and the goodbye must not start it.
+            let sent = bus_inbox(f.peer)
+            assert sent[sent.len() - 1].member == "Close" && sent[sent.len() - 1].flags == 3
         }
         let FakePortal { peer, .. } = move f
         std.sys.Net.close(move peer) ?? ()

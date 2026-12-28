@@ -239,6 +239,14 @@ priv fn XBench.answer(b: XBench, items: [u32]) needs { X11Test } {
     b.tell(all)
 }
 
+/// Begins a text, and leaves out what every text asks for first.
+priv fn XBench.begin(mut b: XBench, text: str) -> bool needs { X11Test } {
+    let going = b.x.type_start(x_chars(text))
+    b.x.flush()
+    let _ = b.sent()
+    going
+}
+
 /// Answers for one key of a text with the window that has the focus, and the modifiers that keys hold.
 priv fn XBench.answer_step(b: XBench, held: u32, focus: u32) needs { X11Test } { b.answer_state(held, 0, focus) }
 
@@ -246,6 +254,19 @@ priv fn XBench.answer_step(b: XBench, held: u32, focus: u32) needs { X11Test } {
 priv fn XBench.answer_state(b: XBench, held: u32, stuck: u32, focus: u32) needs { X11Test } {
     b.answer([focus])
     b.tell([X_REPLY | ((b.x.seq + 2) << 16), 0, held | stuck | (held << 8) | (stuck << 16), 0, 0, 0, 0, 0])
+}
+
+/// Answers that the active window takes pings, and that `fcitx` owns the selection of Fcitx. A text first chooses its
+/// keyboard with two requests.
+priv fn XBench.answer_reader(b: XBench, fcitx: u32) needs { X11Test } {
+    b.tell([X_REPLY | ((b.x.seq + 3) << 16), 0, fcitx, 0, 0, 0, 0, 0])
+    b.tell([X_REPLY | (32u32 << 8) | ((b.x.seq + 4) << 16), 2, X_ATOM, 0, 2, 0, 0, 0, b.x.atom("WM_DELETE_WINDOW"), b.x.atom("_NET_WM_PING")])
+}
+
+/// The app has read everything up to ping `n`.
+priv fn XBench.pong(mut b: XBench, n: u32) needs { X11Test } {
+    b.tell([X_EV_CLIENT | 0x80 | (32u32 << 8), TEST_ROOT, b.x.atom("WM_PROTOCOLS"), b.x.atom("_NET_WM_PING"), n, 0x700, 0, 0])
+    let _ = b.x.pump(now_ms())
 }
 
 /// The opcodes and contents of what the client has written.
@@ -437,7 +458,7 @@ test "the paste chord works where the first layout, or every layout, has no lati
 test "typing waits for held modifiers and lends keys once" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         let b = XBench.open()?
-        assert b.x.type_start(x_chars("qÁq"))
+        assert b.begin("qÁqq")
         // Shift is down.
         b.answer_step(MOD_SHIFT, 0x500)
         assert b.x.type_step_at(1000.0) && b.faked().is_empty()
@@ -450,17 +471,137 @@ test "typing waits for held modifiers and lends keys once" {
         // Another window has the focus for a moment.
         b.answer_step(0, 0x600)
         assert b.x.type_step_at(1045.0) && b.faked().is_empty()
-        for now in [1050.0f64, 1053.0, 1056.0] {
-            b.answer_step(0, 0x500)
-            assert b.x.type_step_at(now)
-        }
+        // The keys go out together, except for one that repeats.
+        b.answer_step(0, 0x500)
+        assert b.x.type_step_at(1050.0)
         assert b.faked() == [(24, true), (24, false), (50, true), (201, true), (201, false), (50, false), (24, true), (24, false)]
+        b.answer_step(0, 0x500)
+        assert b.x.type_step_at(1053.0) && b.faked() == [(24, true), (24, false)]
         assert !b.x.type_step_at(1100.0)
         // The key goes back once slow apps had their time.
         assert b.sent().is_empty() && b.x.next_due_ms(now_ms()).is_some()
-        let _ = b.x.pump(now_ms() + X_LEND_MS + 1.0)
+        assert (b.x.next_due_ms(now_ms()) ?? 0.0) > X_LEND_MS
+        let _ = b.x.pump(now_ms() + X_LEND_MS + 100.0)
         let back = b.sent()
         assert back.len() == 1 && back[0][0] == X_CHANGE_KEYS && x_u32(back[0], 8) == 0
+        b.close()
+    }
+}
+
+test "a lent key goes around again unless the text needs its character soon" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        for elsewhere in [false, true] {
+            let b = XBench.open()?
+            // Only two keys are free.
+            let taken: Vec<(u32, u32, u32, u32)> = []
+            for code in 8u32..200u32 { if !small_keys().any(|k| k.0 == code) { taken.push((code, 0, 0xf8, 0xd8)) } }
+            b.x.keys = XKeys.read(keymap_with(taken))
+            assert b.begin("áéíáé")
+            for now in [1000.0f64, 1040.0, 1042.0] {
+                b.answer_step(0, 0x500)
+                assert b.x.type_step_at(now)
+            }
+            assert b.faked() == [(201, true), (201, false), (200, true), (200, false)]
+            assert b.x.type_step_at(1043.0) && b.sent().is_empty()
+            if elsewhere {
+                // Another layout has the third character, so no key changes.
+                taken.push((199, 0, 0xed, 0xcd))
+                b.x.keys = XKeys.read(keymap_with(taken))
+                b.answer_step(MOD_LOCK, 0x500)
+                assert b.x.type_step_at(2000.0) && b.x.lent == [(201, 0xe1), (200, 0xe9)]
+                assert b.faked().filter(|k| k.1 && k.0 != 50) == [(199, true), (201, true), (200, true)]
+            } else {
+                b.answer_step(0, 0x500)
+                assert b.x.type_step_at(2000.0) && b.x.lent == [(201, 0xe1), (200, 0xed)]
+                let change = b.sent()[2]
+                assert change[0] == X_CHANGE_KEYS && change[1] == 1u8 && x_u8(change, 4) == 200 && x_u32(change, 8) == 0xed
+                b.answer_step(0, 0x500)
+                assert b.x.type_step_at(2040.0) && b.faked() == [(200, true), (200, false), (201, true), (201, false)]
+            }
+            b.close()
+        }
+    }
+}
+
+test "fake keys come from the keyboard used last, with its own layout" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.exts.input_event = 66
+        b.tell([X_EV_GENERIC | (TEST_XI << 8), 0, X_RAW_PRESS, 0, 24, 7, 0, 0])
+        let _ = b.x.pump(1.0)
+        for (text, unplugged) in [("q", false), ("v", true)] {
+            assert b.x.type_start(x_chars(text))
+            b.x.flush()
+            let asked = b.sent()
+            // Lets go of a key that is not down, and asks which layout counts now.
+            assert asked.len() == 2 && (x_u8(asked[0], 4), x_u8(asked[0], 5), x_u8(asked[0], 35)) == (68, 8, 7) && asked[1][0] == TEST_XKB.to_u8()
+            if unplugged {
+                // The server's own keyboard takes over.
+                b.tell([(4u32 << 8) | (b.x.chosen << 16), 0, 0, 0, 0, 0, 0, 0])
+                let _ = b.x.pump(2.0)
+                let again = b.sent()
+                assert b.x.keyboard == 0 && again.len() == 2 && (x_u8(again[0], 4), x_u8(again[0], 5)) == (3, 8)
+            }
+            let map = keymap_with([(24, 0, 'a', 'A'), (38, 0, text.byte(0).to_u32(), 0)])
+            map[2] = (b.x.seq & 0xff).to_u8()
+            map[3] = (b.x.seq >> 8).to_u8()
+            std.sys.Net.send(b.peer, map) ?? ()
+            b.answer_step(0, 0x500)
+            assert b.x.type_step_at(1000.0)
+            let keys = b.sent().filter(|r| r[0] == 132u8)
+            assert keys.len() == 2 && x_u8(keys[0], 5) == 38 && x_u8(keys[0], 4) == if unplugged { 2 } else { 67 }
+            b.x.type_stop()
+        }
+        b.close()
+    }
+}
+
+test "with Fcitx every key waits until the app has read the one before" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.active = 0x700
+        b.answer_reader(0x300)
+        assert b.begin("vqqv")
+        b.answer_step(0, 0x700)
+        assert b.x.type_step_at(1000.0)
+        let first = b.sent()
+        let ping = first[first.len() - 1]
+        assert ping[0] == X_SEND_EVENT && x_u32(ping, 4) == 0x700 && x_u32(ping, 24) == b.x.atom("_NET_WM_PING") && x_u32(ping, 28) == 1
+        // The app is busy. The window manager's own ping changes nothing.
+        b.pong(77)
+        assert b.x.type_step_at(1010.0) && b.sent().is_empty() && b.x.next_due_ms(now_ms()).is_none()
+        b.pong(1)
+        assert b.x.next_due_ms(now_ms()) == .Some(0.0)
+        b.answer_step(0, 0x700)
+        assert b.x.type_step_at(1010.0) && b.faked() == [(24, true), (24, false)]
+        // The same key again needs a new moment as well.
+        b.pong(2)
+        b.answer_step(0, 0x700)
+        assert b.x.type_step_at(1010.0) && b.faked().is_empty()
+        b.answer_step(0, 0x700)
+        assert b.x.type_step_at(1012.0) && b.faked() == [(24, true), (24, false)]
+        // An app that hangs does not keep the rest.
+        assert b.x.type_step_at(31000.0) && b.sent().is_empty()
+        for (n, focus) in [(2u32, 0x700u32), (3u32, 0u32)] { b.tell([X_REPLY | ((b.x.seq + n) << 16), 0, focus, 0, 0, 0, 0, 0]) }
+        assert b.x.type_step_at(31012.0) && b.faked() == [(55, true), (55, false)]
+        assert !b.x.type_step_at(31100.0)
+        b.close()
+    }
+}
+
+test "a text with lent keys ends once the app has read it" {
+    provide { std.sys.Host, WayOs, std.Unsafe } {
+        let b = XBench.open()?
+        b.x.active = 0x700
+        b.answer_reader(0)
+        assert b.begin("é")
+        for now in [1000.0f64, 1040.0] {
+            b.answer_step(0, 0x700)
+            assert b.x.type_step_at(now)
+        }
+        assert b.x.lent.len() == 1 && b.x.type_step_at(9000.0)
+        b.pong(1)
+        assert !b.x.type_step_at(9000.0) && !b.x.is_typing()
         b.close()
     }
 }
@@ -468,7 +609,7 @@ test "typing waits for held modifiers and lends keys once" {
 test "a keymap read while keys are lent does not count them as part of the layout" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         let b = XBench.open()?
-        assert b.x.type_start(x_chars("Áé"))
+        assert b.begin("Áé")
         b.answer_step(0, 0x500)
         assert b.x.type_step_at(1000.0) && b.x.lent == [(201, 0xe1), (200, 0xe9)]
         b.x.type_stop()
@@ -493,7 +634,7 @@ test "a keymap read while keys are lent does not count them as part of the layou
 test "typing lets go of a modifier that Sticky Keys left on" {
     provide { std.sys.Host, WayOs, std.Unsafe } {
         let b = XBench.open()?
-        assert b.x.type_start(x_chars("q"))
+        assert b.begin("q")
         // A key that is really down stays with its owner.
         b.answer_state(MOD_CTRL, 0, 0x500)
         assert b.x.type_step_at(1000.0) && b.sent().len() == 2
