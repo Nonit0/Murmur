@@ -135,6 +135,7 @@ priv struct XExts {
     xkb: u32 = 0
     xkb_event: u32 = 0
     keys: u32 = 0
+    sync: u32 = 0
 }
 
 /// A window on the screen. Sizes are in pixels.
@@ -394,6 +395,13 @@ priv fn X11.prepare(mut x: X11) needs { X11Os } {
         xkb,
         xkb_event,
         keys: x.extension("XTEST").0,
+        sync: x.extension("SYNC").0,
+    }
+    if x.exts.sync != 0 {
+        // Every change of the keymap costs the server time, so on a busy computer it would then serve all other clients
+        // first, for seconds. A key that waits for its release that long repeats.
+        let _ = x.ask(XReq.of(x.exts.sync.to_u8(), 0u8, [3 | (1u32 << 8)]))
+        x.send(XReq.of(x.exts.sync.to_u8(), 12u8, [0, 1]))
     }
     for name in X11.atom_names() {
         let r = XReq.new(X_INTERN_ATOM, 0u8)

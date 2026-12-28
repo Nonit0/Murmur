@@ -150,6 +150,8 @@ priv fn paced_story() needs { X11Live } {
 priv fn text_story() needs { X11Live } {
     let opened = XPair.open()
     if move opened is .Some(p) {
+        // The server serves Murmur before other clients.
+        assert p.x.ask(XReq.of(p.x.exts.sync.to_u8(), 13u8, [0])) is .Some(got) && x_u32(got, 8) == 1
         let spare = if p.x.keys is .Some(k) { k.spares() } else { [] }
         for text in ["Hello, World! 123", "¿Qué tal, señor Núñez? Área única.", "a@b.es [x] {y} \\ | € ~ ^ `", "日本 🙂 ÿ ß"] {
             assert p.x.type_start(x_chars(text))
