@@ -471,7 +471,7 @@ test "cutting a clip into convolution tasks changes nothing" {
 priv fn pk_hear_tiny(mut m: ParakeetModel, name: str, stopped: bool) -> Result<str, str> needs { ParakeetHost } {
     let abort = AbortFlag.new()
     abort.set(stopped)
-    let said = m.transcribe(pk_wobble(PK_HOP * 8 * 20, 7), [name.clone()], abort)
+    let said = m.transcribe(pk_wobble(PK_HOP * 8 * 20, 7), [name.clone()], [], abort)
     abort.close()
     said
 }

@@ -198,16 +198,24 @@ test "names keep out of languages that have no space for them" {
     let v = words([" ", "V", "i", "a", "l", "ia", "ial", "Vial", " Vial"])
     let english = v.language("en") ?? 0
     let japanese = v.language("ja") ?? 0
-    assert v.spell_names(["Vial"], english)[0].tokens == [8]
-    assert v.spell_names(["Vial"], japanese)[0].tokens == [7]
+    assert v.spell_names(["Vial"], [], english)[0].tokens == [8]
+    assert v.spell_names([], ["Vial"], japanese)[0].tokens == [7]
     // Neither a name without tokens nor a whole sentence is worth listening for.
-    assert v.spell_names(["\u{e9}", std.text.repeat("V", 30)], english).is_empty()
+    assert v.spell_names(["\u{e9}", std.text.repeat("V", 30)], [], english).is_empty()
 }
 
 test "a longer name may trail the best guess by more, up to a limit" {
     let limits: Vec<f32> = []
-    for n in spell_all(["yay", "Pi-hole", "\u{e9}t\u{e9}", "\u{6771}\u{4eac}", "Hugging Face"], 1.5f32, 10.0f32, { _ => [1] }) { limits.push(n.limit) }
+    for n in spell_all(["yay", "Pi-hole", "\u{e9}t\u{e9}", "\u{6771}\u{4eac}", "Hugging Face"], [], 1.5f32, 10.0f32, { _ => [1] }) { limits.push(n.limit) }
     assert limits == [4.5f32, 9.0f32, 4.5f32, 6.0f32, 10.0f32]
+}
+
+test "a name that nobody asked for has to come closer" {
+    let names = spell_all(["Pi-hole"], ["Pi-hole", "yay"], 1.5f32, 10.0f32, { _ => [1] })
+    assert [n.limit for n in names] == [9.0f32, 8.0f32, 4.5f32]
+    assert [n.start for n in names] == [9.0f32, 6.0f32, 4.5f32]
+    assert near_names(names, [], [0.0f32, 1.0f32], 8.0f32).len() == 1
+    assert near_names(names, [], [0.0f32, 2.0f32], 8.0f32).len() == 2
 }
 
 test "the first word gets a capital and keeps its letters" {
@@ -221,9 +229,9 @@ test "the first word gets a capital and keeps its letters" {
 
 test "a name comes near when its first token does, unless it has just been written" {
     let names = [
-        SpelledName { tokens: [1, 2], limit: 6.0f32 },
-        SpelledName { tokens: [3], limit: 6.0f32 },
-        SpelledName { tokens: [1, 4], limit: 4.0f32 },
+        SpelledName { tokens: [1, 2], start: 6.0f32, limit: 6.0f32 },
+        SpelledName { tokens: [3], start: 6.0f32, limit: 6.0f32 },
+        SpelledName { tokens: [1, 4], start: 4.0f32, limit: 4.0f32 },
     ]
     let scores = [9.0f32, 4.0f32, 8.0f32, 9.0f32]
     let near = near_names(names, [7], scores, 9.0f32)
@@ -235,7 +243,7 @@ test "a name comes near when its first token does, unless it has just been writt
 }
 
 test "a long dictionary costs no more than its closest names" {
-    let names = [SpelledName { tokens: [i], limit: 50.0f32 } for i: u64 in 0..40]
+    let names = [SpelledName { tokens: [i], start: 50.0f32, limit: 50.0f32 } for i: u64 in 0..40]
     let scores = [i.to_f32() for i: u64 in 0..40]
     let near = near_names(names, [], scores, 40.0f32)
     assert near.len() == 16
@@ -322,7 +330,7 @@ priv fn map_reciting_model(dir: str) -> std.ReadMap needs { std.sys.Fs } fails {
 /// What the model writes for a second of silence.
 priv fn recite(mut w: Whisper, names: [str]) -> str needs { SpeechHost } {
     let abort = AbortFlag.new()
-    let said = try w.transcribe(Vec.filled<f32>(16000, 0.0f32), names, "en", abort)
+    let said = try w.transcribe(Vec.filled<f32>(16000, 0.0f32), names, [], "en", abort)
     abort.close()
     match move said {
         .Ok(text) => text,

@@ -1463,16 +1463,20 @@ priv fn App.run_speech(mut a: App) needs { Platform } {
     a.win_dirty = true
 }
 
+/// The tech names that the dictionary leaves to Murmur.
+priv fn App.known(a: App) -> Vec<Word> { if a.settings.spell_tech_names { unmentioned(tech_names(), a.settings.words) } else { [] } }
+
 /// Sends the audio to the engine as a new job, which stops the one before it.
 priv fn App.send_run(mut a: App) -> bool needs { Platform } {
     a.job = next_job(a.job)
     let names = spellings(a.settings.words)
+    let tech = spellings(a.known())
     let language = a.spoken ?? a.settings.language
-    if a.pcm.len() >= SHORTEST { return a.speech.run(a.pcm, names, language, a.job) }
+    if a.pcm.len() >= SHORTEST { return a.speech.run(a.pcm, names, language, a.job, tech) }
     let padded = a.pcm.clone()
     padded.reserve(SHORTEST - padded.len())
     while padded.len() < SHORTEST { padded.push(0.0) }
-    a.speech.run(padded, names, language, a.job)
+    a.speech.run(padded, names, language, a.job, tech)
 }
 
 /// Finishes a carried background job and kicks off any waiting follow-up dictation.
@@ -1507,7 +1511,7 @@ priv fn App.on_load_failed(mut a: App, request: i32) needs { Platform } {
 
 /// A transcript the way the app in use gets it. `spoken` is the language that its key asked for.
 priv fn App.finished(a: App, raw_text: str, spoken: Option<str>) -> str {
-    finish_text(raw_text, a.settings.clean_up, spoken ?? a.settings.language, a.settings.words)
+    finish_text(raw_text, a.settings.clean_up, spoken ?? a.settings.language, a.settings.words, a.known())
 }
 
 priv fn App.on_speech_text(mut a: App, job: i32, raw_text: str) needs { Platform } {
@@ -2140,6 +2144,10 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .CleanUp => {
             a.settings.clean_up = !a.settings.clean_up
+            a.keep_settings()
+        },
+        .SpellTechNames => {
+            a.settings.spell_tech_names = !a.settings.spell_tech_names
             a.keep_settings()
         },
         .PreserveClipboard => {

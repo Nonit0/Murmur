@@ -39,6 +39,7 @@ pub enum Target {
     Shortcut,
     PasteShortcut,
     CleanUp,
+    SpellTechNames,
     PreserveClipboard,
     KeepHistory,
     ShowRecordingBar,
@@ -721,10 +722,10 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
 }
 
 /// The settings from top to bottom. The last one shows only where there is a recorder.
-priv const SETTINGS: [(str, Target); 11] = [
+priv const SETTINGS: [(str, Target); 12] = [
     ("Model", .Model), ("GPU", .Gpu), ("Microphone", .Mic), ("Language", .Language), ("Hold to speak", .Shortcut), ("Paste last", .PasteShortcut),
-    ("Clean up speech", .CleanUp), ("Keep history", .KeepHistory), ("Preserve clipboard", .PreserveClipboard), ("Show recording bar", .ShowRecordingBar),
-    ("Recorder color", .RecorderColor),
+    ("Clean up speech", .CleanUp), ("Spell tech names", .SpellTechNames), ("Keep history", .KeepHistory), ("Preserve clipboard", .PreserveClipboard),
+    ("Show recording bar", .ShowRecordingBar), ("Recorder color", .RecorderColor),
 ]
 
 /// What a control does, for the tip that shows when the pointer rests on it. Controls that say it themselves have none.
@@ -738,6 +739,7 @@ pub fn tip_text(what: Target) -> str {
         .Shortcut => "Hold this key and talk. Tap it twice to talk hands-free.",
         .PasteShortcut => "Types your last dictation again.",
         .CleanUp => "Removes filler words like \"uh\" and starts sentences with a capital.",
+        .SpellTechNames => "Knows how to write common tools and apps, such as kubectl. Your own dictionary comes first.",
         .KeepHistory => "Keeps your last $HISTORY_MAX dictations on this computer.",
         .PreserveClipboard => "Types the text and leaves your clipboard alone. When off, Murmur pastes the text and it stays on your clipboard.",
         .ShowRecordingBar => "Shows the recorder at the bottom of the screen while you talk.",
@@ -795,6 +797,7 @@ priv fn Window.draw_settings(mut v: Window, mut k: Kit, mut c: Canvas, m: Metric
         let used = k.fonts.put(mut c, mono(m.e), label, x, cy, 0xfff3ecffu32)
         match what {
             .CleanUp => v.draw_switch(mut c, m, view, x + w, cy, st.clean_up, what),
+            .SpellTechNames => v.draw_switch(mut c, m, view, x + w, cy, st.spell_tech_names, what),
             .KeepHistory => v.draw_switch(mut c, m, view, x + w, cy, st.keep_history, what),
             .PreserveClipboard => v.draw_switch(mut c, m, view, x + w, cy, st.preserve_clipboard, what),
             .ShowRecordingBar => v.draw_switch(mut c, m, view, x + w, cy, st.show_recording_bar, what),

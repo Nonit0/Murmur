@@ -56,13 +56,16 @@ pub fn Rig.close(move r: Rig) needs { DictationTest } {
     std.sys.Net.close(move peer) ?? ()
 }
 
-/// Takes what the app sent to the speech worker. Answers the sample count of each run.
-priv fn Rig.sent(r: Rig) -> Vec<u64> needs { DictationTest } {
-    let runs: Vec<u64> = []
+/// A run that reached the speech worker.
+priv struct Sent { samples: u64, lang: str, names: Vec<str>, tech: Vec<str> }
+
+/// Takes the runs that the app sent to the speech worker.
+priv fn Rig.runs(r: Rig) -> Vec<Sent> needs { DictationTest } {
+    let runs: Vec<Sent> = []
     while r.jobs.try_recv() is .Ok(job) {
         match move job {
             .Run { run } => {
-                runs.push(run.pcm.len())
+                runs.push(Sent { samples: run.pcm.len(), lang: run.lang.clone(), names: run.names.clone(), tech: run.tech.clone() })
                 drop_run(move run)
             },
             other => drop_speech_job(move other),
@@ -70,6 +73,9 @@ priv fn Rig.sent(r: Rig) -> Vec<u64> needs { DictationTest } {
     }
     runs
 }
+
+/// The sample count of each run.
+priv fn Rig.sent(r: Rig) -> Vec<u64> needs { DictationTest } { [run.samples for run in r.runs()] }
 
 priv fn square_wave(samples: u64, peak: f32) -> Vec<f32> {
     let out: Vec<f32> = []
@@ -1103,6 +1109,43 @@ test "the dictionary takes pairs and names on their own" {
     }
 }
 
+priv fn tech_names_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // The engine listens for both, and the text gets the same names.
+    r.a.settings.words = [Word { hear: "", write: "Murmur" }]
+    r.dictate(0.1)
+    let run = r.runs()[0].clone()
+    assert run.names == ["Murmur"] && run.tech.contains("Hyprland")
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "murmur on hyper land" })
+    assert r.a.typing_text == "Murmur on Hyprland "
+    r.a.cancel()
+
+    r.a.win.tab = TAB_SETTINGS
+    r.click(.SpellTechNames)
+    assert !load_settings(r.a.paths).spell_tech_names
+    r.dictate(0.1)
+    let quiet = r.runs()[0].clone()
+    assert quiet.names == ["Murmur"] && quiet.tech.is_empty()
+    r.a.cancel()
+    r.close()
+}
+
+test "the engine knows tech names until the switch is off" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try tech_names_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false
@@ -1182,20 +1225,8 @@ priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.Io
     r.close()
 }
 
-/// The languages of the runs that reached the engine.
-priv fn Rig.sent_languages(r: Rig) -> Vec<str> needs { DictationTest } {
-    let languages: Vec<str> = []
-    while r.jobs.try_recv() is .Ok(job) {
-        match move job {
-            .Run { run } => {
-                languages.push(run.lang.clone())
-                drop_run(move run)
-            },
-            other => drop_speech_job(move other),
-        }
-    }
-    languages
-}
+/// The language of each run.
+priv fn Rig.sent_languages(r: Rig) -> Vec<str> needs { DictationTest } { [run.lang.clone() for run in r.runs()] }
 
 priv fn second_language_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {

@@ -43,7 +43,7 @@ pub fn App.report(a: App) -> str needs { Platform } {
         .None => "through IBus",
     }
     let on: Vec<str> = []
-    for (name, is_on) in [("clean up speech", s.clean_up), ("keep history", s.keep_history), ("preserve clipboard", s.preserve_clipboard), ("show recording bar", s.show_recording_bar)] {
+    for (name, is_on) in [("clean up speech", s.clean_up), ("spell tech names", s.spell_tech_names), ("keep history", s.keep_history), ("preserve clipboard", s.preserve_clipboard), ("show recording bar", s.show_recording_bar)] {
         if is_on { on.push(name.clone()) }
     }
     """

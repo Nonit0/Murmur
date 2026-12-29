@@ -12,6 +12,8 @@ pub struct Settings {
     /// Empty turns the shortcut off.
     pub paste_shortcut: str = "SUPER + ALT + V"
     pub clean_up: bool = true
+    /// Whether to know `TECH_NAMES` besides the dictionary.
+    pub spell_tech_names: bool = true
     pub preserve_clipboard: bool = true
     pub keep_history: bool = true
     pub show_recording_bar: bool = true

@@ -118,20 +118,20 @@ pub fn ParakeetModel.must_go(m: ParakeetModel, resting: bool) -> Option<str> nee
     if m.cuda is .Some(net) { net.must_go(resting) } else { .None }
 }
 
-/// Turns 16 kHz mono sound into text. `names` are spellings to prefer over words that sound the same. Setting `abort` from
-/// another thread stops it early.
-pub fn ParakeetModel.transcribe(mut m: ParakeetModel, pcm: [f32], names: [str], abort: AbortFlag) -> Result<str, str> needs { ParakeetHost } {
-    let said = try m.run(pcm, names, abort)
+/// Turns 16 kHz mono sound into text. `names` and `tech` are spellings to prefer over words that sound the same. Setting
+/// `abort` from another thread stops it early.
+pub fn ParakeetModel.transcribe(mut m: ParakeetModel, pcm: [f32], names: [str], tech: [str], abort: AbortFlag) -> Result<str, str> needs { ParakeetHost } {
+    let said = try m.run(pcm, names, tech, abort)
     match move said {
         .Ok(text) => .Ok(text.clone()),
         .Err(e) => .Err(e.message()),
     }
 }
 
-priv fn ParakeetModel.run(mut m: ParakeetModel, pcm: [f32], names: [str], abort: AbortFlag) -> str needs { ParakeetHost } fails { ParakeetError } {
+priv fn ParakeetModel.run(mut m: ParakeetModel, pcm: [f32], names: [str], tech: [str], abort: AbortFlag) -> str needs { ParakeetHost } fails { ParakeetError } {
     if pcm.len() < PK_SHORTEST_CLIP { return "" }
     let count = m.encode(pk_log_mel(pcm, m.file.filters), abort)?
-    let spelled = spell_all(names, PK_NAME_LIMIT_PER_LETTER, PK_LARGEST_NAME_LIMIT, { name => m.file.spell(name) })
+    let spelled = spell_all(names, tech, PK_NAME_LIMIT_PER_LETTER, PK_LARGEST_NAME_LIMIT, { name => m.file.spell(name) })
     pk_detokenize(m.file.pieces, m.decode(count, spelled, abort)?)
 }
 

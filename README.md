@@ -102,7 +102,7 @@ If you speak two languages, give the second one [a key of its own](docs/desktops
 
 Click the tray drop to open the window. Rest the pointer on a setting to see what it does.
 
-In Dictionary, add the names you use, such as kubectl or Hyprland. Murmur listens for them and spells them your way. If it still writes something else, pair what it hears with what you want it to write.
+Murmur knows how to write more than 250 tools and apps that speech models get wrong, such as kubectl, Hyprland, and nginx. In Dictionary, add the names that it cannot know, such as your coworkers and your own projects. Murmur listens for them and spells them your way. If it still writes something else, pair what it hears with what you want it to write.
 
 To fix a dictation, click its text in History, edit it, and press Enter. Escape keeps the old text. Murmur then lists the phrases you changed, and **Add to dictionary** makes it write them your way from then on. The text you already typed into another app does not change.
 
@@ -110,11 +110,12 @@ To delete a single dictation, rest the pointer on it and click the bin. `murmur 
 
 | Dictionary | Settings |
 |---|---|
-| ![Dictionary with names, and with a spoken phrase paired with its spelling](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, recording bar, and recorder color](docs/settings.png) |
+| ![Dictionary with names, and with a spoken phrase paired with its spelling](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, tech names, history, clipboard, recording bar, and recorder color](docs/settings.png) |
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
 - **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once. When the recorder says "muted?", the microphone sends only silence.
 - **Language** is the language you speak. If you speak several, click the plus sign next to each in the list, and Murmur tells them apart by the start of each dictation. **Automatic** listens for every language, which goes wrong more often on short dictations. Parakeet always detects the language, knows only 25 European ones, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
+- **Spell tech names** covers the tools and apps that Murmur [already knows](src/app/tech_names.blood). Your dictionary comes first. If one of these names shows up where you did not say it, correct it in History and click **Add to dictionary**.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off.
 
