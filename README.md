@@ -148,6 +148,14 @@ Murmur checks every download against a pinned SHA-256 hash.
 
 The model stays on the card between dictations, so the next one starts at once. When another program needs that memory, the driver moves the model out of the way. After 10 idle minutes, Murmur frees the model if less than a quarter of the card is free, if the card can power down, as in most laptops, or if the model runs on the CPU.
 
+### Your own Whisper model
+
+Some languages have a better Whisper model than large-v3. On 120 Swedish recordings, [KB-Whisper](https://huggingface.co/KBLab/kb-whisper-large) gets 5.1% of the words wrong and large-v3 gets 8.5%. On 110 Norwegian ones, [NB-Whisper](https://huggingface.co/NbAiLab/nb-whisper-large) gets 6.4% wrong and large-v3 gets 8.1%.
+
+To use such a model, put its file into `~/.local/share/murmur/models/` and pick it under **Model**. Murmur reads multilingual models in the GGML format of whisper.cpp, with F16, Q5, or Q8 weights and a file name that ends in `.bin`. Both of these have a `ggml-model-q5_0.bin`, so rename it to something you recognize.
+
+Murmur has no hash to check your own file against, so download it from a source you trust.
+
 ## Files
 
 | Path | Contents |

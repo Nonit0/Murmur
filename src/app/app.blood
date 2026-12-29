@@ -135,6 +135,8 @@ pub linear struct App {
     engine_loaded: bool
     engine_warm: bool
     load_request: i32
+    /// What the lists in Settings offer.
+    models: Vec<Model>
     gpus: Vec<Gpu>
     mics: Vec<AudioSource>
     reload_pending: bool
@@ -288,6 +290,7 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         engine_loaded: false,
         engine_warm: false,
         load_request: 0,
+        models: models(),
         gpus: [],
         mics: list_audio_sources(),
         reload_pending: false,
@@ -805,6 +808,7 @@ priv fn can_run(m: Model) -> bool { m.engine != ENGINE_PARAKEET || Speech.parake
 pub fn App.need_model(mut a: App) -> bool needs { Platform } {
     let m = model_by_id(a.settings.model)
     if has_model(a.paths, m) { return true }
+    if m.url.is_empty() { return false }
     let same = if a.fetch is .Some(f) { f.model.id == m.id } else { false }
     if same { return false }
     a.stop_fetch()
@@ -1964,7 +1968,7 @@ pub fn App.toggle_window(mut a: App) needs { Platform } {
 pub fn App.scene(a: App) -> Scene needs { Platform } {
     let wall = std.sys.Clock.wall()
     let names: Vec<str> = []
-    for m in models() { names.push(m.name.clone()) }
+    for m in a.models { names.push(m.name.clone()) }
     let languages: Vec<str> = []
     for l in language_choices() { languages.push(l.1.clone()) }
     let keys: Vec<str> = []
@@ -2107,7 +2111,13 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         .Remove(i) => {
             if a.settings.words.try_remove(i).is_some() { a.keep_settings() }
         },
-        .Model | .Gpu | .Language | .RecorderColor => { if menu != what { a.win.menu = what } },
+        .Gpu | .Language | .RecorderColor => { if menu != what { a.win.menu = what } },
+        .Model => {
+            if menu != what {
+                a.models = all_models(a.paths)
+                a.win.menu = what
+            }
+        },
         .Mic => {
             if menu != what {
                 a.mics = list_audio_sources()
@@ -2190,14 +2200,13 @@ priv fn App.reload_engine(mut a: App) needs { Platform } {
 
 priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
     if menu is .Model {
-        let all = models()
-        if i >= all.len() || all[i].id == a.settings.model { return }
-        if !can_run(all[i]) {
-            a.notice("${all[i].name} is not supported")
+        if i >= a.models.len() || a.models[i].id == a.settings.model { return }
+        if !can_run(a.models[i]) {
+            a.notice("${a.models[i].name} is not supported")
             return
         }
-        a.settings.model = all[i].id.clone()
-        log("model set to ${all[i].name}")
+        a.settings.model = a.models[i].id.clone()
+        log("model set to ${a.models[i].name}")
         a.stop_fetch()
         a.reload_engine()
         let _ = a.check_language(a.settings.language)

@@ -1329,6 +1329,44 @@ test "a bug report says how Murmur is set up and nothing personal" {
     }
 }
 
+priv fn own_model_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let folder = std.path.join(root, "models")
+    std.sys.Fs.make_dir_all(folder)?
+    for name in ["swedish.bin", "notes.txt", "half.bin.part"] { std.sys.Fs.write(std.path.join(folder, name), std.bytes.of_str("GGML"))? }
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.win.tab = TAB_SETTINGS
+    r.click(.Model)
+    assert r.a.scene().models == ["Whisper large-v3", "Parakeet", "Whisper small", "swedish"]
+    r.click(.Choice(3))
+    assert load_settings(r.a.paths).model == "swedish.bin"
+    assert r.a.scene().model == "swedish"
+    assert r.a.need_model()
+    assert r.a.settings.model == "swedish.bin"
+
+    // Murmur cannot fetch a file that is gone, so it only says so.
+    std.sys.Fs.remove(std.path.join(folder, "swedish.bin")) ?? ()
+    assert !r.a.need_model()
+    assert r.a.fetch.is_none()
+    assert r.a.scene().status == "Model missing"
+    r.close()
+}
+
+test "a Whisper file of your own shows up in Settings" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try own_model_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 priv fn languages_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false
