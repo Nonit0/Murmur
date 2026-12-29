@@ -87,6 +87,12 @@ test "a name on its own is found however the engine split it" {
     assert named("Zoë Straße", "zoë straße") == "Zoë Straße"
 }
 
+test "a letter before an apostrophe can belong to the next word" {
+    for text in ["Voici le journal d'aujourd'hui.", "Le journal d’à côté.", "Un journal d'une page."] { assert named("journald", text) == text }
+    assert replace_words("Le journal d'hier", [Word { hear: "journal d", write: "journald" }]) == "Le journal d'hier"
+    assert named("journald", "Journal D's log, journal d’s, and 'journal d'.") == "journald's log, journald’s, and 'journald'."
+}
+
 test "a name that leaves vowels out is found in the full words" {
     assert named("Hyprland", "Hyperland, hyper land, and Hyper-Land.") == "Hyprland, Hyprland, and Hyprland."
     assert named("PKGBUILD", "The package build and the packagebuild.") == "The PKGBUILD and the PKGBUILD."
