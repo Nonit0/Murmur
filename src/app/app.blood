@@ -16,11 +16,12 @@ priv const TAIL_TALKING_MS: f64 = 250.0
 priv const TAIL_MAX_MS: f64 = 450.0
 /// How long PipeWire may send nothing at all. A headset that is still opening does not count, because it sends plain zeros.
 priv const DEAF_MS: f64 = 5000.0
-/// Plain zeros for this long come from a muted microphone, not from one that is still opening.
+/// Plain zeros for this long probably come from a muted microphone, not from one that is still opening.
 priv const MUTED_MS: f64 = 2500.0
 /// Most microphones open within this time, so the recorder does not mention it.
 priv const OPENING_MS: f64 = 150.0
 priv const NOTICE_MS: f64 = 2100.0
+priv const SETTINGS_BAD: str = "The settings file has a mistake"
 priv const RETRY_NOTICE_MS: f64 = 6000.0
 priv const FOCUS_RETURN_MS: f64 = 300.0
 /// For desktops that leave the key to the user's own config.
@@ -100,6 +101,10 @@ priv enum Early {
 pub linear struct App {
     pub paths: Paths
     pub settings: Settings
+    /// The settings file as the app last read or wrote it.
+    settings_seen: Option<std.sys.Stat>
+    /// The settings file has a mistake, so the app goes on with what it had.
+    settings_bad: bool
     pub history: Vec<Entry>
     pub quit: bool
     omarchy: bool
@@ -113,7 +118,7 @@ pub linear struct App {
     /// When the last tap of the hold key ended.
     tapped: f64
     began: f64
-    /// When the first sound came in, or zero while the microphone is still opening.
+    /// When the first sound came in, or zero before that.
     opened: f64
     ended: f64
     tail_speech: f64
@@ -122,12 +127,16 @@ pub linear struct App {
     chunk: Vec<f32>
     /// The audio of the last failed dictation. It stays in memory until a dictation succeeds.
     failed: Vec<f32>
+    /// The language that `failed` was asked for, like `spoken`.
+    failed_spoken: Option<str>
     job: i32
     /// When to ask whether an unused model may stay loaded.
     rest_at: f64
     engine_loaded: bool
     engine_warm: bool
     load_request: i32
+    /// What the lists in Settings offer.
+    models: Vec<Model>
     gpus: Vec<Gpu>
     mics: Vec<AudioSource>
     reload_pending: bool
@@ -151,8 +160,12 @@ pub linear struct App {
     said: str
     /// Exact text currently queued into the virtual keyboard (includes trailing space and any carried prefix).
     typing_text: str
+    /// The language that the key of the current dictation asked for. Nothing means the one in Settings.
+    spoken: Option<str>
     /// Previous dictation job still running in the speech worker during a back-to-back dictation, or 0.
     bg_job: i32
+    /// The language that `bg_job` was asked for, like `spoken`.
+    bg_spoken: Option<str>
     /// True when the current dictation finished ending while `bg_job` is still running.
     waiting_bg: bool
     /// True when focus moved away from the window that owned `bg_job` or `queued_text`.
@@ -254,6 +267,8 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         hypr: hypr_dir(paths),
         paths,
         settings: move settings,
+        settings_seen: .None,
+        settings_bad: false,
         history: move history,
         quit: false,
         kit: Kit { fonts: move fonts, art: move art },
@@ -269,11 +284,13 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         pcm: [],
         chunk: Vec.filled<f32>(65536, 0.0),
         failed: [],
+        failed_spoken: .None,
         job: 0,
         rest_at: 0.0,
         engine_loaded: false,
         engine_warm: false,
         load_request: 0,
+        models: models(),
         gpus: [],
         mics: list_audio_sources(),
         reload_pending: false,
@@ -294,7 +311,9 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         fetch_checking: false,
         said: "",
         typing_text: "",
+        spoken: .None,
         bg_job: 0,
+        bg_spoken: .None,
         waiting_bg: false,
         bg_focus_changed: false,
         queued_text: [],
@@ -737,7 +756,7 @@ pub fn App.set_still(mut a: App, still: bool) {
     a.capsule.still = still
 }
 
-priv fn App.status(a: App) -> str needs { Platform } {
+pub fn App.status(a: App) -> str needs { Platform } {
     if a.gpus.is_empty() { return "Detecting hardware" }
     if a.fetch is .Some(f) {
         return if f.is_hashing() { "Checking" } else { "Downloading ${a.fetch_seen}%" }
@@ -745,13 +764,14 @@ priv fn App.status(a: App) -> str needs { Platform } {
     match a.phase {
         .Listening | .Ending => "Listening",
         .Transcribing | .Typing => "Transcribing",
-        .Idle => if !a.last_error.is_empty() { a.last_error.clone() } else if !has_model(a.paths, model_by_id(a.settings.model)) { "Model missing" }
+        .Idle => if !a.last_error.is_empty() { a.last_error.clone() } else if a.settings_bad { SETTINGS_BAD }
+            else if !has_model(a.paths, model_by_id(a.settings.model)) { "Model missing" }
             else if a.engine_loaded && !a.engine_warm { "Warming up" } else { "Ready" },
     }
 }
 
 /// Whether Murmur chooses its own keys. Elsewhere the desktop or the user's own config does.
-priv fn App.binds_keys(a: App) -> bool { a.hypr.is_some() || a.way.on_x11() }
+pub fn App.binds_keys(a: App) -> bool { a.hypr.is_some() || a.way.on_x11() }
 
 /// The key that starts a dictation. Empty while no key does, because the desktop has bound none or has to bind it itself.
 priv fn App.hold_key(a: App) -> str {
@@ -760,12 +780,12 @@ priv fn App.hold_key(a: App) -> str {
 }
 
 /// The key that pastes the last dictation, or empty like `hold_key`.
-priv fn App.paste_key(a: App) -> str {
+pub fn App.paste_key(a: App) -> str {
     if a.portal is .Some(p) { return p.paste_key() }
     if a.binds_keys() { shortcut_name(a.settings.paste_shortcut) } else { "" }
 }
 
-priv fn App.hold_text(a: App) -> str {
+pub fn App.hold_text(a: App) -> str {
     let key = a.hold_key()
     if key.is_empty() { "no key set" } else { "hold $key" }
 }
@@ -788,6 +808,7 @@ priv fn can_run(m: Model) -> bool { m.engine != ENGINE_PARAKEET || Speech.parake
 pub fn App.need_model(mut a: App) -> bool needs { Platform } {
     let m = model_by_id(a.settings.model)
     if has_model(a.paths, m) { return true }
+    if m.url.is_empty() { return false }
     let same = if a.fetch is .Some(f) { f.model.id == m.id } else { false }
     if same { return false }
     a.stop_fetch()
@@ -899,17 +920,20 @@ priv fn App.carry_ending(mut a: App) needs { Platform } {
         },
         .Running { samples } => {
             if !has_voice(a.pcm[samples..], a.room) {
-                a.bg_job = a.job
-                a.bg_focus_changed = a.focus_changed
+                a.carry_job()
                 true
             } else { false }
         },
         _ => false,
     }
-    if !handled && holds_speech(a.pcm) && a.send_run() {
-        a.bg_job = a.job
-        a.bg_focus_changed = a.focus_changed
-    }
+    if !handled && holds_speech(a.pcm) && a.send_run() { a.carry_job() }
+}
+
+/// Lets the current job go on in the background.
+priv fn App.carry_job(mut a: App) {
+    a.bg_job = a.job
+    a.bg_spoken = a.spoken.clone()
+    a.bg_focus_changed = a.focus_changed
 }
 
 priv fn App.carry_typing(mut a: App) needs { Platform } {
@@ -935,10 +959,7 @@ pub fn App.carry_over(mut a: App) needs { Platform } {
     match a.phase {
         .Idle | .Listening => (),
         .Ending => a.carry_ending(),
-        .Transcribing => if !a.waiting_bg {
-            a.bg_job = a.job
-            a.bg_focus_changed = a.focus_changed
-        },
+        .Transcribing => if !a.waiting_bg { a.carry_job() },
         .Typing => a.carry_typing(),
     }
     a.waiting_bg = false
@@ -947,9 +968,8 @@ pub fn App.carry_over(mut a: App) needs { Platform } {
     a.reset_pause_ahead()
 }
 
-/// Formats and saves a completed background transcript so it types with the next dictation.
-priv fn App.store_background_text(mut a: App, raw_text: str, focus_lost: bool) needs { Platform } {
-    let text = finish_text(raw_text, a.settings.clean_up, a.settings.language, a.settings.words)
+/// Saves a completed background transcript so it types with the next dictation.
+priv fn App.store_background_text(mut a: App, text: str, focus_lost: bool) needs { Platform } {
     if text.is_empty() { return }
     a.failed = []
     if a.settings.keep_history { a.remember(text) }
@@ -957,8 +977,11 @@ priv fn App.store_background_text(mut a: App, raw_text: str, focus_lost: bool) n
     if !focus_lost && !a.bg_focus_changed { a.queued_text.push("$text ") }
 }
 
-priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
+/// Begins a dictation in the language `spoken`, or in the one from Settings.
+priv fn App.listen(mut a: App, trigger: Trigger, spoken: Option<str>) -> str needs { Platform } {
     if a.phase is .Listening { return "ok\n" }
+    let _ = a.reread_settings()
+    if spoken is .Some(code) && !a.check_language(code) { return "error: ${a.capsule.notice}\n" }
     if a.hardware_blocker() is .Some(why) { return "error: $why\n" }
     let carrying = !(a.phase is .Idle)
     // Focus has to be back in the app that receives the text.
@@ -969,8 +992,9 @@ priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
         a.report_error("No microphone")
         return "error: No microphone\n"
     }
-    debug(if carrying { "listening (back-to-back)" } else { "listening" })
+    debug("listening${if carrying { " (back-to-back)" } else { "" }}${if spoken is .Some(code) { " in $code" } else { "" }}")
     a.phase = .Listening
+    a.spoken = spoken.clone()
     a.held = trigger is .Hold
     a.began = now_ms()
     a.opened = 0.0
@@ -1026,6 +1050,7 @@ priv fn App.retry(mut a: App, trigger: Trigger) -> str needs { Platform } {
     log("retrying ${a.failed.len() / RATE} s of audio")
     a.begin_without_mic()
     a.pcm = a.failed.clone()
+    a.spoken = a.failed_spoken.clone()
     a.start_capsule(trigger, Capsule { ms: a.pcm.len().to_f64() * 1000.0 / RATE.to_f64(), thinking: true, still: a.still })
     a.escape(true)
     a.load_engine()
@@ -1042,6 +1067,7 @@ priv fn App.fail_dictation(mut a: App, why: str) needs { Platform } {
     a.report_error(why)
     if !holds_speech(audio) { return }
     a.failed = move audio
+    a.failed_spoken = a.spoken.clone()
     log("kept ${a.failed.len() / RATE} s of audio for a retry")
     a.capsule.notice = if a.rec_line { "$why. Run murmur retry" } else { "$why. Click to retry" }
     a.capsule.retry = true
@@ -1144,6 +1170,7 @@ priv fn App.resume_carried(mut a: App) -> bool needs { Platform } {
         a.reset_pause_ahead()
         a.phase = .Transcribing
         a.job = a.bg_job
+        a.spoken = a.bg_spoken.clone()
         a.bg_job = 0
         a.waiting_bg = false
         a.focus_changed = a.bg_focus_changed
@@ -1260,8 +1287,8 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
             sum += s.to_f64() * s.to_f64()
             a.pcm.push(s)
         }
-        // A headset that is still opening gives plain zeros.
-        if a.opened == 0.0 && (sum > 0.0 || now - a.began >= MUTED_MS) {
+        // A headset that is still opening gives plain zeros, and so does a muted microphone.
+        if a.opened == 0.0 && sum > 0.0 {
             debug("microphone opened after ${(now - a.began).to_i64()} ms")
             a.opened = now
         }
@@ -1404,12 +1431,12 @@ pub fn App.transcribe(mut a: App) needs { Platform } {
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(loudest(a.pcm) * 10000.0)}e-4, until ${std.f64.round(now_ms() - a.ended)} ms after key up")
     if !holds_speech(a.pcm) {
         if a.resume_carried() { return }
-        let why = if a.opened == 0.0 {
-            "No sound from the microphone yet"
-        } else if a.pcm.all({ s => s == 0.0 }) {
-            "The microphone sends no sound"
-        } else {
+        let why = if a.opened > 0.0 {
             "No speech heard"
+        } else if a.ended - a.began < MUTED_MS {
+            "No sound from the microphone yet"
+        } else {
+            "The microphone sends no sound"
         }
         a.clear_carried()
         a.settle()
@@ -1425,6 +1452,11 @@ pub fn App.transcribe(mut a: App) needs { Platform } {
     if !a.take_early() { a.run_speech() }
 }
 
+priv fn App.mic_state(a: App, now: f64) -> MicState {
+    if !(a.phase is .Listening) || a.opened > 0.0 || now - a.began < OPENING_MS { return .Sound }
+    if a.pcm.is_empty() || now - a.began < MUTED_MS { .Opening } else { .Silent }
+}
+
 priv fn App.run_speech(mut a: App) needs { Platform } {
     a.phase = .Transcribing
     if !a.send_run() { a.fail_dictation("Transcription failed") }
@@ -1434,18 +1466,19 @@ priv fn App.run_speech(mut a: App) needs { Platform } {
 /// Sends the audio to the engine as a new job, which stops the one before it.
 priv fn App.send_run(mut a: App) -> bool needs { Platform } {
     a.job = next_job(a.job)
-    let prompt = prompt_for(a.settings.words)
-    if a.pcm.len() >= SHORTEST { return a.speech.run(a.pcm, prompt, a.settings.language, a.job) }
+    let names = spellings(a.settings.words)
+    let language = a.spoken ?? a.settings.language
+    if a.pcm.len() >= SHORTEST { return a.speech.run(a.pcm, names, language, a.job) }
     let padded = a.pcm.clone()
     padded.reserve(SHORTEST - padded.len())
     while padded.len() < SHORTEST { padded.push(0.0) }
-    a.speech.run(padded, prompt, a.settings.language, a.job)
+    a.speech.run(padded, names, language, a.job)
 }
 
 /// Finishes a carried background job and kicks off any waiting follow-up dictation.
 priv fn App.finish_bg_job(mut a: App, text: Option<str>) needs { Platform } {
     a.bg_job = 0
-    if text is .Some(raw) { a.store_background_text(raw, false) }
+    if text is .Some(said) { a.store_background_text(said, false) }
     if a.waiting_bg {
         a.waiting_bg = false
         a.run_speech()
@@ -1472,16 +1505,22 @@ priv fn App.on_load_failed(mut a: App, request: i32) needs { Platform } {
     }
 }
 
-priv fn App.on_speech_text(mut a: App, job: i32, move raw_text: str) needs { Platform } {
+/// A transcript the way the app in use gets it. `spoken` is the language that its key asked for.
+priv fn App.finished(a: App, raw_text: str, spoken: Option<str>) -> str {
+    finish_text(raw_text, a.settings.clean_up, spoken ?? a.settings.language, a.settings.words)
+}
+
+priv fn App.on_speech_text(mut a: App, job: i32, raw_text: str) needs { Platform } {
     if a.bg_job != 0 && job == a.bg_job {
-        a.finish_bg_job(.Some(move raw_text))
+        a.finish_bg_job(.Some(a.finished(raw_text, a.bg_spoken)))
         return
     }
     if job != a.job { return }
+    let text = a.finished(raw_text, a.spoken)
     if a.phase is .Transcribing {
-        a.insert_transcript(raw_text)
+        a.insert_transcript(text)
     } else if a.early is .Running { samples } {
-        a.early = .Done { samples, text: move raw_text }
+        a.early = .Done { samples, text: move text }
         if a.phase is .Ending {
             a.ending_tail = tail_wait_ms(TailHint {
                 mic_latency: a.mic.latency_ms(),
@@ -1499,7 +1538,7 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
             a.gpus = device_choices(list)
             if !(std.sys.Fs.exists(a.paths.settings()) ?? true) {
                 a.settings.model = first_model(a.paths, most_free)
-                save_settings(a.paths, a.settings)
+                a.keep_settings()
             }
             if a.need_model() { a.load_engine() }
             a.tell_tray()
@@ -1531,12 +1570,11 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
             if job != a.job { return }
             if a.phase is .Transcribing { a.fail_dictation("Transcription failed") } else { a.early = .Failed }
         },
-        .Text { job, text: raw_text, .. } => a.on_speech_text(job, move raw_text),
+        .Text { job, text: raw_text, .. } => a.on_speech_text(job, raw_text),
     }
 }
 
-pub fn App.insert_transcript(mut a: App, raw_text: str) needs { Platform } {
-    let text = finish_text(raw_text, a.settings.clean_up, a.settings.language, a.settings.words)
+pub fn App.insert_transcript(mut a: App, text: str) needs { Platform } {
     if !text.is_empty() {
         a.failed = []
         if a.settings.keep_history { a.remember(text) }
@@ -1741,8 +1779,17 @@ priv fn App.learn(mut a: App, j: u64) needs { Platform } {
     if j >= a.win.offers.len() || a.win.offers[j].added { return }
     teach(mut a.settings.words, a.win.offers[j].word)
     a.win.offers[j].added = true
-    save_settings(a.paths, a.settings)
+    a.keep_settings()
     log("learned a phrase, ${a.settings.words.len()} in the dictionary")
+}
+
+/// Deletes one dictation.
+priv fn App.forget_entry(mut a: App, i: u64) needs { Platform } {
+    let .Some(gone) = a.history.try_remove(i) else { return }
+    if i == 0 && a.said == gone.text { a.said = "" }
+    a.win.history_lost(i)
+    save_history(a.paths, a.history)
+    log("deleted a dictation, ${a.history.len()} left")
 }
 
 pub fn App.forget(mut a: App) needs { Platform } {
@@ -1850,7 +1897,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
         return
     }
     if a.capsule_patience(now) > 0.0 { return }
-    a.capsule.opening = a.phase is .Listening && a.opened == 0.0 && now - a.began >= OPENING_MS
+    a.capsule.mic = a.mic_state(now)
     if a.phase is .Listening { a.capsule.ms = if a.opened == 0.0 { 0.0 } else { now - a.opened } }
     if a.capsule.thinking { a.capsule.ripple = now - a.ended }
     if a.rec_line {
@@ -1870,6 +1917,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
 }
 
 pub fn App.show_window(mut a: App) needs { Platform } {
+    let _ = a.reread_settings()
     a.mics = list_audio_sources()
     if a.win_open {
         a.win_closing = .None
@@ -1920,7 +1968,7 @@ pub fn App.toggle_window(mut a: App) needs { Platform } {
 pub fn App.scene(a: App) -> Scene needs { Platform } {
     let wall = std.sys.Clock.wall()
     let names: Vec<str> = []
-    for m in models() { names.push(m.name.clone()) }
+    for m in a.models { names.push(m.name.clone()) }
     let languages: Vec<str> = []
     for l in language_choices() { languages.push(l.1.clone()) }
     let keys: Vec<str> = []
@@ -2027,8 +2075,10 @@ priv fn App.draw_window(mut a: App, now: f64) needs { Platform } {
     if ok { a.win_ready = false } else { a.win_dirty = true }
 }
 
-/// Runs a control in the window.
+/// Runs a control in the window. When the settings file has just changed, the window shows that first, because the control
+/// may stand for something else now.
 priv fn App.press(mut a: App, what: Target) needs { Platform } {
+    if a.reread_settings() { return }
     let menu = a.win.menu
     a.win.menu = .None
     a.win_dirty = true
@@ -2050,6 +2100,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
                 a.copied_until = now_ms() + COPIED_MS
             }
         },
+        .Forget(i) => a.forget_entry(i),
         .Edit(i) => a.begin_edit(i),
         .Learn(j) => a.learn(j),
         .Skip(j) => {
@@ -2058,9 +2109,15 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .Add => a.add_word(),
         .Remove(i) => {
-            if a.settings.words.try_remove(i).is_some() { save_settings(a.paths, a.settings) }
+            if a.settings.words.try_remove(i).is_some() { a.keep_settings() }
         },
-        .Model | .Gpu | .Language | .RecorderColor => { if menu != what { a.win.menu = what } },
+        .Gpu | .Language | .RecorderColor => { if menu != what { a.win.menu = what } },
+        .Model => {
+            if menu != what {
+                a.models = all_models(a.paths)
+                a.win.menu = what
+            }
+        },
         .Mic => {
             if menu != what {
                 a.mics = list_audio_sources()
@@ -2077,25 +2134,29 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
             }
         },
         .Choice(i) => a.choose(menu, i),
+        .Also(i) => {
+            a.win.menu = menu
+            a.mix_language(i)
+        },
         .CleanUp => {
             a.settings.clean_up = !a.settings.clean_up
-            save_settings(a.paths, a.settings)
+            a.keep_settings()
         },
         .PreserveClipboard => {
             a.settings.preserve_clipboard = !a.settings.preserve_clipboard
-            save_settings(a.paths, a.settings)
+            a.keep_settings()
         },
         .KeepHistory => {
             a.settings.keep_history = !a.settings.keep_history
-            save_settings(a.paths, a.settings)
+            a.keep_settings()
         },
         .ShowRecordingBar => {
             a.settings.show_recording_bar = !a.settings.show_recording_bar
-            save_settings(a.paths, a.settings)
+            a.keep_settings()
         },
         .Hint => a.open_tab(TAB_SETTINGS),
-        .Record => { let _ = a.listen(.Button) },
-        .None | .Drag | .Row(_) | .Hear | .Write | .Filter | .Draft | .Save => (),
+        .Record => { let _ = a.listen(.Button, .None) },
+        .None | .Drag | .Row(_) | .Entry(_) | .Hear | .Write | .Filter | .Draft | .Save => (),
     }
 }
 
@@ -2110,18 +2171,21 @@ priv fn App.open_tab(mut a: App, i: u64) needs { Platform } {
     if !a.win.outline { a.win.focus = .None }
 }
 
+/// Adds what the two fields hold. A name on its own may stand in either one, but the first field asks for the second once.
 priv fn App.add_word(mut a: App) needs { Platform } {
+    let _ = a.reread_settings()
     let hear = a.win.hear.text.trim().clone()
     let write = a.win.write.text.trim().clone()
-    if hear.is_empty() || write.is_empty() {
+    if write.is_empty() && (hear.is_empty() || !(a.win.focus is .Write)) {
         a.win.focus = if hear.is_empty() { .Hear } else { .Write }
         return
     }
-    a.settings.words.insert(0, Word { hear: move hear, write: move write }) ?? ()
+    let word = if write.is_empty() { Word { hear: "", write: move hear } } else { Word { hear: move hear, write: move write } }
+    a.settings.words.insert(0, move word) ?? ()
     a.win.hear.clear()
     a.win.write.clear()
     a.win.focus = .Hear
-    save_settings(a.paths, a.settings)
+    a.keep_settings()
 }
 
 priv fn App.reload_engine(mut a: App) needs { Platform } {
@@ -2136,17 +2200,16 @@ priv fn App.reload_engine(mut a: App) needs { Platform } {
 
 priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
     if menu is .Model {
-        let all = models()
-        if i >= all.len() || all[i].id == a.settings.model { return }
-        if !can_run(all[i]) {
-            a.notice("${all[i].name} is not supported")
+        if i >= a.models.len() || a.models[i].id == a.settings.model { return }
+        if !can_run(a.models[i]) {
+            a.notice("${a.models[i].name} is not supported")
             return
         }
-        a.settings.model = all[i].id.clone()
-        log("model set to ${all[i].name}")
+        a.settings.model = a.models[i].id.clone()
+        log("model set to ${a.models[i].name}")
         a.stop_fetch()
         a.reload_engine()
-        a.check_language()
+        let _ = a.check_language(a.settings.language)
     } else if menu is .Gpu {
         if i >= a.gpus.len() || a.gpus[i].id == a.settings.gpu { return }
         a.settings.gpu = a.gpus[i].id.clone()
@@ -2160,7 +2223,7 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
         if i >= all.len() || all[i].0 == a.settings.language { return }
         a.settings.language = all[i].0.clone()
         log("language set to ${all[i].1}")
-        a.check_language()
+        let _ = a.check_language(a.settings.language)
     } else if menu is .RecorderColor {
         let all = a.recorder_choices()
         if i >= all.len() || all[i].0 == a.settings.recorder_color { return }
@@ -2170,17 +2233,83 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
     } else {
         a.choose_keys(menu is .PasteShortcut, i)
     }
-    save_settings(a.paths, a.settings)
+    a.keep_settings()
     a.tell_tray()
+}
+
+/// Writes the settings and remembers the file, so that `reread_settings` finds only what others change in it.
+priv fn App.keep_settings(mut a: App) needs { Platform } {
+    if save_settings(a.paths, a.settings) { a.settings_bad = false } else { a.notice("Cannot save settings") }
+    a.settings_seen = settings_stamp(a.paths)
+}
+
+/// Takes over what someone changed in the settings file by hand. Returns whether anything changed. A file with a mistake
+/// changes nothing.
+pub fn App.reread_settings(mut a: App) -> bool needs { Platform } {
+    let stamp = settings_stamp(a.paths)
+    if stamp.is_none() || stamp == a.settings_seen { return false }
+    a.settings_seen = stamp
+    let next = match move read_settings(a.paths) {
+        .Ok(s) => s,
+        .Err(why) => {
+            log("cannot use ${a.paths.settings()}: $why")
+            copy_bad_settings(a.paths)
+            a.settings_bad = true
+            a.notice(SETTINGS_BAD)
+            a.win_dirty = true
+            a.tell_tray()
+            return false
+        },
+    }
+    a.settings_bad = false
+    if next == a.settings { return false }
+    log("the settings file changed")
+    let took_alt = a.took_right_alt()
+    let old = std.mem.replace(mut a.settings, move next)
+    if old.model != a.settings.model || old.gpu != a.settings.gpu {
+        a.stop_fetch()
+        a.reload_engine()
+    }
+    if old.model != a.settings.model || old.language != a.settings.language { let _ = a.check_language(a.settings.language) }
+    if old.shortcut != a.settings.shortcut || old.paste_shortcut != a.settings.paste_shortcut { a.rebind(took_alt) }
+    a.theme_due = 0.0
+    a.win_dirty = true
+    a.tell_tray()
+    true
+}
+
+/// Binds the keys again. `took_alt` tells whether we held Omarchy's Right Alt until now.
+priv fn App.rebind(mut a: App, took_alt: bool) needs { Platform } {
+    a.bind()
+    if took_alt && !a.took_right_alt() && a.hypr is .Some(dir) { hypr_reload(dir) }
 }
 
 /// Whether our hold key replaced Omarchy's own bind of Right Alt.
 priv fn App.took_right_alt(a: App) -> bool { a.omarchy && a.settings.shortcut == "Alt_R" }
 
-/// Says so when the chosen model cannot hear the chosen language.
-priv fn App.check_language(mut a: App) needs { Platform } {
+/// Whether the chosen model knows a language. Says so when it does not.
+priv fn App.check_language(mut a: App, setting: str) -> bool needs { Platform } {
     let model = model_by_id(a.settings.model)
-    if !model.speaks(a.settings.language) { a.notice("${model.name} has no ${language_name(a.settings.language)}") }
+    for code in language_codes(setting) {
+        if model.speaks(code) { continue }
+        a.notice("${model.name} has no ${language_name(code)}")
+        return false
+    }
+    true
+}
+
+/// Adds a language to the ones that Murmur listens for, or takes it out again. Without any, it listens for all of them.
+priv fn App.mix_language(mut a: App, i: u64) needs { Platform } {
+    let all = language_choices()
+    if i >= all.len() { return }
+    let codes = language_codes(a.settings.language)
+    let before = codes.len()
+    codes.retain(|c| c != all[i].0)
+    if codes.len() == before { codes.push(all[i].0.clone()) }
+    a.settings.language = std.text.join(codes, " ")
+    log("language set to ${language_name(a.settings.language)}")
+    let _ = a.check_language(a.settings.language)
+    a.keep_settings()
 }
 
 priv fn App.choose_keys(mut a: App, pastes: bool, i: u64) needs { Platform } {
@@ -2188,8 +2317,7 @@ priv fn App.choose_keys(mut a: App, pastes: bool, i: u64) needs { Platform } {
     if i >= keys.len() { return }
     let took_alt = a.took_right_alt()
     if pastes { a.settings.paste_shortcut = keys[i].0.clone() } else { a.settings.shortcut = keys[i].0.clone() }
-    a.bind()
-    if took_alt && !a.took_right_alt() && a.hypr is .Some(dir) { hypr_reload(dir) }
+    a.rebind(took_alt)
 }
 
 /// A resize edge under the pointer: 1 top, 2 bottom, 4 left, 8 right.
@@ -2222,7 +2350,7 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
         4 | 8 => CUR_EW,
         5 | 10 => CUR_NWSE,
         6 | 9 => CUR_NESW,
-        _ => if t is .None | .Drag | .Row(_) { CUR_DEFAULT } else if t is .Filter | .Hear | .Write | .Edit(_) | .Draft { CUR_TEXT } else { CUR_POINTER },
+        _ => if t is .None | .Drag | .Row(_) | .Entry(_) { CUR_DEFAULT } else if t is .Filter | .Hear | .Write | .Edit(_) | .Draft { CUR_TEXT } else { CUR_POINTER },
     })
 }
 
@@ -2403,8 +2531,8 @@ priv fn App.move_focus(mut a: App, forward: bool) {
     let stops: Vec<Target> = []
     let skip = !(a.win.menu is .None)
     for h in a.win.hits {
-        if h.what is .None | .Drag | .Row(_) { continue }
-        if skip && !(h.what is .Choice(_)) { continue }
+        if h.what is .None | .Drag | .Row(_) | .Entry(_) { continue }
+        if skip && !(h.what is .Choice(_) | .Also(_)) { continue }
         stops.push(h.what)
     }
     let n = stops.len()
@@ -2459,7 +2587,7 @@ pub fn App.on_event(mut a: App, e: [i32]) needs { Platform } {
                 a.drop_chord()
             } else if e[2] == 1 {
                 // Pressing the key also ends a dictation that began with a click or a double tap.
-                if a.phase is .Listening && !a.held { a.accept() } else { let _ = a.listen(.Hold) }
+                if a.phase is .Listening && !a.held { a.accept() } else { let _ = a.listen(.Hold, .None) }
             } else if a.held {
                 a.accept()
             }
@@ -2540,12 +2668,15 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
     wait
 }
 
-/// Answers one line from the control socket.
+/// Answers one line from the control socket. `start` and `toggle` may name a language.
 pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
-    match line.trim() {
-        "start" => return a.listen(.Command),
+    let _ = a.reread_settings()
+    let words = std.text.split_whitespace(line)
+    let spoken: Option<str> = if words.len() == 2 && words[0] is "start" | "toggle" { .Some(words.pop() ?? "") } else { .None }
+    match std.text.join(words, " ") {
+        "start" => return a.listen(.Command, spoken),
         "stop" => a.accept(),
-        "toggle" => if a.phase is .Listening { a.accept() } else { return a.listen(.Command) },
+        "toggle" => if a.phase is .Listening { a.accept() } else { return a.listen(.Command, spoken) },
         "cancel" => a.cancel(),
         "retry" => return a.retry(.Command),
         "show" => a.show_window(),
@@ -2566,6 +2697,7 @@ pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
             let device = if a.active_device.is_empty() { "" } else { ", ${a.active_device}" }
             return "${a.status()}, ${model_by_id(a.settings.model).name}$device, ${a.hold_text()}\n"
         },
+        "report" => return a.report(),
         _ => return "unknown command\n",
     }
     "ok\n"

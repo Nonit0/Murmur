@@ -49,18 +49,18 @@ priv fn check_engine(mut s: Speech, live: LiveSetup) needs { LiveSpeech, std.tes
 
     let first = s.load(live.model, ENGINE_WHISPER, live.gpu)
     assert loads(next_event(mut s, mut seen)?, first, true)
-    assert s.run(live.pcm, "", "en", 1)
+    assert s.run(live.pcm, [], "en", 1)
     assert hears(next_event(mut s, mut seen)?, live.word, 1)
-    assert s.run(live.pcm, "Murmur.", "auto", 2)
+    assert s.run(live.pcm, ["Murmur"], "auto", 2)
     assert hears(next_event(mut s, mut seen)?, live.word, 2)
 
     // Canceled at once, a run must fail rather than finish.
-    assert s.run(live.pcm, "", "en", 3)
+    assert s.run(live.pcm, [], "en", 3)
     s.cancel()
     assert next_event(mut s, mut seen)? is .Some(.RunFailed { job: 3, .. })
     let long: Vec<f32> = []
     for _ in 0..20 { for v in live.pcm { long.push(v) } }
-    assert s.run(long, "", "en", 4)
+    assert s.run(long, [], "en", 4)
     std.sys.Clock.sleep(std.time.millis(100))
     s.cancel()
     assert next_event(mut s, mut seen)? is .Some(.RunFailed { job: 4, .. })
@@ -68,7 +68,7 @@ priv fn check_engine(mut s: Speech, live: LiveSetup) needs { LiveSpeech, std.tes
     // A run after an unload loads the model again and says so.
     s.unload()
     std.sys.Clock.sleep(std.time.millis(300))
-    assert s.run(live.pcm, "", "en", 5)
+    assert s.run(live.pcm, [], "en", 5)
     assert loads(next_event(mut s, mut seen)?, first, true)
     assert hears(next_event(mut s, mut seen)?, live.word, 5)
 
@@ -80,7 +80,7 @@ priv fn check_engine(mut s: Speech, live: LiveSetup) needs { LiveSpeech, std.tes
     // A card that is not there falls back to the CPU.
     let absent = s.load(live.model, ENGINE_WHISPER, "ffff:ff:00.0")
     assert loads(next_event(mut s, mut seen)?, absent, false)
-    assert s.run(live.pcm, "", "en", 6)
+    assert s.run(live.pcm, [], "en", 6)
     std.sys.Clock.sleep(std.time.millis(200))
     let canceled = std.sys.Clock.now()
     s.cancel()
@@ -89,7 +89,7 @@ priv fn check_engine(mut s: Speech, live: LiveSetup) needs { LiveSpeech, std.tes
 
     let back = s.load(live.model, ENGINE_WHISPER, live.gpu)
     assert loads(next_event(mut s, mut seen)?, back, true)
-    assert s.run(live.pcm, "", "en", 7)
+    assert s.run(live.pcm, [], "en", 7)
     assert hears(next_event(mut s, mut seen)?, live.word, 7)
 }
 
@@ -103,7 +103,7 @@ test "live engine loads, transcribes, cancels, switches and recovers" {
             let worker = fork { run_speech_worker(jobs) }
             let result = try check_engine(mut s, live)
             // Closing with work still queued must not hang.
-            let _ = s.run(live.pcm, "", "en", 8)
+            let _ = s.run(live.pcm, [], "en", 8)
             s.close()
             std.tasks.Task.join_ok(move worker)
             result
@@ -154,7 +154,7 @@ priv fn check_resting(mut s: Speech, live: LiveSetup, engine: i32) needs { LiveS
     assert loads(next_event(mut s, mut seen)?, first, true)
     s.rest()
     std.sys.Clock.sleep(std.time.millis(300))
-    assert s.run(live.pcm, "", "en", 1)
+    assert s.run(live.pcm, [], "en", 1)
     assert hears(next_event(mut s, mut seen)?, live.word, 1)
 
     // Another program can still have the memory. The model leaves the next time it is asked, and a run brings it back.
@@ -163,7 +163,7 @@ priv fn check_resting(mut s: Speech, live: LiveSetup, engine: i32) needs { LiveS
     s.rest()
     assert next_event(mut s, mut seen)? is .Some(.Unloaded)
     if filled is .Some(rival) { rival.close() }
-    assert s.run(live.pcm, "", "en", 2)
+    assert s.run(live.pcm, [], "en", 2)
     assert loads(next_event(mut s, mut seen)?, first, true)
     assert hears(next_event(mut s, mut seen)?, live.word, 2)
 
@@ -175,7 +175,7 @@ priv fn check_resting(mut s: Speech, live: LiveSetup, engine: i32) needs { LiveS
     if filled is .Some(rival) { rival.close() }
     let back = s.load(live.model, engine, live.gpu)
     assert loads(next_event(mut s, mut seen)?, back, true)
-    assert s.run(live.pcm, "", "en", 3)
+    assert s.run(live.pcm, [], "en", 3)
     assert hears(next_event(mut s, mut seen)?, live.word, 3)
 }
 
@@ -212,7 +212,7 @@ priv fn time_cpu(mut s: Speech, dir: str) needs { LiveSpeech, std.test.Asserts }
         let request = s.load(path, m.engine, "cpu")
         assert loads(next_event(mut s, mut seen)?, request, false)
         for job in 1..4 {
-            assert s.run(pcm, "", "en", job.to_i32())
+            assert s.run(pcm, [], "en", job.to_i32())
             assert next_event(mut s, mut seen)? is .Some(.Text { .. })
         }
     }

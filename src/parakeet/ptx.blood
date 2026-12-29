@@ -645,9 +645,9 @@ priv fn pk_emit_embed_q8(mut p: std.bytes.Bytes) {
         """)
 }
 
-/// lstm_q8(w_ih, x, w_hh, h_in, bias, h_out, c_inout, width, blocks): runs one LSTM layer step.
+/// lstm_q8(w_ih, x, w_hh, h_in, bias, h_out, c_in, width, blocks, c_out): runs one LSTM layer step.
 priv fn pk_emit_lstm_q8(mut p: std.bytes.Bytes) {
-    pk_begin_kernel(mut p, "lstm_q8", 9)
+    pk_begin_kernel(mut p, "lstm_q8", 10)
     p.push_str("""
         .shared .f32 pk_lstm_gs[4];
         mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31; shr.u32 %r2, %r0, 5; mov.u32 %r3, %ctaid.x;
@@ -695,7 +695,7 @@ priv fn pk_emit_lstm_q8(mut p: std.bytes.Bytes) {
     pk_emit_tanh(mut p, 13)
     p.push_str("""
         mul.wide.u32 %d9, %r3, 4; add.u64 %d10, %d9, %da6; ld.global.f32 %f14, [%d10];
-        mul.f32 %f14, %f11, %f14; fma.rn.f32 %f14, %f10, %f13, %f14; st.global.f32 [%d10], %f14;
+        mul.f32 %f14, %f11, %f14; fma.rn.f32 %f14, %f10, %f13, %f14; add.u64 %d12, %d9, %da9; st.global.f32 [%d12], %f14;
 
         """)
     pk_emit_tanh(mut p, 14)

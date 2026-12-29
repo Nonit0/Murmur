@@ -18,7 +18,10 @@ pub enum Target {
     Find,
     Filter,
     CloseFind,
+    /// The row of a dictation around its controls.
+    Entry(u64),
     Copy(u64),
+    Forget(u64),
     /// The text of a dictation. A press starts a correction.
     Edit(u64),
     Draft,
@@ -43,6 +46,8 @@ pub enum Target {
     /// The row of a setting around its control. It only shows a tip.
     Row(u64),
     Choice(u64),
+    /// Adds a language to the ones already chosen, or takes it out.
+    Also(u64),
     Hint,
     Record,
 }
@@ -555,6 +560,7 @@ priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics
         let h = v.rows[i].h + extra
         more += extra
         if y + h < view.y || y > view.bottom() { continue }
+        v.hit_in(Rect { x, y, w, h }, view, .Entry(v.rows[i].entry))
         v.draw_entry(mut k, mut c, m, view, lane, i, y, when_text(history[v.rows[i].entry].at, s.now, s.offset))
         if i + 1 < n { c.fill(Rect { x, y: y + h - m.px, w, h: m.px }.snap(), 0.0, 0x302023ffu32) }
     }
@@ -591,6 +597,12 @@ priv fn Window.draw_entry(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, 
     let color = if done || v.hover == what { 0xff2946ffu32 } else { 0x9e878dffu32 }
     k.art.icon(mut c, if done { .Check } else { .Copy }, b.cx(), cy, m.e * 1.35, m.e * 1.35, color)
     v.hit_in(b, view, what)
+    let bin = mid(b.x, y + m.e * 0.95, lane.button, m.e * 1.2)
+    let forget = Target.Forget(entry)
+    if v.hover is .Entry(e) | .Edit(e) | .Copy(e) | .Forget(e) && e == entry || v.focus == forget {
+        k.art.icon(mut c, .Bin, bin.cx(), bin.cy(), m.e * 1.1, m.e * 1.1, if v.hover == forget { 0xff2946ffu32 } else { 0x9e878dffu32 })
+    }
+    v.hit_in(bin, view, forget)
     let oy = y + h - m.px - m.e * 0.3
     for j in 0..v.offers.len() {
         if v.offers[j].entry != entry { continue }
@@ -652,6 +664,14 @@ pub fn Window.history_grew(mut v: Window, len: u64) {
     v.offers.retain(|o| o.entry < len)
 }
 
+/// Keeps offers with their entries after the entry at `gone` has left the list.
+pub fn Window.history_lost(mut v: Window, gone: u64) {
+    v.offers.retain(|o| o.entry != gone)
+    for o in mut v.offers { if o.entry > gone { o.entry -= 1 } }
+    v.copied = .None
+    v.revision += 1
+}
+
 priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, st: Settings) -> f64 needs { FontHost } {
     let x = view.x + m.gutter
     let w = view.w - m.gutter * 2.0
@@ -681,11 +701,14 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
             let ry = y + (row - m.px) * 0.5
             let end = x + w - m.e * 0.08
             let tx = x + m.e * 0.08
-            let half = (end - tx - icon - arrow - m.e * 2.4) * 0.5
-            let hear = k.fonts.fit(t, st.words[i].hear, half)
-            tx += k.fonts.put(mut c, t, hear, tx, ry, 0xc4a5adffu32) + m.e * 0.8
-            tx += k.fonts.put(mut c, t, "→", tx, ry, 0xff2946ffu32) + m.e * 0.8
-            let write = k.fonts.fit(t, st.words[i].write, half)
+            let room = end - tx - icon - m.e * 0.8
+            if !st.words[i].hear.is_empty() {
+                room = (room - arrow - m.e * 1.6) * 0.5
+                let hear = k.fonts.fit(t, st.words[i].hear, room)
+                tx += k.fonts.put(mut c, t, hear, tx, ry, 0xc4a5adffu32) + m.e * 0.8
+                tx += k.fonts.put(mut c, t, "→", tx, ry, 0xff2946ffu32) + m.e * 0.8
+            }
+            let write = k.fonts.fit(t, st.words[i].write, room)
             let _ = k.fonts.put(mut c, t, write, tx, ry, 0xfff3ecffu32)
             let r = mid(end - icon, ry, icon, icon)
             k.art.icon(mut c, .Cross, r.cx(), ry, icon, icon, if v.hover == Target.Remove(i) { 0xff2946ffu32 } else { 0xfff3ecffu32 })
@@ -711,7 +734,7 @@ pub fn tip_text(what: Target) -> str {
         .Model => "The speech model. Parakeet is the fastest. Whisper knows the most languages.",
         .Gpu => "The graphics card that runs the model. Automatic picks the one with the most free memory.",
         .Mic => "Automatic follows the default microphone of your system.",
-        .Language => "The language you speak. Automatic detects it each time you dictate.",
+        .Language => "The language you speak. Add more with the plus sign, and Murmur tells them apart each time you dictate.",
         .Shortcut => "Hold this key and talk. Tap it twice to talk hands-free.",
         .PasteShortcut => "Types your last dictation again.",
         .CleanUp => "Removes filler words like \"uh\" and starts sentences with a capital.",
@@ -719,11 +742,15 @@ pub fn tip_text(what: Target) -> str {
         .PreserveClipboard => "Types the text and leaves your clipboard alone. When off, Murmur pastes the text and it stays on your clipboard.",
         .ShowRecordingBar => "Shows the recorder at the bottom of the screen while you talk.",
         .RecorderColor => "The color of the recorder. Match desktop follows your desktop, if it shares its colors.",
+        .Hear => "The words that Murmur gets wrong. For a name on its own, leave this empty.",
+        .Write => "How to write it. Murmur also listens for this spelling.",
         .Edit(_) => "Click to fix this text",
         .Copy(_) => "Copy",
+        .Forget(_) => "Delete",
         .Save => "Save",
         .Skip(_) => "Dismiss",
         .Remove(_) => "Remove",
+        .Also(_) => "Add or remove",
         .Find => "Search",
         _ => "",
     }
@@ -821,8 +848,9 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     let y = r.bottom() + m.px * 4.0
     if y + h > m.h - m.px * 4.0 { y = r.y - m.px * 4.0 - h }
     y = std.f64.max(m.px * 4.0, y)
+    let mixes = v.menu is .Language
     let w = r.w
-    for o in options { w = std.f64.max(w, k.fonts.width(t, o) + m.e * 2.0) }
+    for o in options { w = std.f64.max(w, k.fonts.width(t, o) + m.e * if mixes { 3.8 } else { 2.0 }) }
     w = std.f64.min(w, m.w - m.gutter * 2.0)
     let box = Rect { x: std.f64.max(m.gutter, r.right() - w), y, w, h }.snap()
     v.hit(Rect { x: 0.0, y: 0.0, w: m.w, h: m.h }, .None)
@@ -830,12 +858,25 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     c.fill(box, t.size * 0.42, 0x190d12ffu32)
     for i in 0..options.len() {
         let line = Rect { x: box.x + m.px, y: box.y + m.px + item * i.to_f64(), w: box.w - m.px * 2.0, h: item }
-        if v.hover == Target.Choice(i) { c.fill(line.snap(), t.size * 0.36, 0x4a1a25ffu32) }
-        let label = k.fonts.fit(t, options[i], box.w - m.e * 1.5)
-        let _ = k.fonts.put(mut c, t, label, box.x + m.e, line.cy(), if options[i] == value { 0xff495cffu32 } else { 0xf2d2d6ffu32 })
-        v.hit(line, .Choice(i))
+        let on = options[i] == value || (mixes && ", $value, ".contains(", ${options[i]}, "))
+        v.draw_option(mut k, mut c, m, line, i, options[i], on, mixes && i > 0)
     }
     c.border(box, t.size * 0.42, m.px, 0x54313affu32)
+}
+
+/// One line of an open list. With `mixes`, a sign at its end adds it to the lines that are chosen, or takes it out.
+priv fn Window.draw_option(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, line: Rect, i: u64, label: str, on: bool, mixes: bool) needs { FontHost } {
+    let t = mono(m.e * 0.94)
+    let also = Target.Also(i)
+    let here = v.hover is .Choice(j) | .Also(j) && j == i || v.focus == also
+    if here { c.fill(line.snap(), t.size * 0.36, 0x4a1a25ffu32) }
+    let text = k.fonts.fit(t, label, line.w - m.e * 1.5)
+    let _ = k.fonts.put(mut c, t, text, line.x - m.px + m.e, line.cy(), if on { 0xff495cffu32 } else { 0xf2d2d6ffu32 })
+    v.hit(line, .Choice(i))
+    if !mixes { return }
+    let sign = Rect { x: line.right() - m.e * 2.2, w: m.e * 2.2, ..line }
+    if here { k.art.icon(mut c, if on { .Cross } else { .Plus }, sign.cx(), sign.cy(), m.e * 1.1, m.e * 1.1, if v.hover == also { 0xff2946ffu32 } else { 0x9e878dffu32 }) }
+    v.hit(sign, also)
 }
 
 /// A small note beside the pointer, below it or above it when space is short.

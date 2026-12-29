@@ -287,8 +287,9 @@ test "the address of IBus comes from the file it leaves" {
 test "the recorder reads as one line of text" {
     assert capsule_text(Capsule { ms: 65000.0, level: 0.0 }).starts_with("● 1:05 ")
     assert capsule_text(Capsule { ms: 65000.0, thinking: true }).starts_with("○ 1:05 ")
-    assert capsule_text(Capsule { opening: true }) == "○ wait"
-    assert capsule_text(Capsule { notice: "No speech heard", opening: true }) == "No speech heard"
+    assert capsule_text(Capsule { mic: .Opening }) == "○ wait"
+    assert capsule_text(Capsule { mic: .Silent }) == "○ muted?"
+    assert capsule_text(Capsule { notice: "No speech heard", mic: .Opening }) == "No speech heard"
     let quiet = capsule_text(Capsule { ms: 1000.0, level: 0.0, still: true })
     let loud = capsule_text(Capsule { ms: 1000.0, level: 1.0, still: true })
     assert std.text.char_count(quiet) == std.text.char_count(loud) && quiet != loud

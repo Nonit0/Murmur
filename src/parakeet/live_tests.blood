@@ -37,7 +37,7 @@ priv fn pk_interrupt(mut m: ParakeetModel, pcm: [f32], delay: i64) -> Result<str
                 flag.close()
             }
         }
-        let res = m.transcribe(pcm, abort)
+        let res = m.transcribe(pcm, [], abort)
         std.tasks.Task.join_ok(move timer)
         res
     }
@@ -67,13 +67,13 @@ priv fn pk_check_backend(live: ParakeetLive, place: str, note: str) -> str needs
             let go = AbortFlag.new()
             let stop = AbortFlag.new()
             stop.set(true)
-            let first = m.transcribe(live.pcm, go).unwrap_or("")
+            let first = m.transcribe(live.pcm, [], go).unwrap_or("")
             assert first.contains(live.word)
-            assert m.transcribe([], go) == .Ok("")
-            assert m.transcribe(Vec.filled<f32>(16000, 0.0f32), go) == .Ok("")
-            assert m.transcribe(live.pcm, stop) == .Err("cancelled")
+            assert m.transcribe([], [], go) == .Ok("")
+            assert m.transcribe(Vec.filled<f32>(16000, 0.0f32), [], go) == .Ok("")
+            assert m.transcribe(live.pcm, [], stop) == .Err("cancelled")
             assert pk_interrupt(mut m, pk_repeat(live.pcm, 32), 50) == .Err("cancelled")
-            assert m.transcribe(live.pcm, go) == .Ok(first.clone())
+            assert m.transcribe(live.pcm, [], go) == .Ok(first.clone())
             go.close()
             stop.close()
             m.close()

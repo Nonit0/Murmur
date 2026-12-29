@@ -383,14 +383,14 @@ priv struct ParakeetBuffers {
     mixed: u64 = 0
     dense: u64 = 0
     dec_x: u64 = 0
-    dec_h0: u64 = 0
-    dec_h1: u64 = 0
-    dec_c: u64 = 0
-    dec_said: u64 = 0
+    /// The decoder's memories, one after another. `memory_at` tells what they hold.
+    dec_memories: u64 = 0
     dec_scores: u64 = 0
     dec_out: u64 = 0
     size: u64 = 0
 }
+
+priv fn pk_memory_bytes(h: ParakeetShape) -> u64 { (h.predictor_layers * 2 + 1) * h.predictor * 4 }
 
 priv fn ParakeetBuffers.reserve(mut b: ParakeetBuffers, bytes: u64) -> u64 {
     let at = b.base + b.size
@@ -423,13 +423,8 @@ priv fn ParakeetBuffers.lay_out(h: ParakeetShape, frames: u64, score_rows: u64, 
     b.weights = b.reserve(h.heads * queries * frames * 2)
     b.mixed = b.reserve((frames + 64) * state * 2)
     b.dense = b.reserve(state * state * 8)
-    let pred = h.predictor
-    let lstm_bytes = h.predictor_layers * pred * 4
-    b.dec_x = b.reserve(pred * 4)
-    b.dec_h0 = b.reserve(lstm_bytes)
-    b.dec_h1 = b.reserve(lstm_bytes)
-    b.dec_c = b.reserve(lstm_bytes)
-    b.dec_said = b.reserve(pred * 4)
+    b.dec_x = b.reserve(h.predictor * 4)
+    b.dec_memories = b.reserve(PK_MEMORIES * pk_memory_bytes(h))
     b.dec_scores = b.reserve(score_rows * 4)
     b.dec_out = b.reserve(8)
     b
@@ -842,8 +837,9 @@ priv fn ParakeetCuda.subsample(net: ParakeetCuda, mel: [f32], n: u64) needs { Pa
     }
 }
 
-/// Runs the encoder and leaves projected frames in `net.buffers.hidden`. Returns frame count.
-priv fn ParakeetCuda.encode_hidden(mut net: ParakeetCuda, mel: [f32], abort: AbortFlag) -> u64 needs { ParakeetGpu } fails { ParakeetError } {
+/// Encodes mel frames and projects them for the joint network, one row per 80 ms. Returns the number of rows. They go to
+/// `out` too when the card cannot decode them itself.
+pub fn ParakeetCuda.encode(mut net: ParakeetCuda, mel: [f32], mut out: Vec<f32>, abort: AbortFlag) -> u64 needs { ParakeetGpu } fails { ParakeetError } {
     net.enter()?
     let h = net.shape
     let n = (mel.len() / h.mels + 7) / 8
@@ -862,77 +858,64 @@ priv fn ParakeetCuda.encode_hidden(mut net: ParakeetCuda, mel: [f32], abort: Abo
         if i % PK_WAIT_BLOCKS == PK_WAIT_BLOCKS - 1 { net.pause(abort)? }
     }
     net.apply(net.joint.weight, net.joint.bias.at, net.buffers.normed, n, net.buffers.hidden, 0)?
+    if net.decoder.is_none() {
+        let count = n * h.predictor
+        out = Vec.filled<f32>(count, 0.0f32)
+        pk_expect("cuMemcpyDtoH", ParakeetCudaOs.download(net.api.download, mut out, net.buffers.hidden, count * 4))?
+    }
     n
-}
-
-/// Encodes mel frames and projects them for the joint network, one row per 80 ms.
-pub fn ParakeetCuda.encode(mut net: ParakeetCuda, mel: [f32], abort: AbortFlag) -> Vec<f32> needs { ParakeetGpu } fails { ParakeetError } {
-    let n = net.encode_hidden(mel, abort)?
-    let count = n * net.shape.predictor
-    let out = Vec.filled<f32>(count, 0.0f32)
-    pk_expect("cuMemcpyDtoH", ParakeetCudaOs.download(net.api.download, mut out, net.buffers.hidden, count * 4))?
-    out
 }
 
 pub fn ParakeetCuda.has_decoder(net: ParakeetCuda) -> bool { net.decoder.is_some() }
 
-priv fn ParakeetCuda.predict_step(net: ParakeetCuda, d: ParakeetCudaDecoder, token: u64, parity: u64) needs { ParakeetGpu } fails { ParakeetError } {
-    let b = net.buffers
-    let width = net.shape.predictor
-    let blocks = width / PK_BLOCK
-    let h_in = if parity == 0 { b.dec_h0 } else { b.dec_h1 }
-    let h_out = if parity == 0 { b.dec_h1 } else { b.dec_h0 }
-    net.launch(net.kernels.embed_q8, (blocks, 1, 1), 32, [d.embedding.at, token, b.dec_x, blocks])?
-    for i in 0..d.lstm.len() {
-        let l = d.lstm[i]
-        let inp = if i == 0 { b.dec_x } else { h_out + (i - 1) * width * 4 }
-        let off = i * width * 4
-        net.launch(net.kernels.lstm_q8, (width, 1, 1), 128, [
-            l.input.at, inp, l.hidden.at, h_in + off, l.bias.at, h_out + off, b.dec_c + off, width, blocks,
-        ])?
-    }
-    let last = if d.lstm.is_empty() { b.dec_x } else { h_out + (d.lstm.len() - 1) * width * 4 }
-    net.launch(net.kernels.matvec_q8, ((width + 3) / 4, 1, 1), 128, [
-        d.joint.weight.at, last, 0, d.joint.bias.at, b.dec_said, width, blocks,
-    ])?
+/// Where one of the decoder's memories holds its hidden states, its cells, and what it adds to the joint network.
+priv fn ParakeetCuda.memory_at(net: ParakeetCuda, memory: u64) -> (u64, u64, u64) {
+    let at = net.buffers.dec_memories + memory * pk_memory_bytes(net.shape)
+    let state = net.shape.predictor_layers * net.shape.predictor * 4
+    (at, at + state, at + state * 2)
 }
 
-/// Encodes and decodes on the card without copying encoder frames back to the processor.
-pub fn ParakeetCuda.decode(mut net: ParakeetCuda, mel: [f32], durations: [u64], burst: u64, abort: AbortFlag) -> Vec<u64> needs { ParakeetGpu } fails { ParakeetError } {
-    let n = net.encode_hidden(mel, abort)?
-    let .Some(d) = net.decoder else { return [] }
-    let b = net.buffers
+/// Empties one of the decoder's memories.
+pub fn ParakeetCuda.forget(net: ParakeetCuda, memory: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(net.api.memory_fill, net.memory_at(memory).0, 0, pk_memory_bytes(net.shape)))?
+}
+
+/// Adds `token` to the text in the memory `from` and keeps the result in the memory `to`.
+pub fn ParakeetCuda.feed(net: ParakeetCuda, token: u64, from: u64, to: u64) needs { ParakeetGpu } fails { ParakeetError } {
+    let .Some(d) = net.decoder else { return }
     let width = net.shape.predictor
     let blocks = width / PK_BLOCK
-    let blank = d.embedding.rows - 1
-    let rows = d.logits.weight.rows
-    let lstm_bytes = d.lstm.len() * width * 4
-    if lstm_bytes > 0 {
-        pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(net.api.memory_fill, b.dec_h0, 0, lstm_bytes))?
-        pk_expect("cuMemsetD8", ParakeetCudaOs.call_three(net.api.memory_fill, b.dec_c, 0, lstm_bytes))?
-    }
-    let parity: u64 = 0
-    net.predict_step(d, blank, parity)?
-    parity = 1 - parity
-    let tokens: Vec<u64> = []
-    let at = ParakeetCursor { frame: 0, emitted: 0 }
-    let picked: [f32; 2] = [0.0f32, 0.0f32]
-    while at.frame < n {
-        if abort.is_set() { fail ParakeetError.Cancelled }
-        let frame_ptr = b.hidden + at.frame * width * 4
-        net.launch(net.kernels.matvec_q8, ((rows + 3) / 4, 1, 1), 128, [
-            d.logits.weight.at, b.dec_said, frame_ptr, d.logits.bias.at, b.dec_scores, rows, blocks,
+    let (hidden_in, cell_in, _) = net.memory_at(from)
+    let (hidden_out, cell_out, said) = net.memory_at(to)
+    net.launch(net.kernels.embed_q8, (blocks, 1, 1), 32, [d.embedding.at, token, net.buffers.dec_x, blocks])?
+    let x = net.buffers.dec_x
+    for i in 0..d.lstm.len() {
+        let l = d.lstm[i]
+        let off = i * width * 4
+        net.launch(net.kernels.lstm_q8, (width, 1, 1), 128, [
+            l.input.at, x, l.hidden.at, hidden_in + off, l.bias.at, hidden_out + off, cell_in + off, width, blocks, cell_out + off,
         ])?
-        net.launch(net.kernels.argmax_tdt, (1, 1, 1), 256, [b.dec_scores, blank, rows, b.dec_out])?
-        pk_expect("cuMemcpyDtoH", ParakeetCudaOs.download(net.api.download, mut picked, b.dec_out, 8))?
-        let token = picked[0].to_bits().to_u64()
-        let duration = durations[picked[1].to_bits().to_u64()]
-        if token != blank {
-            tokens.push(token)
-            net.predict_step(d, token, parity)?
-            parity = 1 - parity
-        }
-        at = at.advance(token == blank, duration, burst)
+        x = hidden_out + off
     }
-    tokens
+    net.launch(net.kernels.matvec_q8, ((width + 3) / 4, 1, 1), 128, [d.joint.weight.at, x, 0, d.joint.bias.at, said, width, blocks])?
+}
+
+/// Rates what comes next at `frame` after the text in `memory`. Returns the best token and the place of the best duration.
+pub fn ParakeetCuda.rate(net: ParakeetCuda, frame: u64, memory: u64) -> (u64, u64) needs { ParakeetGpu } fails { ParakeetError } {
+    let .Some(d) = net.decoder else { return (0, 0) }
+    let b = net.buffers
+    let width = net.shape.predictor
+    let rows = d.logits.weight.rows
+    net.launch(net.kernels.matvec_q8, ((rows + 3) / 4, 1, 1), 128, [
+        d.logits.weight.at, net.memory_at(memory).2, b.hidden + frame * width * 4, d.logits.bias.at, b.dec_scores, rows, width / PK_BLOCK,
+    ])?
+    net.launch(net.kernels.argmax_tdt, (1, 1, 1), 256, [b.dec_scores, d.embedding.rows - 1, rows, b.dec_out])?
+    let picked: [f32; 2] = [0.0f32, 0.0f32]
+    pk_expect("cuMemcpyDtoH", ParakeetCudaOs.download(net.api.download, mut picked, b.dec_out, 8))?
+    (picked[0].to_bits().to_u64(), picked[1].to_bits().to_u64())
+}
+
+/// Copies the ratings of the last `rate`.
+pub fn ParakeetCuda.scores(net: ParakeetCuda, mut out: [f32]) needs { ParakeetGpu } fails { ParakeetError } {
+    pk_expect("cuMemcpyDtoH", ParakeetCudaOs.download(net.api.download, mut out, net.buffers.dec_scores, net.score_rows * 4))?
 }

@@ -467,30 +467,53 @@ test "cutting a clip into convolution tasks changes nothing" {
     assert pk_cut(16, 16, 200) == ParakeetCut { from: 120, to: 200, dropped: 1 }
 }
 
-test "a whole tiny model encodes, decodes and stops when asked" {
-    let raw = pk_tiny_model()
-    let file = ParakeetFile.parse(raw)?
-    let encoder = file.encoder()?
-    let decoder = file.decoder()?
-    let mel = pk_wobble(8 * 8 * 20, 7)
-    let go = AbortFlag.new()
-    let stop = AbortFlag.new()
-    stop.set(true)
-    let ok = try {
-        provide { std.tasks.PoolTasks } {
-            let frames = pk_cpu_encode(raw, encoder, file.shape, mel, go)?
-            assert frames.len() == 20 * 32
-            for v in frames { assert v.is_finite() }
-            let tokens = pk_decode(raw, decoder, file.durations, file.shape.burst, frames, go)?
-            assert tokens.len() <= 20 * file.shape.burst
-            for token in tokens { assert token < 3 }
-            assert (try pk_cpu_encode(raw, encoder, file.shape, mel, stop)) is .Err(.Cancelled)
-            assert (try pk_decode(raw, decoder, file.durations, file.shape.burst, frames, stop)) is .Err(.Cancelled)
-        }
+/// What a tiny model hears while it listens for one name.
+priv fn pk_hear_tiny(mut m: ParakeetModel, name: str, stopped: bool) -> Result<str, str> needs { ParakeetHost } {
+    let abort = AbortFlag.new()
+    abort.set(stopped)
+    let said = m.transcribe(pk_wobble(PK_HOP * 8 * 20, 7), [name.clone()], abort)
+    abort.close()
+    said
+}
+
+priv fn pk_tiny_story(dir: str) needs { ParakeetHost, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "tiny.bin")
+    std.sys.Fs.write(path, pk_tiny_model())?
+    match move ParakeetModel.load(path, "cpu") {
+        .Ok(m) => {
+            let plain = pk_hear_tiny(mut m, "", false).unwrap_or("")
+            assert plain.starts_with("a a a a")
+            // A name leaves the decoder where the same words leave it one by one.
+            assert pk_hear_tiny(mut m, "a a", false) == .Ok(plain.clone())
+            // The weights are made up, so every name comes close. It still never follows itself.
+            let named = pk_hear_tiny(mut m, "ab", false).unwrap_or("")
+            assert named.starts_with("ab a ab a")
+            // A name changes no other word.
+            assert named.replace("ab", "a") == plain
+            // The model has no x.
+            assert pk_hear_tiny(mut m, "ax", false) == .Ok(plain.clone())
+            assert pk_hear_tiny(mut m, "ab", true) == .Err("cancelled")
+            m.close()
+        },
+        .Err(why) => { assert why == "" },
     }
-    go.close()
-    stop.close()
-    assert ok.is_ok()
+}
+
+test "a whole tiny model hears something, takes a name that comes close, and stops when asked" {
+    provide { std.Unsafe } { provide { ParakeetCudaOs, CudaOs, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "murmur-parakeet")?
+        let ran = try pk_tiny_story(dir.path())
+        dir.close()?
+        ran?
+    } }
+}
+
+test "a name splits into the pieces that parakeet writes for it" {
+    let file = ParakeetFile.parse(pk_tiny_model())?
+    assert file.spell("ab") == [0, 1]
+    assert file.spell("c ab") == [2, 0, 1]
+    assert file.spell("ba").is_empty()
+    assert file.spell(" ").is_empty()
 }
 
 test "parakeet weights keep their values on the way to the card" {

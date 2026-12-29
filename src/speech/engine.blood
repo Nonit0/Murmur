@@ -23,7 +23,7 @@ pub enum SpeechEvent {
 /// A model and where it should run. `gpu` is a PCI address, `auto` or `cpu`.
 pub struct SpeechModel { pub path: str, pub engine: i32, pub gpu: str }
 
-priv linear struct SpeechRun { pcm: Vec<f32>, prompt: str, lang: str, job: i32, abort: AbortFlag }
+priv linear struct SpeechRun { pcm: Vec<f32>, names: Vec<str>, lang: str, job: i32, abort: AbortFlag }
 
 /// How the worker answers. It travels as the first job, because threads cannot share it.
 priv linear struct SpeechPort {
@@ -118,13 +118,14 @@ pub fn Speech.load(mut s: Speech, path: str, engine: i32, gpu_pref: str) -> i32 
     request
 }
 
-/// Transcribes a copy of `pcm` with the model from the last `load`. It stops an earlier run.
-pub fn Speech.run(mut s: Speech, pcm: [f32], prompt: str, lang: str, job: i32) -> bool needs { std.sys.Net } {
+/// Transcribes a copy of `pcm` with the model from the last `load`. `names` are spellings to prefer over words that sound
+/// the same. It stops an earlier run.
+pub fn Speech.run(mut s: Speech, pcm: [f32], names: [str], lang: str, job: i32) -> bool needs { std.sys.Net } {
     s.cancel()
     let before = std.mem.replace(mut s.abort, AbortFlag.new())
     before.close()
     let abort = s.abort.share()
-    s.send(.Run { run: SpeechRun { pcm: pcm.to_vec(), prompt: prompt.clone(), lang: lang.clone(), job, abort: move abort } })
+    s.send(.Run { run: SpeechRun { pcm: pcm.to_vec(), names: names.to_vec(), lang: lang.clone(), job, abort: move abort } })
 }
 
 /// Stops the newest run, even when the worker has not reached it. The run still reports `RunFailed`.
@@ -500,17 +501,17 @@ priv fn SpeechWorker.keep(mut w: SpeechWorker, move engine: LoadedEngine) needs 
 }
 
 /// Runs the loaded model, or answers `.None` without one.
-priv fn SpeechWorker.hear(mut w: SpeechWorker, pcm: [f32], prompt: str, lang: str, abort: AbortFlag) -> Option<std.Result<str, SpeechError>> needs { SpeechPlatform } {
+priv fn SpeechWorker.hear(mut w: SpeechWorker, pcm: [f32], names: [str], lang: str, abort: AbortFlag) -> Option<std.Result<str, SpeechError>> needs { SpeechPlatform } {
     let taken = std.mem.replace(mut w.engine, .None)
     let .Some(engine) = move taken else { return .None }
     match move engine {
         .Whisper { model: whisper } => {
-            let said = try whisper.transcribe(pcm, prompt, lang, abort)
+            let said = try whisper.transcribe(pcm, names, lang, abort)
             w.keep(.Whisper { model: move whisper })
             .Some(move said)
         },
         .Parakeet { model: pk } => {
-            let raw = pk.transcribe(pcm, abort)
+            let raw = pk.transcribe(pcm, names, abort)
             w.keep(.Parakeet { model: move pk })
             let mapped: std.Result<str, SpeechError> = match move raw {
                 .Ok(text) => .Ok(move text),
@@ -535,7 +536,7 @@ priv fn SpeechWorker.warm_up(mut w: SpeechWorker, closing: AbortFlag) needs { Sp
         },
         other => {
             w.keep(move other)
-            if w.hear(hum_len(SAMPLE_RATE / 5), "", "en", closing) is .Some(ran) {
+            if w.hear(hum_len(SAMPLE_RATE / 5), [], "en", closing) is .Some(ran) {
                 if ran is .Err(err) { log("warm-up failed: ${err.message()}") } else { log("engine warm in ${since(start)} ms") }
             }
         },
@@ -558,10 +559,10 @@ priv fn SpeechWorker.transcribe(mut w: SpeechWorker, port: SpeechPort, run: Spee
     let length = "${tenths / 10}.${tenths % 10} s"
     if port.verbose { log("transcription ${run.job} starts on $length of audio") }
     let device_lost = false
-    let heard = w.hear(run.pcm, run.prompt, run.lang, run.abort)
+    let heard = w.hear(run.pcm, run.names, run.lang, run.abort)
     if w.engine is .Some(.Parakeet { .. }) && heard is .Some(.Ok(text)) && missed_voice(text, run.pcm) {
         log("a voice but no text, so trying again with a quiet end")
-        heard = w.hear(with_quiet_end(run.pcm), run.prompt, run.lang, run.abort)
+        heard = w.hear(with_quiet_end(run.pcm), run.names, run.lang, run.abort)
     }
     if move heard is .Some(ran) {
         let ms = since(start)

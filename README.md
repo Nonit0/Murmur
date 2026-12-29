@@ -19,6 +19,7 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 ## Requirements
 
 - Linux with PipeWire 1.0 or later
+- A processor with AVX2. Most Intel and AMD processors have it since 2013 and 2015, but many Pentium, Celeron, and Atom ones do not.
 - One of the desktops below, on Wayland or X11
 - An NVIDIA driver and a GPU with compute capability 7.5 or newer for the fastest results. Murmur runs on the CPU without them.
 
@@ -97,17 +98,23 @@ The first run downloads a speech model. After that, loading it takes about a sec
 
 A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
 
-Click the tray drop to open the window. Rest the pointer on a setting to see what it does. In Dictionary, pair what Murmur hears with what you want it to write.
+If you speak two languages, give the second one [a key of its own](docs/desktops.md#a-key-for-a-second-language).
+
+Click the tray drop to open the window. Rest the pointer on a setting to see what it does.
+
+In Dictionary, add the names you use, such as kubectl or Hyprland. Murmur listens for them and spells them your way. If it still writes something else, pair what it hears with what you want it to write.
 
 To fix a dictation, click its text in History, edit it, and press Enter. Escape keeps the old text. Murmur then lists the phrases you changed, and **Add to dictionary** makes it write them your way from then on. The text you already typed into another app does not change.
 
+To delete a single dictation, rest the pointer on it and click the bin. `murmur clear` deletes them all.
+
 | Dictionary | Settings |
 |---|---|
-| ![Dictionary with spoken phrases paired with their spellings](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, recording bar, and recorder color](docs/settings.png) |
+| ![Dictionary with names, and with a spoken phrase paired with its spelling](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, recording bar, and recorder color](docs/settings.png) |
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
-- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once.
-- **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
+- **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once. When the recorder says "muted?", the microphone sends only silence.
+- **Language** is the language you speak. If you speak several, click the plus sign next to each in the list, and Murmur tells them apart by the start of each dictation. **Automatic** listens for every language, which goes wrong more often on short dictations. Parakeet always detects the language, knows only 25 European ones, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off.
 
@@ -116,6 +123,8 @@ If you switch windows on Hyprland or X11 after you release the key, Murmur stops
 If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
 
 Run `murmur status` to see the loaded model and device, and `murmur help` for every command.
+
+If something does not work, [open an issue](https://github.com/mattmartinez/Murmur/issues/new/choose) and paste what `murmur report` prints. It describes your computer and your settings. It contains nothing that you said and no word from your dictionary.
 
 ### Recorder color
 
@@ -139,6 +148,14 @@ Murmur checks every download against a pinned SHA-256 hash.
 
 The model stays on the card between dictations, so the next one starts at once. When another program needs that memory, the driver moves the model out of the way. After 10 idle minutes, Murmur frees the model if less than a quarter of the card is free, if the card can power down, as in most laptops, or if the model runs on the CPU.
 
+### Your own Whisper model
+
+Some languages have a better Whisper model than large-v3. On 120 Swedish recordings, [KB-Whisper](https://huggingface.co/KBLab/kb-whisper-large) gets 5.1% of the words wrong and large-v3 gets 8.5%. On 110 Norwegian ones, [NB-Whisper](https://huggingface.co/NbAiLab/nb-whisper-large) gets 6.4% wrong and large-v3 gets 8.1%.
+
+To use such a model, put its file into `~/.local/share/murmur/models/` and pick it under **Model**. Murmur reads multilingual models in the GGML format of whisper.cpp, with F16, Q5, or Q8 weights and a file name that ends in `.bin`. Both of these have a `ggml-model-q5_0.bin`, so rename it to something you recognize.
+
+Murmur has no hash to check your own file against, so download it from a source you trust.
+
 ## Files
 
 | Path | Contents |
@@ -148,7 +165,9 @@ The model stays on the card between dictations, so the next one starts at once. 
 | `~/.local/share/murmur/models/` | Speech models |
 | `~/.cache/murmur/cuda/` | Compiled GPU code |
 
-Whisper knows more languages than Settings lists. To use one, set `"language"` in the settings file to its code, such as `"th"`, and restart Murmur.
+You can edit the settings file by hand or make it a link into your dotfiles. Murmur reads your changes at the next dictation. If the file has a mistake, Murmur says so, keeps the settings it had, and leaves a copy in `settings.json.bad`.
+
+Whisper knows more languages than Settings lists. To use one, set `"language"` to its code, such as `"th"`, or to several, such as `"th en"`.
 
 Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 

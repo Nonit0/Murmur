@@ -384,17 +384,17 @@ priv fn opening_story(root: str) needs { DictationTest } fails { std.sys.IoError
     }
     // A headset sends nothing or plain zeros until it has switched modes.
     r.listen_for(100.0, [])
-    assert !r.a.capsule.opening
-    r.listen_for(2000.0, [])
+    assert r.a.capsule.mic == .Sound
+    r.listen_for(3000.0, [])
     assert r.a.phase is .Listening
-    assert r.a.capsule.opening
+    assert r.a.capsule.mic == .Opening
     r.listen_for(2000.0, square_wave(1600, 0.0))
-    assert r.a.capsule.opening
+    assert r.a.capsule.mic == .Opening
     assert r.a.capsule.ms == 0.0
 
     // The clock starts with the first sound, however quiet.
     r.listen_for(2100.0, square_wave(1600, 0.0001))
-    assert !r.a.capsule.opening
+    assert r.a.capsule.mic == .Sound
     assert r.a.capsule.ms < 100.0
     r.a.cancel()
 
@@ -405,10 +405,11 @@ priv fn opening_story(root: str) needs { DictationTest } fails { std.sys.IoError
     r.a.transcribe()
     assert r.a.capsule.notice == "No sound from the microphone yet"
 
-    // A muted microphone sends zeros for good, and the recorder stops waiting for it.
+    // A muted microphone sends zeros for good. The recorder says so while there is still time to do something about it.
     r.a.pcm.clear()
     r.listen_for(2600.0, square_wave(1600, 0.0))
-    assert !r.a.capsule.opening
+    assert r.a.capsule.mic == .Silent
+    assert r.a.capsule.ms == 0.0
     r.a.accept()
     r.a.transcribe()
     assert r.a.capsule.notice == "The microphone sends no sound"
@@ -745,6 +746,48 @@ priv fn correction_story(root: str) needs { DictationTest } fails { std.sys.IoEr
     r.close()
 }
 
+priv fn delete_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.settings.keep_history = true
+    r.a.history = [Entry { at: 3, text: "newest" }, Entry { at: 2, text: "secret" }, Entry { at: 1, text: "oldest" }]
+    r.a.said = "newest"
+    let offer = Word { hear: "old est", write: "oldest" }
+    r.a.win.offers = [WordOffer { entry: 1, heard: "", word: offer.clone(), added: false }, WordOffer { entry: 2, heard: "", word: offer, added: false }]
+
+    // The other entries keep their offers, and the file forgets the text too.
+    r.click(.Forget(1))
+    assert r.a.history.len() == 2
+    assert r.a.history[1].text == "oldest"
+    assert r.a.win.offers.len() == 1
+    assert r.a.win.offers[0].entry == 1
+    assert load_history(r.a.paths) == r.a.history
+    assert r.a.last_text() == "newest"
+
+    // The newest one does not come back through paste-last.
+    r.click(.Forget(0))
+    assert r.a.last_text() == "oldest"
+    r.click(.Forget(0))
+    assert r.a.last_text().is_empty()
+    assert load_history(r.a.paths).is_empty()
+    r.close()
+}
+
+test "a deleted dictation leaves nothing behind" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try delete_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 /// Counts how often the app asked whether the model may stay, and how often it asked for the model.
 priv fn Rig.asked(r: Rig) -> (u64, u64) needs { DictationTest } {
     let rests: u64 = 0
@@ -925,6 +968,141 @@ test "a correction in History updates the dictation and offers its words" {
     }
 }
 
+priv fn settings_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let told = try r.edit_by_hand(std.path.join(root, "real.json"))
+    r.close()
+    told?
+}
+
+priv fn Rig.edit_by_hand(mut r: Rig, real: str) needs { DictationTest } fails { std.sys.IoError } {
+    let path = r.a.paths.settings()
+    r.a.settings.words = [Word { hear: "", write: "Hyprland" }, Word { hear: "", write: "Vial" }]
+    assert save_settings(r.a.paths, r.a.settings)
+    assert !r.a.reread_settings()
+
+    // A linked file stays linked, and the app's own changes are not news.
+    std.sys.Fs.rename(path, real)?
+    std.sys.Fs.symlink(real, path)?
+    r.a.show_window()
+    r.click(.Tab(TAB_DICTIONARY))
+    r.click(.Remove(1))
+    assert r.a.settings.words == [Word { hear: "", write: "Hyprland" }]
+    assert std.sys.Fs.read_link(path)? == real
+    assert load_settings(r.a.paths) == r.a.settings
+    assert !r.a.reread_settings()
+
+    // A change by hand counts from the next use on.
+    let mine = std.sys.Fs.read_text(real) ?? ""
+    let theirs = mine.replace("Hyprland", "Omarchy").replace("\"language\": \"en\"", "\"language\": \"de\"")
+    std.sys.Fs.write(real, std.bytes.of_str(theirs))?
+    let _ = r.a.command("status")
+    assert r.a.settings.words == [Word { hear: "", write: "Omarchy" }]
+    assert r.a.settings.language == "de"
+
+    // A click after such a change only shows it, because the control may stand for something else now.
+    std.sys.Fs.write(real, std.bytes.of_str(theirs.replace("Omarchy", "Quickshell")))?
+    r.click(.Remove(0))
+    assert r.a.settings.words == [Word { hear: "", write: "Quickshell" }]
+
+    // A new word joins the ones that are in the file by then.
+    r.click(.Write)
+    r.write("Vial")
+    std.sys.Fs.write(real, std.bytes.of_str(theirs.replace("Omarchy", "Waybar")))?
+    r.a.on_key(KEY_ENTER, false)
+    assert load_settings(r.a.paths).words == [Word { hear: "", write: "Vial" }, Word { hear: "", write: "Waybar" }]
+    std.sys.Fs.write(real, std.bytes.of_str(theirs.replace("Omarchy", "Quickshell")))?
+    assert r.a.reread_settings()
+
+    // A mistake changes nothing. A copy of the file survives the next change in the window.
+    let wrong = theirs.replace("\"language\"", "language")
+    std.sys.Fs.write(real, std.bytes.of_str(wrong))?
+    assert r.a.command("status").starts_with("The settings file has a mistake, ")
+    assert r.a.settings.words == [Word { hear: "", write: "Quickshell" }]
+    r.click(.Remove(0))
+    assert r.a.settings.words == []
+    assert load_settings(r.a.paths) == r.a.settings
+    assert (std.sys.Fs.read_text("$path.bad") ?? "") == wrong
+    assert !r.a.command("status").starts_with("The settings file")
+}
+
+test "the settings file keeps its link, its changes by hand, and a copy of one with a mistake" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try settings_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+priv fn Rig.write(mut r: Rig, text: str) needs { DictationTest } {
+    for c in text.chars() {
+        let cp: u32 = c
+        r.a.on_text(cp.to_i32())
+    }
+}
+
+priv fn dictionary_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let enter = 0xff0d
+    let name = Word { hear: "", write: "Hyprland" }
+    let pair = Word { hear: "cube control", write: "kubectl" }
+    r.click(.Tab(TAB_DICTIONARY))
+
+    // The first Enter moves on to the second field, and one there adds the name on its own.
+    r.click(.Hear)
+    r.write("Hyprland")
+    r.a.on_key(enter, false)
+    assert r.a.win.focus is .Write
+    assert r.a.settings.words.is_empty()
+    r.a.on_key(enter, false)
+    assert r.a.settings.words == [name.clone()]
+    assert r.a.win.hear.text.is_empty()
+
+    // The second field works alone too, and Add does what Enter does.
+    r.a.settings.words.clear()
+    r.click(.Write)
+    r.write(" Hyprland ")
+    r.click(.Add)
+    assert r.a.settings.words == [name.clone()]
+    r.click(.Add)
+    r.a.on_key(enter, false)
+    assert r.a.settings.words.len() == 1
+
+    r.write("cube control")
+    r.a.on_key(enter, false)
+    r.write("kubectl")
+    r.a.on_key(enter, false)
+    assert r.a.settings.words == [move pair, name.clone()]
+    assert load_settings(r.a.paths).words == r.a.settings.words
+    r.click(.Remove(0))
+    assert r.a.settings.words == [move name]
+    r.close()
+}
+
+test "the dictionary takes pairs and names on their own" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try dictionary_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false
@@ -1004,6 +1182,91 @@ priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.Io
     r.close()
 }
 
+/// The languages of the runs that reached the engine.
+priv fn Rig.sent_languages(r: Rig) -> Vec<str> needs { DictationTest } {
+    let languages: Vec<str> = []
+    while r.jobs.try_recv() is .Ok(job) {
+        match move job {
+            .Run { run } => {
+                languages.push(run.lang.clone())
+                drop_run(move run)
+            },
+            other => drop_speech_job(move other),
+        }
+    }
+    languages
+}
+
+priv fn second_language_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // The next dictation begins before the German one is done. Each is written by the rules of its own language.
+    assert r.a.command("start de") == "ok\n"
+    assert r.a.phase is .Listening
+    r.dictate(0.1)
+    let german = r.a.job
+    assert r.sent_languages() == ["de"]
+    assert r.a.command("toggle") == "ok\n"
+    r.a.on_speech_event(.Text { job: german, ms: 1, text: "komm um acht" })
+    r.dictate(0.1)
+    assert r.sent_languages() == ["en"]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "at um eight" })
+    assert r.a.typing_text == "Komm um acht At eight "
+    r.a.cancel()
+
+    // A key that turns out to be part of a shortcut gives the German dictation back.
+    assert r.a.command("toggle de") == "ok\n"
+    r.dictate(0.1)
+    let kept = r.a.job
+    assert r.a.command("start") == "ok\n"
+    r.a.held = true
+    r.a.on_event([EV_SHORTCUT, 3, 1, 0, 0])
+    r.a.on_speech_event(.Text { job: kept, ms: 1, text: "komm um acht" })
+    assert r.a.typing_text == "Komm um acht "
+    r.a.cancel()
+
+    // A retry stays in the language that failed, even after a dictation without speech in another one.
+    assert r.a.command("start de") == "ok\n"
+    r.dictate(0.1)
+    r.fail_run()
+    assert r.a.command("start") == "ok\n"
+    r.dictate(0.0001)
+    let _ = r.sent_languages()
+    assert r.a.command("retry") == "ok\n"
+    assert r.sent_languages() == ["de"]
+    r.a.cancel()
+
+    assert r.a.command("start ja") == "error: Parakeet has no Japanese\n"
+    assert r.a.command("toggle xx") == "error: Parakeet has no xx\n"
+    assert r.a.command("stop de") == "unknown command\n"
+    assert r.a.phase is .Idle
+    r.close()
+}
+
+/// Nobody answers at `microphone`, so the story never opens the real one.
+priv fn with_fake_microphone(root: str, microphone: str) needs { DictationTest } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen_with_mode(microphone, 8, 0o600)?
+    let ran = try second_language_story(root)
+    std.sys.Net.close(move listener)?
+    ran?
+}
+
+test "a key of its own dictates in a second language" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+            let microphone = std.path.join(dir.path(), "pipewire")
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PIPEWIRE_REMOTE", microphone.clone())]) ?? std.sys.EnvMap.empty()) } {
+                let ran = try with_fake_microphone(dir.path(), microphone)
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 test "back-to-back dictations carry over without losing text" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
@@ -1023,6 +1286,132 @@ test "a tip shows once the pointer rests on a setting" {
             provide { std.sys.Env.Empty } {
                 let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
                 let ran = try tip_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+priv fn report_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.settings.words = [Word { hear: "secret sound", write: "Secret name" }]
+    r.a.settings.mic = "bluez_input.secret"
+    r.a.settings.language = "en de"
+    r.a.said = "secret words"
+    r.dictate(0.1)
+    r.fail_run()
+    let report = r.a.command("report")
+    assert !report.lower().contains("secret")
+    assert report.starts_with("Running version: $VERSION\nStatus: Transcription failed\n")
+    for part in ["Model: Parakeet on ", "Language: English, German", "Microphone: chosen in Settings", "Dictionary: 1 entries"] {
+        assert report.contains(part)
+    }
+    r.close()
+}
+
+test "a bug report says how Murmur is set up and nothing personal" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            // The report prints a version of its own, because the program cannot read the package file.
+            assert (std.sys.Fs.read_text("package.blood") ?? "").contains("version: \"$VERSION\"")
+            assert surroundings().starts_with("Murmur: $VERSION\nSystem: ")
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try report_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+priv fn own_model_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let folder = std.path.join(root, "models")
+    std.sys.Fs.make_dir_all(folder)?
+    for name in ["swedish.bin", "notes.txt", "half.bin.part"] { std.sys.Fs.write(std.path.join(folder, name), std.bytes.of_str("GGML"))? }
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.win.tab = TAB_SETTINGS
+    r.click(.Model)
+    assert r.a.scene().models == ["Whisper large-v3", "Parakeet", "Whisper small", "swedish"]
+    r.click(.Choice(3))
+    assert load_settings(r.a.paths).model == "swedish.bin"
+    assert r.a.scene().model == "swedish"
+    assert r.a.need_model()
+    assert r.a.settings.model == "swedish.bin"
+
+    // Murmur cannot fetch a file that is gone, so it only says so.
+    std.sys.Fs.remove(std.path.join(folder, "swedish.bin")) ?? ()
+    assert !r.a.need_model()
+    assert r.a.fetch.is_none()
+    assert r.a.scene().status == "Model missing"
+    r.close()
+}
+
+test "a Whisper file of your own shows up in Settings" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try own_model_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
+priv fn languages_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let row: Map<str, u64> = Map.new()
+    let all = language_choices()
+    for i in 0..all.len() { row.insert(all[i].0.clone(), i) }
+    let german = row.get("de") ?? 0
+    let japanese = row.get("ja") ?? 0
+    r.a.settings.model = "whisper-small"
+    r.a.win.tab = TAB_SETTINGS
+
+    // The plus adds a language and leaves the list open for the next one.
+    r.click(.Language)
+    r.click(.Also(german))
+    assert r.a.settings.language == "en de"
+    assert r.a.scene().language == "English, German"
+    r.click(.Also(japanese))
+    assert load_settings(r.a.paths).language == "en de ja"
+    r.click(.Also(row.get("en") ?? 0))
+    r.click(.Also(german))
+    assert r.a.settings.language == "ja"
+    r.click(.Also(japanese))
+    assert r.a.scene().language == "Automatic"
+
+    // A click on the name still picks that one alone.
+    r.click(.Also(japanese))
+    r.click(.Choice(german))
+    assert r.a.settings.language == "de"
+    assert r.a.win.menu is .None
+
+    r.a.settings.model = "parakeet"
+    r.click(.Language)
+    r.click(.Also(japanese))
+    assert r.a.capsule.notice == "Parakeet has no Japanese"
+    r.close()
+}
+
+test "Settings takes several languages" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try languages_story(dir.path())
                 dir.close()?
                 ran?
             }

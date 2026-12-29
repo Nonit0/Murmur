@@ -32,6 +32,7 @@ pub fn active_device(options: [Gpu], index: i32) -> str {
     options[index.to_u64() + 1].name.clone()
 }
 
+/// Without a `url`, it is a file that the user put into the models folder.
 pub struct Model { pub id: str, pub name: str, pub file: str, pub url: str, pub bytes: u64, pub sha256: str, pub engine: i32 }
 
 /// Every download is pinned to one revision and checked against its hash.
@@ -68,11 +69,27 @@ pub fn models() -> Vec<Model> {
     ]
 }
 
-/// The configured model, or the first one when the settings name something unknown.
+/// What the user's own Whisper files end with.
+priv const OWN_MODEL: str = ".bin"
+
+/// Every model to choose from: the ones above, and then the user's own files by name.
+pub fn all_models(p: Paths) -> Vec<Model> needs { std.sys.Fs } {
+    let all = models()
+    let own: Vec<str> = []
+    for f in std.sys.Fs.list(p.models()) ?? [] {
+        if f.name.ends_with(OWN_MODEL) && !all.any(|m| m.file == f.name) { own.push(f.name.clone()) }
+    }
+    own.sort()
+    for name in own { all.push(model_by_id(name)) }
+    all
+}
+
+/// The configured model, or the first one when the settings name something unknown. The user's own files go by their name.
 pub fn model_by_id(id: str) -> Model {
     let all = models()
     for m in all { if m.id == id { return m.clone() } }
-    all[0].clone()
+    if !id.ends_with(OWN_MODEL) { return all[0].clone() }
+    Model { id: id.clone(), name: id[..id.len() - OWN_MODEL.len()].clone(), file: id.clone(), url: "", bytes: 0, sha256: "", engine: ENGINE_WHISPER }
 }
 
 /// Language choices: Whisper's code and the name in Settings. An empty code detects the language. Whisper knows more
@@ -86,23 +103,31 @@ pub fn language_choices() -> Vec<(str, str)> {
     ]
 }
 
-/// The name for a code, or the code itself when Settings does not list it.
-pub fn language_name(code: str) -> str {
-    for c in language_choices() { if c.0 == code { return c.1.clone() } }
-    code.clone()
+/// The codes in the language setting. It may name several, such as "en de", and none means every language.
+pub fn language_codes(setting: str) -> Vec<str> { std.text.split_whitespace(setting.replace(",", " ")) }
+
+/// What Settings shows for the language setting. A code that it does not list stands for itself.
+pub fn language_name(setting: str) -> str {
+    let all = language_choices()
+    let names: Vec<str> = []
+    for code in language_codes(setting) {
+        let name = code.clone()
+        for c in all { if c.0 == code { name = c.1.clone() } }
+        names.push(move name)
+    }
+    if names.is_empty() { all[0].1.clone() } else { std.text.join(names, ", ") }
 }
 
 /// The languages Parakeet v3 was trained on. It tells them apart by itself.
 priv const PARAKEET_LANGUAGES: str = "bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro ru sk sl es sv uk"
 
+/// Whether the model knows the language with this code.
 pub fn Model.speaks(m: Model, code: str) -> bool {
-    if m.engine != ENGINE_PARAKEET || code.is_empty() { return true }
-    for known in PARAKEET_LANGUAGES.split(" ") { if known == code { return true } }
-    false
+    std.text.split_whitespace(if m.engine == ENGINE_PARAKEET { PARAKEET_LANGUAGES } else { WHISPER_LANGUAGES }).contains(code)
 }
 
 pub fn has_model(p: Paths, m: Model) -> bool needs { std.sys.Fs } {
-    if (try std.sys.Fs.stat(std.path.join(p.models(), m.file))).ok() is .Some(s) { s.len == m.bytes } else { false }
+    if (try std.sys.Fs.stat(std.path.join(p.models(), m.file))).ok() is .Some(s) { s.len == m.bytes || m.url.is_empty() } else { false }
 }
 
 @derive(Copy, Eq)

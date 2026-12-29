@@ -183,11 +183,174 @@ test "tokens join into text, even when a character spans two of them" {
     assert v.decode([]) == ""
 }
 
-test "a prompt encodes to the longest pieces and skips unknown bytes" {
-    let v = words(["M", "ur", "Mur", "mur", " Mur", ".", " ", "'s"])
-    assert v.encode("Murmur's. Mur") == [2, 3, 7, 5, 4]
-    assert v.encode("M\u{e9}ur") == [0, 1]
-    assert v.encode("").is_empty()
+test "a name splits into the tokens that the model writes for it" {
+    // " Mur" comes last in this vocabulary, so the parts before it join first.
+    let v = words([" ", "M", "u", "r", "'", "s", "\u{e9}", "ur", " M", "'s", " Mur"])
+    v.push([195u8])
+    assert v.spell(" Mur's") == [10, 9]
+    assert v.spell("Murs") == [1, 7, 5]
+    assert v.spell("M\u{e9}") == [1, 6]
+    assert v.spell("Mx").is_empty()
+    assert v.spell("").is_empty()
+}
+
+test "names keep out of languages that have no space for them" {
+    let v = words([" ", "V", "i", "a", "l", "ia", "ial", "Vial", " Vial"])
+    let english = v.language("en") ?? 0
+    let japanese = v.language("ja") ?? 0
+    assert v.spell_names(["Vial"], english)[0].tokens == [8]
+    assert v.spell_names(["Vial"], japanese)[0].tokens == [7]
+    // Neither a name without tokens nor a whole sentence is worth listening for.
+    assert v.spell_names(["\u{e9}", std.text.repeat("V", 30)], english).is_empty()
+}
+
+test "a longer name may trail the best guess by more, up to a limit" {
+    let limits: Vec<f32> = []
+    for n in spell_all(["yay", "Pi-hole", "\u{e9}t\u{e9}", "\u{6771}\u{4eac}", "Hugging Face"], 1.5f32, 10.0f32, { _ => [1] }) { limits.push(n.limit) }
+    assert limits == [4.5f32, 9.0f32, 4.5f32, 6.0f32, 10.0f32]
+}
+
+test "the first word gets a capital and keeps its letters" {
+    let v = words([" ", "T", "o", " T", " To", " to", "n", " ton", " iPhone", "7", "\u{3042}", " zebra"])
+    assert v.raise(5) == [4]
+    // Few long words have a token with a capital, so the word takes several.
+    assert v.raise(7) == [4, 6]
+    // Nothing here spells "Zebra".
+    for id in [0u64, 4, 8, 9, 10, 11] { assert v.raise(id) == [id] }
+}
+
+test "a name comes near when its first token does, unless it has just been written" {
+    let names = [
+        SpelledName { tokens: [1, 2], limit: 6.0f32 },
+        SpelledName { tokens: [3], limit: 6.0f32 },
+        SpelledName { tokens: [1, 4], limit: 4.0f32 },
+    ]
+    let scores = [9.0f32, 4.0f32, 8.0f32, 9.0f32]
+    let near = near_names(names, [7], scores, 9.0f32)
+    assert near.len() == 2
+    assert near[0].at == 1 && near[0].gap == 0.0f32
+    assert near[1].at == 0 && near[1].gap == 5.0f32
+    assert near_names(names, [7, 1, 2], scores, 9.0f32).len() == 1
+    assert near_names(names, [2], scores, 9.0f32).len() == 2
+}
+
+test "a long dictionary costs no more than its closest names" {
+    let names = [SpelledName { tokens: [i], limit: 50.0f32 } for i: u64 in 0..40]
+    let scores = [i.to_f32() for i: u64 in 0..40]
+    let near = near_names(names, [], scores, 40.0f32)
+    assert near.len() == 16
+    assert near[0].at == 39 && near[15].at == 24
+}
+
+test "marks and spaces hold no letters" {
+    for piece in ["s", " the", "-get", "7", "\u{e9}", "\u{3042}"] { assert has_letters(std.bytes.of_str(piece)) }
+    for piece in [".", ", ", " -", "", "?!", "\u{3002}", "\u{2026}"] { assert !has_letters(std.bytes.of_str(piece)) }
+    assert has_letters(std.bytes.of_str("\u{3042}")[..2])
+}
+
+test "a word goes on with letters, but not with marks or a new word" {
+    for piece in ["s", "7", "\u{e9}t\u{e9}", "\u{fc}r"] { assert goes_on(std.bytes.of_str(piece), true) }
+    for piece in [" the", ".", "'s", "\u{2019}s", "\u{2581}der", ""] { assert !goes_on(std.bytes.of_str(piece), true) }
+    // In Japanese the next word follows at once.
+    assert !goes_on(std.bytes.of_str("\u{3092}"), false)
+    assert goes_on(std.bytes.of_str("s"), false)
+}
+
+/// Adds a tensor to a model file. It is all zeros except for `values`, which hold a place and a number.
+priv fn push_tensor(mut out: std.bytes.Bytes, name: str, dims: [u64], values: [(u64, f32)]) {
+    let count: u64 = 1
+    for d in dims { count *= d }
+    let numbers = Vec.filled<f32>(count, 0.0f32)
+    for (at, value) in values { numbers[at] = value }
+    out.push_u32_le(dims.len().to_u32())
+    out.push_u32_le(name.len().to_u32())
+    out.push_u32_le(0)
+    for d in dims { out.push_u32_le(d.to_u32()) }
+    out.push_bytes(std.bytes.of_str(name))
+    for n in numbers { out.push_u32_le(n.to_bits()) }
+}
+
+/// A whole model that recites "Ask vile and stop it", whatever it hears. Its layers do nothing, so the next word depends on
+/// its place and on the word before it. After "Vial" it would go on with "And stopped it".
+priv fn reciting_model() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for n in [0x67676d6cu32, 51865u32, 1500u32, 32u32, 1u32, 1u32, 448u32, 32u32, 1u32, 1u32, 2u32, 0u32, 2u32, 201u32] { out.push_u32_le(n) }
+    for _ in 0..402 { out.push_u32_le(0) }
+    let pieces = [" Ask", " vile", " and", " stop", " it", " Vial", " Dial", " And", " stopped", "Vi", "Via", "Vial", "Di", "Dia", "Dial"]
+    out.push_u32_le(pieces.len().to_u32())
+    for piece in pieces {
+        out.push_u32_le(piece.len().to_u32())
+        out.push_bytes(std.bytes.of_str(piece))
+    }
+    let zeros: [(u64, f32); 0] = []
+    push_tensor(mut out, "encoder.conv1.weight", [3, 2, 32], zeros)
+    push_tensor(mut out, "encoder.conv1.bias", [32], zeros)
+    push_tensor(mut out, "encoder.conv2.weight", [3, 32, 32], zeros)
+    push_tensor(mut out, "encoder.conv2.bias", [32], zeros)
+    push_tensor(mut out, "encoder.positional_embedding", [32, 1500], zeros)
+    for name in ["encoder.blocks.0.attn", "decoder.blocks.0.attn", "decoder.blocks.0.cross_attn"] {
+        for part in ["query", "key", "value", "out"] { push_tensor(mut out, "$name.$part.weight", [32, 32], zeros) }
+        for part in ["_ln.weight", "_ln.bias", ".query.bias", ".value.bias", ".out.bias"] { push_tensor(mut out, "$name$part", [32], zeros) }
+    }
+    for name in ["encoder.blocks.0.mlp", "decoder.blocks.0.mlp"] {
+        push_tensor(mut out, "$name.0.weight", [32, 128], zeros)
+        push_tensor(mut out, "$name.0.bias", [128], zeros)
+        push_tensor(mut out, "$name.2.weight", [128, 32], zeros)
+        for part in ["_ln.weight", "_ln.bias", ".2.bias"] { push_tensor(mut out, "$name$part", [32], zeros) }
+    }
+    for part in ["encoder.ln_post.weight", "encoder.ln_post.bias", "decoder.ln.bias"] { push_tensor(mut out, part, [32], zeros) }
+    push_tensor(mut out, "decoder.ln.weight", [32], [(i, 2.0f32) for i: u64 in 0..32])
+    // Directions 0 to 5 stand for the words of the text and its end, and 6 for having read a name.
+    let words: Vec<(u64, f32)> = [(i * 33, 1.0f32) for i: u64 in 0..5]
+    words.push((Vocab.new(51865).end_of_text() * 32 + 5, 1.0f32))
+    for (id, like, share) in [(5u64, 1u64, 0.8f32), (6u64, 1u64, 0.6f32), (7u64, 2u64, 0.9f32), (8u64, 3u64, 0.9f32)] {
+        words.push((id * 32 + like, share))
+        words.push((id * 32 + 6, 1.0f32))
+    }
+    push_tensor(mut out, "decoder.token_embedding.weight", [32, 51865], words)
+    // The decoder reads four special tokens first, and the last of them stands where the first word is due.
+    push_tensor(mut out, "decoder.positional_embedding", [32, 448], [((i + 3) * 32 + i, 4.0f32) for i: u64 in 0..6])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn map_reciting_model(dir: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "tiny.bin")
+    std.sys.Fs.write(path, reciting_model())?
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+}
+
+/// What the model writes for a second of silence.
+priv fn recite(mut w: Whisper, names: [str]) -> str needs { SpeechHost } {
+    let abort = AbortFlag.new()
+    let said = try w.transcribe(Vec.filled<f32>(16000, 0.0f32), names, "en", abort)
+    abort.close()
+    match move said {
+        .Ok(text) => text,
+        .Err(err) => err.message(),
+    }
+}
+
+test "a dictionary name changes no other word" {
+    provide { std.Unsafe } { provide { CudaOs, ParakeetCudaOs, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "murmur-whisper")?
+        let mapped = try map_reciting_model(dir.path())
+        dir.close() ?? ()
+        let w = Whisper.open(mapped?, .None, .None)?
+        let plain = " Ask vile and stop it"
+        assert recite(mut w, []) == plain
+        assert recite(mut w, ["Vial"]) == " Ask Vial and stop it"
+        // Only a very close name may stand in for a word that has a token of its own.
+        assert recite(mut w, ["Dial"]) == plain
+        w.close()
+    } }
+}
+
+test "a name can stand where a word begins, or in place of a comma" {
+    for piece in [" the", " 7", " ", "\u{2581}", "\u{2581}der", " \u{e9}t\u{e9}", ","] { assert takes_name(std.bytes.of_str(piece), true) }
+    for piece in ["s", "7", "\u{e9}t\u{e9}", ".", " '", "'s", "-", ""] { assert !takes_name(std.bytes.of_str(piece), true) }
+    // Without spaces, any letter can begin a word.
+    for piece in ["\u{3092}", "V", " V", "\u{2581}"] { assert takes_name(std.bytes.of_str(piece), false) }
+    for piece in ["\u{3002}", ".", " '", ""] { assert !takes_name(std.bytes.of_str(piece), false) }
 }
 
 test "special tokens sit where large-v3 and earlier models put them" {
@@ -199,6 +362,12 @@ test "special tokens sit where large-v3 and earlier models put them" {
     let small = Vocab.new(51865)
     assert small.language("yue") == .None
     assert small.language("auto") == .None
+
+    // A setting that names several leaves the choice between those, and one that names none leaves all of them.
+    assert small.languages("de en") == [50261, 50259]
+    assert small.languages("en, xx") == [50259]
+    assert small.languages("").len() == 99
+    assert large.languages("xx").len() == 100
     assert small.transcribe() == 50359
     assert small.first_timestamp() == 50364
 }

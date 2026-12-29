@@ -1,6 +1,5 @@
-/// The transducer half of Parakeet: a small LSTM that knows the text so far, and a joint network
-/// that scores the next token and how many frames to skip. Both run on the processor, because
-/// every step is tiny and depends on the one before it.
+/// The transducer half of Parakeet on the processor: a small LSTM that knows the text so far, and a joint network that
+/// scores the next token and how many frames to skip.
 namespace murmur
 
 /// Target rows per worker task so small LSTM and joint matrices still spread across cores.
@@ -119,23 +118,68 @@ pub fn pk_lstm_step(gates: [f32], mut hidden: [f32], mut cell: [f32]) {
 
 priv fn pk_logistic(x: f32) -> f32 { 1.0f32 / (1.0f32 + std.f32.exp(0.0f32 - x)) }
 
-/// What the prediction network remembers about the text so far, plus reusable step buffers.
-priv struct ParakeetMemory { hidden: Vec<Vec<f32>>, cell: Vec<Vec<f32>>, x: Vec<f32>, gates: Vec<f32> }
+/// What the prediction network remembers about a text, and what that adds to the joint network.
+priv struct ParakeetMemory { hidden: Vec<Vec<f32>>, cell: Vec<Vec<f32>>, said: Vec<f32> }
 
-/// Biases, expanded once per transcription.
-priv struct ParakeetBiases { lstm: Vec<Vec<f32>>, joint: Vec<f32>, logits: Vec<f32> }
+/// Memories a decoder holds. One waits while the decoder tries a name with the other two, reading one and writing the other.
+pub const PK_MEMORIES: u64 = 3
 
-/// Feeds one token to the prediction network and writes its half of the joint network's input.
-priv fn pk_predict(file: [u8], d: ParakeetDecoder, b: ParakeetBiases, token: u64, mut memory: ParakeetMemory, mut said: [f32]) needs { std.tasks.Tasks } {
-    let size = d.embedding.row_bytes()
-    pk_dequantize(d.embedding.kind, d.embedding.bytes(file)[token * size..(token + 1) * size], mut memory.x)
-    for i in 0..d.lstm.len() {
-        let inp = if i == 0 { memory.x.view_of() } else { memory.hidden[i - 1].view_of() }
-        pk_project_pair_into(file, d.lstm[i].input, inp, d.lstm[i].hidden, memory.hidden[i], b.lstm[i], mut memory.gates)
-        pk_lstm_step(memory.gates, mut memory.hidden[i], mut memory.cell[i])
+/// The decoder on the processor. The biases are expanded once, and the rest is working memory.
+pub struct ParakeetText {
+    lstm_biases: Vec<Vec<f32>>
+    joint_bias: Vec<f32>
+    logits_bias: Vec<f32>
+    memories: Vec<ParakeetMemory>
+    x: Vec<f32>
+    gates: Vec<f32>
+    mixed: Vec<f32>
+}
+
+pub fn ParakeetText.new(file: [u8], d: ParakeetDecoder) -> ParakeetText {
+    let width = d.logits.weight.cols
+    let zeros = [Vec.filled<f32>(width, 0.0f32) for _ in d.lstm]
+    ParakeetText {
+        lstm_biases: [layer.bias.floats(file) for layer in d.lstm],
+        joint_bias: d.joint.bias.floats(file),
+        logits_bias: d.logits.bias.floats(file),
+        memories: [ParakeetMemory { hidden: zeros.clone(), cell: zeros.clone(), said: Vec.filled<f32>(d.joint.weight.rows, 0.0f32) } for _ in 0..PK_MEMORIES],
+        x: Vec.filled<f32>(d.embedding.cols, 0.0f32),
+        gates: Vec.filled<f32>(if d.lstm.is_empty() { 0 } else { d.lstm[0].input.rows }, 0.0f32),
+        mixed: Vec.filled<f32>(width, 0.0f32),
     }
-    let last = if d.lstm.is_empty() { memory.x.view_of() } else { memory.hidden[d.lstm.len() - 1].view_of() }
-    pk_project_into(file, d.joint.weight, last, b.joint, mut said)
+}
+
+/// Empties one of the memories.
+pub fn ParakeetText.forget(mut t: ParakeetText, memory: u64) {
+    for i in 0..t.lstm_biases.len() {
+        for j in 0..t.memories[memory].hidden[i].len() {
+            t.memories[memory].hidden[i][j] = 0.0f32
+            t.memories[memory].cell[i][j] = 0.0f32
+        }
+    }
+}
+
+/// Adds `token` to the text in the memory `from` and keeps the result in the memory `to`.
+pub fn ParakeetText.feed(mut t: ParakeetText, file: [u8], d: ParakeetDecoder, token: u64, from: u64, to: u64) needs { std.tasks.Tasks } {
+    let size = d.embedding.row_bytes()
+    pk_dequantize(d.embedding.kind, d.embedding.bytes(file)[token * size..(token + 1) * size], mut t.x)
+    let m = t.memories[from].clone()
+    for i in 0..d.lstm.len() {
+        let x = if i == 0 { t.x.view_of() } else { m.hidden[i - 1].view_of() }
+        pk_project_pair_into(file, d.lstm[i].input, x, d.lstm[i].hidden, m.hidden[i], t.lstm_biases[i], mut t.gates)
+        pk_lstm_step(t.gates, mut m.hidden[i], mut m.cell[i])
+    }
+    let last = if d.lstm.is_empty() { t.x.view_of() } else { m.hidden[d.lstm.len() - 1].view_of() }
+    pk_project_into(file, d.joint.weight, last, t.joint_bias, mut m.said)
+    t.memories[to] = move m
+}
+
+/// Rates what comes next at `frame` after the text in `memory`. `frames` holds encoder frames already projected for the
+/// joint network.
+pub fn ParakeetText.rate(mut t: ParakeetText, file: [u8], d: ParakeetDecoder, frames: [f32], frame: u64, memory: u64, mut scores: [f32]) needs { std.tasks.Tasks } {
+    let width = t.mixed.len()
+    for i in 0..width { t.mixed[i] = std.num.max(frames[frame * width + i] + t.memories[memory].said[i], 0.0f32) }
+    pk_project_into(file, d.logits.weight, t.mixed, t.logits_bias, mut scores)
 }
 
 /// The position of the largest value. The first one wins a tie.
@@ -156,39 +200,4 @@ pub fn ParakeetCursor.advance(c: ParakeetCursor, blank: bool, duration: u64, bur
     if duration > 0 { return ParakeetCursor { frame: c.frame + duration, emitted: 0 } }
     if c.emitted + 1 >= burst { return ParakeetCursor { frame: c.frame + 1, emitted: 0 } }
     ParakeetCursor { emitted: c.emitted + 1, ..c }
-}
-
-/// Picks the most likely token at every step. `frames` holds encoder frames already projected
-/// for the joint network.
-pub fn pk_decode(file: [u8], d: ParakeetDecoder, durations: [u64], burst: u64, frames: [f32], abort: AbortFlag) -> Vec<u64> needs { std.tasks.Tasks } fails { ParakeetError } {
-    let width = d.logits.weight.cols
-    let count = frames.len() / width
-    let blank = d.embedding.rows - 1
-    let zeros = [Vec.filled<f32>(width, 0.0f32) for _ in d.lstm]
-    let gate_rows = if d.lstm.is_empty() { 0u64 } else { d.lstm[0].input.rows }
-    let memory = ParakeetMemory { hidden: zeros.clone(), cell: move zeros, x: Vec.filled<f32>(d.embedding.cols, 0.0f32), gates: Vec.filled<f32>(gate_rows, 0.0f32) }
-    let biases = ParakeetBiases {
-        lstm: [layer.bias.floats(file) for layer in d.lstm],
-        joint: d.joint.bias.floats(file),
-        logits: d.logits.bias.floats(file),
-    }
-    let said = Vec.filled<f32>(d.joint.weight.rows, 0.0f32)
-    pk_predict(file, d, biases, blank, mut memory, mut said)
-    let tokens: Vec<u64> = []
-    let at = ParakeetCursor { frame: 0, emitted: 0 }
-    let mixed = Vec.filled<f32>(width, 0.0f32)
-    let scores = Vec.filled<f32>(d.logits.weight.rows, 0.0f32)
-    while at.frame < count {
-        if abort.is_set() { fail ParakeetError.Cancelled }
-        for i in 0..width { mixed[i] = std.num.max(frames[at.frame * width + i] + said[i], 0.0f32) }
-        pk_project_into(file, d.logits.weight, mixed, biases.logits, mut scores)
-        let token = pk_largest(scores[..blank + 1])
-        let duration = durations[pk_largest(scores[blank + 1..])]
-        if token != blank {
-            tokens.push(token)
-            pk_predict(file, d, biases, token, mut memory, mut said)
-        }
-        at = at.advance(token == blank, duration, burst)
-    }
-    tokens
 }
