@@ -745,6 +745,48 @@ priv fn correction_story(root: str) needs { DictationTest } fails { std.sys.IoEr
     r.close()
 }
 
+priv fn delete_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.settings.keep_history = true
+    r.a.history = [Entry { at: 3, text: "newest" }, Entry { at: 2, text: "secret" }, Entry { at: 1, text: "oldest" }]
+    r.a.said = "newest"
+    let offer = Word { hear: "old est", write: "oldest" }
+    r.a.win.offers = [WordOffer { entry: 1, heard: "", word: offer.clone(), added: false }, WordOffer { entry: 2, heard: "", word: offer, added: false }]
+
+    // The other entries keep their offers, and the file forgets the text too.
+    r.click(.Forget(1))
+    assert r.a.history.len() == 2
+    assert r.a.history[1].text == "oldest"
+    assert r.a.win.offers.len() == 1
+    assert r.a.win.offers[0].entry == 1
+    assert load_history(r.a.paths) == r.a.history
+    assert r.a.last_text() == "newest"
+
+    // The newest one does not come back through paste-last.
+    r.click(.Forget(0))
+    assert r.a.last_text() == "oldest"
+    r.click(.Forget(0))
+    assert r.a.last_text().is_empty()
+    assert load_history(r.a.paths).is_empty()
+    r.close()
+}
+
+test "a deleted dictation leaves nothing behind" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try delete_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 /// Counts how often the app asked whether the model may stay, and how often it asked for the model.
 priv fn Rig.asked(r: Rig) -> (u64, u64) needs { DictationTest } {
     let rests: u64 = 0

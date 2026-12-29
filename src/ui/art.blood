@@ -2,7 +2,7 @@
 namespace murmur
 
 @derive(Copy, Eq)
-pub enum Icon { Drop, Cross, Check, Copy, Mic, Search, Minimize, Wave, Down }
+pub enum Icon { Drop, Cross, Check, Copy, Mic, Search, Minimize, Wave, Down, Bin }
 
 pub struct Art {
     splatter: Canvas
@@ -105,11 +105,12 @@ priv fn icon_body(i: Icon) -> str {
         .Minimize => r#"<path d="M5 12h14" stroke="red" stroke-width="2"/>"#,
         .Wave => r#"<path fill="none" stroke="red" stroke-width="2.3" stroke-linecap="round" d="M3 10v4M7.5 6v12M12 3v18m4.5-14v10m4.5-7v4"/>"#,
         .Down => r#"<path fill="none" stroke="red" stroke-width="3.2" d="m5 9 7 7 7-7"/>"#,
+        .Bin => r#"<path fill="none" stroke="red" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" d="M4 6.5h16M9.3 6.2V3.8h5.4v2.4M6 6.5l.9 14h10.2l.9-14M10.2 10.3v6.4m3.6-6.4v6.4"/>"#,
     }
 }
 
 priv fn icon_index(i: Icon) -> u64 {
-    match i { .Drop => 0, .Cross => 1, .Check => 2, .Copy => 3, .Mic => 4, .Search => 5, .Minimize => 6, .Wave => 7, .Down => 8 }
+    match i { .Drop => 0, .Cross => 1, .Check => 2, .Copy => 3, .Mic => 4, .Search => 5, .Minimize => 6, .Wave => 7, .Down => 8, .Bin => 9 }
 }
 
 priv fn render_icon(a: Art, i: Icon, w: i64, h: i64) -> Mask {

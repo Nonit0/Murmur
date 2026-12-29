@@ -1754,6 +1754,15 @@ priv fn App.learn(mut a: App, j: u64) needs { Platform } {
     log("learned a phrase, ${a.settings.words.len()} in the dictionary")
 }
 
+/// Deletes one dictation.
+priv fn App.forget_entry(mut a: App, i: u64) needs { Platform } {
+    let .Some(gone) = a.history.try_remove(i) else { return }
+    if i == 0 && a.said == gone.text { a.said = "" }
+    a.win.history_lost(i)
+    save_history(a.paths, a.history)
+    log("deleted a dictation, ${a.history.len()} left")
+}
+
 pub fn App.forget(mut a: App) needs { Platform } {
     a.said = ""
     a.failed = []
@@ -2062,6 +2071,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
                 a.copied_until = now_ms() + COPIED_MS
             }
         },
+        .Forget(i) => a.forget_entry(i),
         .Edit(i) => a.begin_edit(i),
         .Learn(j) => a.learn(j),
         .Skip(j) => {
@@ -2107,7 +2117,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .Hint => a.open_tab(TAB_SETTINGS),
         .Record => { let _ = a.listen(.Button) },
-        .None | .Drag | .Row(_) | .Hear | .Write | .Filter | .Draft | .Save => (),
+        .None | .Drag | .Row(_) | .Entry(_) | .Hear | .Write | .Filter | .Draft | .Save => (),
     }
 }
 
@@ -2283,7 +2293,7 @@ pub fn App.on_motion(mut a: App, surface: i32, x: f64, y: f64) needs { Platform 
         4 | 8 => CUR_EW,
         5 | 10 => CUR_NWSE,
         6 | 9 => CUR_NESW,
-        _ => if t is .None | .Drag | .Row(_) { CUR_DEFAULT } else if t is .Filter | .Hear | .Write | .Edit(_) | .Draft { CUR_TEXT } else { CUR_POINTER },
+        _ => if t is .None | .Drag | .Row(_) | .Entry(_) { CUR_DEFAULT } else if t is .Filter | .Hear | .Write | .Edit(_) | .Draft { CUR_TEXT } else { CUR_POINTER },
     })
 }
 
@@ -2464,7 +2474,7 @@ priv fn App.move_focus(mut a: App, forward: bool) {
     let stops: Vec<Target> = []
     let skip = !(a.win.menu is .None)
     for h in a.win.hits {
-        if h.what is .None | .Drag | .Row(_) { continue }
+        if h.what is .None | .Drag | .Row(_) | .Entry(_) { continue }
         if skip && !(h.what is .Choice(_)) { continue }
         stops.push(h.what)
     }

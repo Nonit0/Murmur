@@ -104,6 +104,8 @@ In Dictionary, add the names you use, such as kubectl or Hyprland. Murmur listen
 
 To fix a dictation, click its text in History, edit it, and press Enter. Escape keeps the old text. Murmur then lists the phrases you changed, and **Add to dictionary** makes it write them your way from then on. The text you already typed into another app does not change.
 
+To delete a single dictation, rest the pointer on it and click the bin. `murmur clear` deletes them all.
+
 | Dictionary | Settings |
 |---|---|
 | ![Dictionary with names, and with a spoken phrase paired with its spelling](docs/dictionary.png) | ![Settings for the model, GPU, microphone, language, shortcuts, cleanup, history, clipboard, recording bar, and recorder color](docs/settings.png) |

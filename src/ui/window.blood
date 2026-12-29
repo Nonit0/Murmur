@@ -18,7 +18,10 @@ pub enum Target {
     Find,
     Filter,
     CloseFind,
+    /// The row of a dictation around its controls.
+    Entry(u64),
     Copy(u64),
+    Forget(u64),
     /// The text of a dictation. A press starts a correction.
     Edit(u64),
     Draft,
@@ -555,6 +558,7 @@ priv fn Window.draw_history(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics
         let h = v.rows[i].h + extra
         more += extra
         if y + h < view.y || y > view.bottom() { continue }
+        v.hit_in(Rect { x, y, w, h }, view, .Entry(v.rows[i].entry))
         v.draw_entry(mut k, mut c, m, view, lane, i, y, when_text(history[v.rows[i].entry].at, s.now, s.offset))
         if i + 1 < n { c.fill(Rect { x, y: y + h - m.px, w, h: m.px }.snap(), 0.0, 0x302023ffu32) }
     }
@@ -591,6 +595,12 @@ priv fn Window.draw_entry(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, 
     let color = if done || v.hover == what { 0xff2946ffu32 } else { 0x9e878dffu32 }
     k.art.icon(mut c, if done { .Check } else { .Copy }, b.cx(), cy, m.e * 1.35, m.e * 1.35, color)
     v.hit_in(b, view, what)
+    let bin = mid(b.x, y + m.e * 0.95, lane.button, m.e * 1.2)
+    let forget = Target.Forget(entry)
+    if v.hover is .Entry(e) | .Edit(e) | .Copy(e) | .Forget(e) && e == entry || v.focus == forget {
+        k.art.icon(mut c, .Bin, bin.cx(), bin.cy(), m.e * 1.1, m.e * 1.1, if v.hover == forget { 0xff2946ffu32 } else { 0x9e878dffu32 })
+    }
+    v.hit_in(bin, view, forget)
     let oy = y + h - m.px - m.e * 0.3
     for j in 0..v.offers.len() {
         if v.offers[j].entry != entry { continue }
@@ -650,6 +660,14 @@ pub fn Window.history_grew(mut v: Window, len: u64) {
     if v.edit is .Some(i) { v.edit = if i + 1 < len { .Some(i + 1) } else { .None } }
     for o in mut v.offers { o.entry += 1 }
     v.offers.retain(|o| o.entry < len)
+}
+
+/// Keeps offers with their entries after the entry at `gone` has left the list.
+pub fn Window.history_lost(mut v: Window, gone: u64) {
+    v.offers.retain(|o| o.entry != gone)
+    for o in mut v.offers { if o.entry > gone { o.entry -= 1 } }
+    v.copied = .None
+    v.revision += 1
 }
 
 priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, view: Rect, st: Settings) -> f64 needs { FontHost } {
@@ -726,6 +744,7 @@ pub fn tip_text(what: Target) -> str {
         .Write => "How to write it. Murmur also listens for this spelling.",
         .Edit(_) => "Click to fix this text",
         .Copy(_) => "Copy",
+        .Forget(_) => "Delete",
         .Save => "Save",
         .Skip(_) => "Dismiss",
         .Remove(_) => "Remove",
