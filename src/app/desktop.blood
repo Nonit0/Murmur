@@ -149,5 +149,5 @@ pub fn omarchy_selected() -> bool needs { std.sys.Env, std.sys.Fs } {
     backend.trim() == "murmur"
 }
 
-/// The recorder in the colors of the current Omarchy theme.
-pub fn omarchy_colors(p: Paths) -> Option<RecorderColors> needs { std.sys.Fs } { theme_colors(std.sys.Fs.read_text(p.theme) ?? "") }
+/// The current Omarchy theme.
+pub fn omarchy_theme(p: Paths) -> Option<Theme> needs { std.sys.Fs } { theme_file(std.sys.Fs.read_text(std.path.join(p.omarchy, "theme/colors.toml")) ?? "") }

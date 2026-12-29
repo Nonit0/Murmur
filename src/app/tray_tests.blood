@@ -457,6 +457,39 @@ test "reduced motion reads the portal, keeps clicks that arrive meanwhile, and g
     }
 }
 
+test "the desktop's colors arrive later, and again when they change" {
+    provide { std.sys.Host } {
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let opened = tray_on(move sock, peer)
+        let ok = opened.is_some()
+        if move opened is .Some(t) {
+            let _ = bus_inbox(peer)
+            t.follow_look()
+            let sent = bus_inbox(peer)
+            assert sent.len() == 2 && sent[0].member == "AddMatch"
+            assert sent[1].member == "ReadAll" && sent[1].dest == "org.freedesktop.portal.Desktop" && bus_fits(sent[1].sig, sent[1].body)
+            assert t.pump().is_empty() && t.take_look().is_none()
+            assert bus_send(peer, BusMsg { serial: 50, reply_to: sent[1].serial, sender: ":1.3", ..kde_look() })
+            assert t.pump().is_empty()
+            assert t.take_look() == read_look(kde_look())
+            assert t.take_look().is_none()
+
+            // An answer from before the change does not count.
+            assert bus_send(peer, BusMsg { kind: DBUS_SIGNAL, serial: 51, path: "/org/freedesktop/portal/desktop", iface: "org.freedesktop.portal.Settings", member: "SettingChanged", sender: ":1.3" })
+            assert t.pump().is_empty()
+            let again = bus_inbox(peer)
+            assert again.len() == 1 && again[0].member == "ReadAll"
+            assert bus_send(peer, BusMsg { serial: 52, reply_to: sent[1].serial, sender: ":1.3", ..kde_look() })
+            assert bus_send(peer, BusMsg { kind: DBUS_ERROR, serial: 53, reply_to: again[0].serial, error: "org.freedesktop.DBus.Error.NoReply", sender: ":1.3" })
+            assert t.pump().is_empty()
+            assert t.take_look().is_none() && t.is_open()
+            t.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
 test "a bus that stops reading never blocks the tray, and every signal arrives later" {
     provide { std.sys.Host } {
         let (sock, peer) = std.sys.Unix.pair_nonblocking()?

@@ -567,9 +567,14 @@ priv fn tap_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     r.close()
 }
 
+priv fn Rig.draw_window(mut r: Rig) needs { DictationTest } {
+    let s = r.a.scene()
+    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, s, r.a.settings, r.a.history, 1.0)
+}
+
 /// Draws the window and answers the middle of a control, 3 pixels from its left edge.
 priv fn Rig.find(mut r: Rig, what: Target) -> (f64, f64) needs { DictationTest } {
-    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, sample_scene(), r.a.settings, r.a.history, 1.0)
+    r.draw_window()
     for h in r.a.win.hits { if h.what == what { return (h.r.x + 3.0, h.r.cy()) } }
     assert false
     (0.0, 0.0)
@@ -579,7 +584,7 @@ priv fn Rig.click(mut r: Rig, what: Target) needs { DictationTest } {
     let at = r.find(what)
     r.a.on_button(SURF_WINDOW, true, at.0, at.1)
     r.a.on_button(SURF_WINDOW, false, at.0, at.1)
-    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, sample_scene(), r.a.settings, r.a.history, 1.0)
+    r.draw_window()
 }
 
 priv fn tip_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
@@ -617,7 +622,7 @@ priv fn tip_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     r.a.on_button(SURF_WINDOW, false, other.0, other.1)
     assert r.a.settings.keep_history == before
     // Every setting explains itself.
-    for i in 0..10 { assert !tip_text(.Row(i)).is_empty() }
+    for i in 0..11 { assert !tip_text(.Row(i)).is_empty() }
     r.a.win_open = false
     r.close()
 }
@@ -1025,21 +1030,17 @@ test "a tip shows once the pointer rests on a setting" {
     }
 }
 
-/// Clicks the switch that shows only on Omarchy.
-priv fn Rig.switch_theme(mut r: Rig) needs { DictationTest } {
-    let s = sample_scene()
-    r.a.win.tab = TAB_SETTINGS
-    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, s, r.a.settings, r.a.history, 1.0)
-    for h in r.a.win.hits { assert h.what != Target.OmarchyColors }
-    s.omarchy = true
-    r.a.win.draw(mut r.a.kit, mut r.a.win_canvas, s, r.a.settings, r.a.history, 1.0)
-    for h in r.a.win.hits.clone() {
-        if h.what != Target.OmarchyColors { continue }
-        r.a.on_button(SURF_WINDOW, true, h.r.x + 3.0, h.r.cy())
-        r.a.on_button(SURF_WINDOW, false, h.r.x + 3.0, h.r.cy())
-        return
+/// Picks a recorder color in Settings. Answers whether it was in the list.
+priv fn Rig.pick_color(mut r: Rig, label: str) -> bool needs { DictationTest } {
+    let labels = r.a.scene().recorder_colors.clone()
+    for i in 0..labels.len() {
+        if labels[i] != label { continue }
+        r.a.win.tab = TAB_SETTINGS
+        r.click(.RecorderColor)
+        r.click(.Choice(i))
+        return true
     }
-    assert false
+    false
 }
 
 priv fn theme_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
@@ -1047,32 +1048,54 @@ priv fn theme_story(root: str) needs { DictationTest } fails { std.sys.IoError }
         assert false
         return
     }
-    let red = RecorderColors {}
     r.a.win_open = true
-    r.a.paths.theme = std.path.join(root, "colors.toml")
-    std.sys.write_text(r.a.paths.theme, "accent = \"#89b4fa\"\nbackground = \"#1e1e2e\"\nforeground = \"#cdd6f4\"\n") ?? ()
+    assert !r.pick_color("Match desktop")
+    assert r.pick_color("Blue")
     r.a.follow_theme(1000.0)
-    assert r.a.kit.colors == red
-    r.switch_theme()
-    r.a.follow_theme(1001.0)
-    assert r.a.kit.colors.accent == 0x89b4faffu32
+    assert r.a.kit.colors == ready_colors("blue")
 
-    // A switch takes the file away for a moment.
-    std.sys.Fs.remove(r.a.paths.theme) ?? ()
+    r.a.set_look(DesktopLook { scheme: .Some(2), accent: .Some(0x3daee9ffu32) })
+    r.a.follow_theme(1001.0)
+    assert r.a.kit.colors == ready_colors("blue")
+    assert r.pick_color("Match desktop")
+    r.a.follow_theme(1002.0)
+    let light = r.a.kit.colors.clone()
+    assert luminance(light.bottom) > 0.9 && contrast(light.accent, light.bottom) >= VISIBLE
+    r.a.set_look(DesktopLook { scheme: .Some(1), accent: .Some(0x3daee9ffu32) })
+    r.a.follow_theme(1003.0)
+    assert r.a.kit.colors.accent == 0x3daee9ffu32 && luminance(r.a.kit.colors.bottom) < 0.1
+
+    // An Omarchy theme counts on Hyprland only, and there it is all that counts. A switch takes it away for a moment.
+    let theme = std.path.join(root, "theme")
+    let file = std.path.join(theme, "colors.toml")
+    r.a.paths.omarchy = root.clone()
+    std.sys.Fs.make_dir_all(theme) ?? ()
+    std.sys.write_text(file, "accent = \"#89b4fa\"\nbackground = \"#1e1e2e\"\nforeground = \"#cdd6f4\"\n") ?? ()
+    r.a.follow_theme(1500.0)
+    assert r.a.kit.colors.accent == 0x3daee9ffu32
+    r.a.hypr = .Some(root.clone())
     r.a.follow_theme(2000.0)
     assert r.a.kit.colors.accent == 0x89b4faffu32
-    std.sys.write_text(r.a.paths.theme, "accent = \"#1e66f5\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\n") ?? ()
+    std.sys.Fs.remove(file) ?? ()
     r.a.follow_theme(3000.0)
-    assert r.a.kit.colors.accent == 0x1e66f5ffu32
-    assert r.a.kit.colors.bottom == 0xeff1f5ffu32
+    assert r.a.kit.colors.accent == 0x89b4faffu32
+    std.sys.write_text(file, "accent = \"#1e66f5\"\nbackground = \"#eff1f5\"\nforeground = \"#4c4f69\"\n") ?? ()
+    r.a.follow_theme(4000.0)
+    assert r.a.kit.colors.accent == 0x1e66f5ffu32 && r.a.kit.colors.bottom == 0xeff1f5ffu32
 
-    r.switch_theme()
-    r.a.follow_theme(3001.0)
-    assert r.a.kit.colors == red
+    r.a.hypr = .None
+    assert r.pick_color("Murmur red")
+    r.a.follow_theme(4001.0)
+    assert r.a.kit.colors == RecorderColors {}
+
+    // GNOME on Wayland has no recorder to color.
+    r.a.way.way[0].globals.layer = 0
+    r.draw_window()
+    for h in r.a.win.hits { assert h.what != Target.RecorderColor }
     r.close()
 }
 
-test "the recorder follows the Omarchy theme only when asked" {
+test "the recorder takes the color picked in Settings" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
             provide { std.sys.Env.Empty } {

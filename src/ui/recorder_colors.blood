@@ -1,4 +1,4 @@
-/// What the recorder is painted with: Murmur's own red, or colors made from a desktop theme.
+/// What the recorder is painted with: Murmur's own red, or colors made from a theme.
 namespace murmur
 
 @derive(Eq)
@@ -26,17 +26,51 @@ pub struct RecorderColors {
     pub notice_text: u32 = 0xe9d0d0ffu32
 }
 
+/// The three opaque colors that decide all others.
+@derive(Copy, Eq)
+pub struct Theme { pub background: u32, pub foreground: u32, pub accent: u32 }
+
+/// The color in the settings file that follows the desktop.
+pub const MATCH_DESKTOP: str = "desktop"
+
+/// Choices for the recorder: the name in the settings file and the one in Settings.
+pub fn color_choices() -> Vec<(str, str)> {
+    [("red", "Murmur red"), (MATCH_DESKTOP, "Match desktop"), ("blue", "Blue"), ("green", "Green"), ("purple", "Purple"), ("orange", "Orange"), ("gray", "Gray")]
+}
+
+/// The name Settings shows for a choice. Any other name is Murmur's red.
+pub fn color_name(id: str) -> str {
+    for c in color_choices() { if c.0 == id { return c.1.clone() } }
+    color_choices()[0].1.clone()
+}
+
+/// The colors of a ready-made choice, as dark as Murmur's own red. Any other name is that red.
+pub fn ready_colors(name: str) -> RecorderColors {
+    let accent = match name {
+        "blue" => 0x4c8dffffu32,
+        "green" => 0x2fd07affu32,
+        "purple" => 0xa970ffffu32,
+        "orange" => 0xff9838ffu32,
+        "gray" => 0xb6b6bfffu32,
+        _ => return RecorderColors {},
+    }
+    Theme { background: mix(0x0a0a0cffu32, accent, 0.03), foreground: mix(0xffffffffu32, accent, 0.1), accent }.colors()
+}
+
 /// The least contrast that WCAG asks of graphics.
 priv const VISIBLE: f64 = 3.0
 
 /// Reads the `colors.toml` of an Omarchy theme. A file without the three colors it needs answers nothing.
-pub fn theme_colors(toml: str) -> Option<RecorderColors> {
-    let .Some(bg) = theme_color(toml, "background") else { return .None }
-    let .Some(fg) = theme_color(toml, "foreground") else { return .None }
-    let .Some(wanted) = theme_color(toml, "accent") else { return .None }
-    let accent = wanted
-    for part in 1..=10 { if contrast(accent, bg) < VISIBLE { accent = mix(wanted, fg, part.to_f64() / 10.0) } }
-    .Some(RecorderColors {
+pub fn theme_file(toml: str) -> Option<Theme> {
+    .Some(Theme { background: theme_color(toml, "background")?, foreground: theme_color(toml, "foreground")?, accent: theme_color(toml, "accent")? })
+}
+
+pub fn Theme.colors(t: Theme) -> RecorderColors {
+    let bg = t.background
+    let fg = t.foreground
+    let accent = t.accent
+    for part in 1..=10 { if contrast(accent, bg) < VISIBLE { accent = mix(t.accent, fg, part.to_f64() / 10.0) } }
+    RecorderColors {
         shadow: if luminance(bg) > luminance(fg) { 0x00000040u32 } else { 0x000000aau32 },
         glow: (accent & 0xffffff00u32) | 0x30u32,
         top: mix(bg, accent, 0.06),
@@ -56,7 +90,7 @@ pub fn theme_colors(toml: str) -> Option<RecorderColors> {
         notice: bg,
         notice_edge: mix(bg, accent, 0.4),
         notice_text: fg,
-    })
+    }
 }
 
 /// The value of a `key = "#rrggbb"` line.
@@ -71,6 +105,9 @@ priv fn theme_color(toml: str, key: str) -> Option<u32> {
     }
     .None
 }
+
+/// Writes an opaque color as `RRGGBB`.
+pub fn color_text(c: u32) -> str { std.text.fmt_hex_u64_upper((c >> 8u32).to_u64(), 6) }
 
 /// Moves `from` toward `to` by `part` of the way. Both are opaque.
 priv fn mix(from: u32, to: u32, part: f64) -> u32 {

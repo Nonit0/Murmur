@@ -70,6 +70,9 @@ pub fn Desk.win_raise(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0]
 pub fn Desk.rec_open(mut d: Desk, w: i32, h: i32) -> bool needs { Platform } { if d.on_x11() { d.x11[0].rec_open(w, h) } else { d.way[0].rec_open(w, h) } }
 pub fn Desk.rec_close(mut d: Desk) needs { Platform } { if d.on_x11() { d.x11[0].rec_close() } else { d.way[0].rec_close() } }
 
+/// Whether the desktop lets Murmur draw the recorder over other apps.
+pub fn Desk.has_recorder(d: Desk) -> bool { d.on_x11() || d.way[0].has_layers() }
+
 /// Clicks outside this rectangle go to the app below the recorder.
 pub fn Desk.rec_input(mut d: Desk, x: i32, y: i32, w: i32, h: i32) needs { Platform } {
     if d.on_x11() { d.x11[0].rec_input(x, y, w, h) } else { d.way[0].rec_input(x, y, w, h) }

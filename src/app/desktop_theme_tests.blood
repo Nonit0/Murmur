@@ -1,0 +1,76 @@
+/// Tests for the colors a desktop shares, with the answers of real portals.
+namespace murmur
+
+/// Packs the answer to `look_request`. A setting is its name, its signature, and its value as text.
+priv fn shared(spaces: [(str, Vec<(str, str, str)>)]) -> BusMsg {
+    let w = BusWriter.new()
+    let all = w.open_array(8)
+    for space in spaces {
+        w.align(8)
+        w.put_str(space.0)
+        let settings = w.open_array(8)
+        for s in space.1 {
+            w.align(8)
+            w.put_str(s.0)
+            w.put_sig(s.1)
+            match s.1 {
+                "u" => w.put_u32((try std.num.parse_u32(s.2)).ok() ?? 0),
+                "(ddd)" => {
+                    w.align(8)
+                    for part in s.2.split(" ") { w.bytes.push_u64_le(std.f64.to_bits((try std.num.parse_f64(part)).ok() ?? 0.0)) }
+                },
+                _ => w.put_str(s.2),
+            }
+        }
+        w.close_array(settings)
+    }
+    w.close_array(all)
+    BusMsg { kind: DBUS_RETURN, sig: "a{sa{sv}}", body: w.finish() }
+}
+
+priv const COMMON: str = "org.freedesktop.appearance"
+priv const KDE_WINDOW: str = "org.kde.kdeglobals.Colors:Window"
+
+/// Plasma 6.6 with Breeze Light.
+pub fn kde_look() -> BusMsg {
+    shared([
+        (COMMON, [("contrast", "u", "0"), ("color-scheme", "u", "2"), ("reduced-motion", "u", "0"), ("accent-color", "(ddd)", "0.239216 0.682353 0.913725")]),
+        (KDE_WINDOW, [("ForegroundLink", "s", "41,128,185"), ("ForegroundNormal", "s", "35,38,41"), ("BackgroundAlternate", "s", "227,229,231"), ("BackgroundNormal", "s", "239,240,241")]),
+    ])
+}
+
+priv fn themed(m: BusMsg) -> Option<Theme> { if read_look(m) is .Some(look) { look.theme() } else { .None } }
+
+test "a desktop's own colors reach the recorder" {
+    assert themed(kde_look()) == .Some(Theme { background: 0xeff0f1ffu32, foreground: 0x232629ffu32, accent: 0x3daee9ffu32 })
+    let accent = shared([(COMMON, [("color-scheme", "u", "1"), ("accent-color", "(ddd)", "0.2 0.4 0.6")])])
+    assert themed(accent) == .Some(Theme { background: 0x242424ffu32, foreground: 0xffffffffu32, accent: 0x336699ffu32 })
+    let light = shared([(COMMON, [("contrast", "u", "0"), ("color-scheme", "u", "2")])])
+    assert themed(light) == .Some(Theme { background: 0xfafafaffu32, foreground: 0x2e2e32ffu32, accent: RecorderColors {}.accent })
+}
+
+test "a desktop that has not chosen any color shares none" {
+    // Cinnamon 6.4 sends an accent color that means none.
+    assert themed(shared([(COMMON, [("contrast", "u", "0"), ("color-scheme", "u", "0"), ("accent-color", "(ddd)", "-1 -1 -1")])])).is_none()
+    assert themed(shared([(COMMON, [("contrast", "u", "0"), ("color-scheme", "u", "0")])])).is_none()
+    assert themed(shared([])).is_none()
+}
+
+test "the first of two answers counts, and unknown or odd ones do not" {
+    let look = read_look(shared([
+        (COMMON, [("color-scheme", "u", "2")]),
+        ("org.kde.kdeglobals.Colors:View", [("BackgroundNormal", "s", "1,2,3"), ("ForegroundNormal", "s", "1,2,3")]),
+        (COMMON, [("color-scheme", "u", "1"), ("accent-color", "(ddd)", "1 0 0")]),
+        (COMMON, [("accent-color", "(ddd)", "0 1 0"), ("accent-color", "s", "blue")]),
+        (KDE_WINDOW, [("BackgroundNormal", "s", "10,20"), ("ForegroundNormal", "s", "300,0,0")]),
+        (KDE_WINDOW, [("BackgroundNormal", "s", "10, 20, 30, 128")]),
+    ]))
+    assert look == .Some(DesktopLook { scheme: .Some(2), accent: .Some(0xff0000ffu32), window: .Some(0x0a141effu32) })
+}
+
+test "a broken answer gives nothing" {
+    let whole = kde_look()
+    for n in 0..whole.body.len() { assert read_look(BusMsg { kind: DBUS_RETURN, sig: whole.sig.clone(), body: whole.body[..n].to_vec() }).is_none() }
+    assert read_look(BusMsg { kind: DBUS_ERROR, sig: "s", body: [1u8, 0u8, 0u8, 0u8, 'x', 0u8] }).is_none()
+    assert read_look(BusMsg { kind: DBUS_RETURN, sig: "a{sv}", body: whole.body.clone() }).is_none()
+}
