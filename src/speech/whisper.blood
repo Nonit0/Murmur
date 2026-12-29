@@ -1,4 +1,4 @@
-/// Turns audio into text: prompts, the greedy decoding loop and Whisper's token rules.
+/// Turns audio into text: the greedy decoding loop, dictionary names and Whisper's token rules.
 namespace murmur
 
 /// Raised from another thread to stop a transcription.
@@ -36,6 +36,13 @@ priv const LEAST_FRAMES: u64 = 192
 /// Work grows in steps of this many frames.
 priv const FRAME_STEP: u64 = 32
 priv const LONGEST_LOOP: u64 = 8
+/// How far a name may trail the best guess, for each of its letters and in all.
+pub const NAME_LIMIT_PER_LETTER: f32 = 1.0f32
+pub const LARGEST_NAME_LIMIT: f32 = 8.0f32
+/// How far a token may trail the best guess and still count as what comes next.
+priv const NAME_AGREEMENT: f32 = 2.0f32
+/// How many tokens more than a name the words that sound like it may take.
+priv const NAME_DETOUR: u64 = 4
 
 priv fn silence(mut logits: [f32], from: u64, to: u64) { for i in from..to { logits[i] = std.f32.NEG_INFINITY } }
 
@@ -230,44 +237,66 @@ priv fn Whisper.detect_language(mut w: Whisper, mut logits: [f32]) -> u64 needs 
     best
 }
 
-/// Decodes the encoded window. `history` conditions the text on earlier words.
-priv fn Whisper.decode_window(mut w: Whisper, history: [u64], language: u64, timed: bool, abort: AbortFlag, mut logits: [f32]) -> HeardWindow needs { SpeechHost } fails { SpeechError } {
-    let half = w.file.hparams.n_text_ctx / 2
-    let prefix: Vec<u64> = []
+/// What the decoder reads before it writes: earlier words, and what to do with the sound. Returns the place of the start
+/// token too.
+priv fn Whisper.opening(w: Whisper, history: [u64], language: u64, timed: bool) -> (Vec<u64>, u64) {
+    let v = w.file.vocab
+    let out: Vec<u64> = []
     if !history.is_empty() {
-        prefix.push(w.file.vocab.previous())
-        for id in history[history.len() - std.num.min(history.len(), half - 1)..] { prefix.push(id) }
+        out.push(v.previous())
+        for id in history[history.len() - std.num.min(history.len(), w.file.hparams.n_text_ctx / 2 - 1)..] { out.push(id) }
     }
-    let start_row = prefix.len()
-    prefix.push(w.file.vocab.start())
-    prefix.push(language)
-    prefix.push(w.file.vocab.transcribe())
-    if !timed { prefix.push(w.file.vocab.no_timestamps()) }
-    w.feed(prefix, 0)?
+    let start = out.len()
+    for id in [v.start(), language, v.transcribe()] { out.push(id) }
+    if !timed { out.push(v.no_timestamps()) }
+    (move out, start)
+}
+
+/// Bars what cannot follow `tokens` in a transcript.
+priv fn Whisper.rule_out(w: Whisper, tokens: [u64], timed: bool, mut logits: [f32]) {
+    for id in w.barred { logits[id] = std.f32.NEG_INFINITY }
+    if tokens.is_empty() {
+        for id in w.file.vocab.spell(" ") { logits[id] = std.f32.NEG_INFINITY }
+        logits[w.file.vocab.end_of_text()] = std.f32.NEG_INFINITY
+    }
+    if timed { apply_stamp_rules(w.file.vocab, tokens, mut logits) }
+    else { silence(mut logits, w.file.vocab.first_timestamp(), logits.len()) }
+}
+
+/// Decodes the encoded window. `history` conditions the text on earlier words. It never holds words that nobody said,
+/// because the model then takes the first sentence for one it has already written.
+priv fn Whisper.decode_window(mut w: Whisper, history: [u64], names: [SpelledName], language: u64, timed: bool, abort: AbortFlag, mut logits: [f32]) -> HeardWindow needs { SpeechHost } fails { SpeechError } {
+    let (opening, start_row) = w.opening(history, language, timed)
+    w.feed(opening, 0)?
     w.logits(start_row, mut logits)?
     let top = highest(logits)
     let no_speech = std.f32.exp(logits[w.file.vocab.no_speech()] - top) / exp_sum(logits, top)
     let need_confidence = no_speech > SILENCE_PROBABILITY
-    w.logits(prefix.len() - 1, mut logits)?
+    w.logits(opening.len() - 1, mut logits)?
     let tokens: Vec<u64> = []
     let total = 0.0f32
     let looped = false
-    let past = prefix.len()
-    let limit = std.num.min(half - 4, w.file.hparams.n_text_ctx - past)
-    let end_of_text = w.file.vocab.end_of_text()
-    let blank = w.file.vocab.encode(" ")
+    let past = opening.len()
+    let limit = std.num.min(w.file.hparams.n_text_ctx / 2 - 4, w.file.hparams.n_text_ctx - past)
+    let spaced = w.file.vocab.is_spaced(language)
+    let begun = !history.is_empty()
+    let listens = !names.is_empty() && !need_confidence
     loop {
-        for id in w.barred { logits[id] = std.f32.NEG_INFINITY }
-        if tokens.is_empty() {
-            for id in blank { logits[id] = std.f32.NEG_INFINITY }
-            logits[end_of_text] = std.f32.NEG_INFINITY
-        }
-        if timed { apply_stamp_rules(w.file.vocab, tokens, mut logits) }
-        else { silence(mut logits, w.file.vocab.first_timestamp(), logits.len()) }
+        w.rule_out(tokens, timed, mut logits)
         let (id, chance) = pick(logits, need_confidence)
+        // A text that starts with a small letter often gets no capitals and no marks at all.
+        let next: Vec<u64> = if begun { [id] } else { w.file.vocab.raise(id) }
+        // Trying a name needs room for the name, and for the other words in its place.
+        if listens && tokens.len() + LONGEST_NAME * 2 < limit && w.take_name(names, tokens, past, next, spaced, abort, mut logits)? is .Some(i) {
+            for id in names[i].tokens { tokens.push(id) }
+            past += names[i].tokens.len()
+            begun = true
+            continue
+        }
         total += chance
-        if id == end_of_text { break }
-        tokens.push(id)
+        if id == w.file.vocab.end_of_text() { break }
+        for t in next { tokens.push(t) }
+        begun = begun || w.file.vocab.is_text(id)
         let extra = repeated_tail(tokens)
         if extra > 0 {
             tokens.truncate(tokens.len() - extra)
@@ -276,12 +305,106 @@ priv fn Whisper.decode_window(mut w: Whisper, history: [u64], language: u64, tim
         }
         if tokens.len() >= limit { break }
         if abort.is_set() { fail SpeechError.Cancelled }
-        w.feed([id], past)?
-        past += 1
-        w.logits(0, mut logits)?
+        w.feed(next, past)?
+        past += next.len()
+        w.logits(next.len() - 1, mut logits)?
     }
     let confidence = total / (tokens.len() + 1).to_f32()
     HeardWindow { tokens: move tokens, confidence, no_speech, looped }
+}
+
+/// Finds the dictionary name that comes next, even when the model would write `guess`, which sounds like it. `logits` rates
+/// what comes next. Afterwards it rates what follows the name, or is as before when there is none.
+priv fn Whisper.take_name(mut w: Whisper, names: [SpelledName], tokens: [u64], past: u64, guess: [u64], spaced: bool, abort: AbortFlag, mut logits: [f32]) -> Option<u64> needs { SpeechHost } fails { SpeechError } {
+    if !w.file.vocab.is_text(guess[0]) { return .None }
+    let near = near_names(names, tokens, logits, highest(logits))
+    if near.is_empty() { return .None }
+    let kept = logits.to_vec()
+    let best: Option<NearName> = .None
+    let least = LARGEST_NAME_LIMIT
+    let after: u64 = 0
+    let fed: u64 = 0
+    for n in near {
+        if n.gap > least { break }
+        if abort.is_set() { fail SpeechError.Cancelled }
+        fed = n.at
+        w.feed(names[n.at].tokens, past)?
+        if w.gap_along(names[n.at], n.gap, spaced, mut logits)? is .Some((gap, next)) && gap <= least {
+            least = gap
+            after = next
+            best = .Some(n)
+        }
+    }
+    if best is .Some(n) && least > 0.0f32 {
+        fed = names.len()
+        if !w.belongs_here(names[n.at], n.gap, after, guess, past, mut logits)? { best = .None }
+    }
+    let .Some(n) = best else {
+        for i in 0..logits.len() { logits[i] = kept[i] }
+        return .None
+    }
+    if fed != n.at { w.feed(names[n.at].tokens, past)? }
+    w.logits(names[n.at].tokens.len() - 1, mut logits)?
+    .Some(n.at)
+}
+
+/// How far the name that was just fed trails the best guess over all its tokens, and the token after it. Nothing when that
+/// is too far, or when the word goes on after the name.
+priv fn Whisper.gap_along(mut w: Whisper, name: SpelledName, first: f32, spaced: bool, mut logits: [f32]) -> Option<(f32, u64)> needs { SpeechHost } fails { SpeechError } {
+    let gap = first
+    for k in 1..name.tokens.len() + 1 {
+        w.logits(k - 1, mut logits)?
+        w.rule_out(name.tokens, false, mut logits)
+        if k == name.tokens.len() { break }
+        gap += std.f32.max(0.0f32, highest(logits) - logits[name.tokens[k]])
+        if gap > name.limit { return .None }
+    }
+    let (next, _) = pick(logits, false)
+    if goes_on(w.file.vocab.piece(next), spaced) { .None } else { .Some((gap, next)) }
+}
+
+/// Whether the text goes on after `name` as it does after the words that the model would write instead, beginning with
+/// `guess`. The model also hears names in later sentences, and one from there would drop everything up to it. `after` is
+/// the token that follows the name, and `gap` tells how far the first one of the name trails the best guess.
+priv fn Whisper.belongs_here(mut w: Whisper, name: SpelledName, gap: f32, after: u64, guess: [u64], past: u64, mut logits: [f32]) -> bool needs { SpeechHost } fails { SpeechError } {
+    // Almost anything can end in a comma or a period, so the token after that has to fit too.
+    let marks = after != w.file.vocab.end_of_text() && !has_letters(w.file.vocab.piece(after))
+    let then = after
+    if marks {
+        w.feed(name.tokens, past)?
+        w.feed([after], past + name.tokens.len())?
+        then = w.next_after(1, mut logits)?
+    }
+    let at = past
+    let own = guess.to_vec()
+    for _ in 0..name.tokens.len() + NAME_DETOUR {
+        w.feed(own, at)?
+        at += own.len()
+        let next = w.next_after(own.len(), mut logits)?
+        if highest(logits) - logits[name.tokens[0]] < gap { return false }
+        if w.may_follow(after, next, logits) {
+            if !marks { return true }
+            w.feed([after], at)?
+            let second = w.next_after(1, mut logits)?
+            if w.may_follow(then, second, logits) { return true }
+        }
+        if next == w.file.vocab.end_of_text() { return false }
+        own = [next]
+    }
+    false
+}
+
+/// Whether `token` could stand in for `best`, the best one: it is almost as likely, or the same word with other capitals.
+priv fn Whisper.may_follow(w: Whisper, token: u64, best: u64, logits: [f32]) -> bool {
+    let word = std.text.lower(w.file.vocab.decode([token])).trim().clone()
+    highest(logits) - logits[token] <= NAME_AGREEMENT || (!word.is_empty() && word == std.text.lower(w.file.vocab.decode([best])).trim())
+}
+
+/// The best token after the `count` that were just fed.
+priv fn Whisper.next_after(mut w: Whisper, count: u64, mut logits: [f32]) -> u64 needs { SpeechHost } fails { SpeechError } {
+    w.logits(count - 1, mut logits)?
+    w.rule_out([w.file.vocab.start()], false, mut logits)
+    pick(logits, false).0
 }
 
 /// How many tokens of a timed window are settled, and how many frames they cover. Text after
@@ -300,13 +423,14 @@ pub fn settled(first_stamp: u64, tokens: [u64]) -> (u64, u64) {
     (count, WINDOW_FRAMES)
 }
 
-/// Transcribes 16 kHz mono audio. An unknown `lang`, such as `auto`, makes Whisper detect it.
-pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], prompt: str, lang: str, abort: AbortFlag) -> str needs { SpeechHost } fails { SpeechError } {
+/// Transcribes 16 kHz mono audio. `names` are spellings to prefer over words that sound the same. An unknown `lang`, such
+/// as `auto`, makes Whisper detect it.
+pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], names: [str], lang: str, abort: AbortFlag) -> str needs { SpeechHost } fails { SpeechError } {
     let total = pcm.len() / MEL_HOP
     let timed = pcm.len() >= UNTIMED_SAMPLES
     let mel = log_mel(pcm, w.file.filters)
     let logits = Vec.filled<f32>(w.file.hparams.n_vocab, 0.0f32)
-    let history = w.file.vocab.encode(prompt)
+    let history: Vec<u64> = []
     let text: Vec<u64> = []
     let language = w.file.vocab.language(lang)
     let seek: u64 = 0
@@ -315,7 +439,7 @@ pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], prompt: str, lang: str, ab
         w.encode(mel.window(seek), total - seek, abort)?
         let spoken_in: u64 = if language is .Some(id) { id } else { w.detect_language(mut logits)? }
         language = .Some(spoken_in)
-        let window = w.decode_window(history, spoken_in, timed, abort, mut logits)?
+        let window = w.decode_window(history, w.file.vocab.spell_names(names, spoken_in), spoken_in, timed, abort, mut logits)?
         if window.no_speech > SILENCE_PROBABILITY && window.confidence < SILENCE_CONFIDENCE {
             seek += WINDOW_FRAMES
             continue

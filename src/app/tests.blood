@@ -74,6 +74,60 @@ test "a dictionary word is never a part of another word" {
     }
 }
 
+priv fn named(name: str, text: str) -> str { replace_words(text, [Word { hear: "", write: name.clone() }]) }
+
+test "a name on its own is found however the engine split it" {
+    assert named("journald", "Restart Journal D, then journal-d.") == "Restart journald, then journald."
+    assert named("llama-server", "The Llama server and llama-server run.") == "The llama-server and llama-server run."
+    assert named("llama-server", "The Llama Dash server, not a llama dash.") == "The llama-server, not a llama dash."
+    assert named("GitHub", "git hub, Github, and git-hub") == "GitHub, GitHub, and GitHub"
+    assert named("vLLM", "V-LLM and VLLM") == "vLLM and vLLM"
+    assert named("CoreDNS", "core DNS is up") == "CoreDNS is up"
+    assert named("Visual Studio", "visual studio, VisualStudio") == "Visual Studio, Visual Studio"
+    assert named("Zoë Straße", "zoë straße") == "Zoë Straße"
+}
+
+test "a name that leaves vowels out is found in the full words" {
+    assert named("Hyprland", "Hyperland, hyper land, and Hyper-Land.") == "Hyprland, Hyprland, and Hyprland."
+    assert named("PKGBUILD", "The package build and the packagebuild.") == "The PKGBUILD and the PKGBUILD."
+    assert named("makepkg", "Then make package runs MakePackage.") == "Then makepkg runs makepkg."
+    assert named("Btrfs", "Format it with ButterFS.") == "Format it with Btrfs."
+}
+
+test "full words are a name only when nothing else fits" {
+    // Letters that the name lacks, a word that adds next to nothing, and too few consonants.
+    assert named("Hyprland", "hyper lands, hyper languid, and hyper") == "hyper lands, hyper languid, and hyper"
+    assert named("makepkg", "Make a package. Make packages.") == "Make a package. Make packages."
+    assert named("Richards", "Richard is here.") == "Richard is here."
+    assert named("Gardner", "The gardener left.") == "The gardener left."
+    assert named("Strand", "The rope was strained.") == "The rope was strained."
+    assert named("Scarlett", "A scarlet dress.") == "A scarlet dress."
+    assert named("rsync", "Resync the disks.") == "Resync the disks."
+}
+
+test "a name on its own leaves ordinary words alone" {
+    // The engine chose this capital, or none, by what the sentence says.
+    assert named("Blood", "A blood test for Blood.") == "A blood test for Blood."
+    assert named("mise", "Mise en place, mi se\u{f1}or, mise") == "Mise en place, mi se\u{f1}or, mise"
+    assert named("Vial", "Je vi al se\u{f1}or, vials") == "Je vi al se\u{f1}or, vials"
+    assert named("Node", "I no de that") == "I no de that"
+    assert named("iPhone", "Can I phone him?") == "Can I phone him?"
+    assert named("Coop", "the co-op store") == "the co-op store"
+    assert named("journald", "the journal, day one, and journal days") == "the journal, day one, and journal days"
+    assert named("-", "a - b") == "a - b"
+    assert named("", "a b") == "a b"
+}
+
+test "a pair that only changes capitals always applies, and finds split names too" {
+    let words: Vec<Word> = [Word { hear: "github", write: "GitHub" }, Word { hear: "matt", write: "Matt" }]
+    assert replace_words("matt uses git hub and github", words) == "Matt uses GitHub and GitHub"
+}
+
+test "the engine listens for every spelling once" {
+    let words: Vec<Word> = [Word { hear: "hyper land", write: "Hyprland" }, Word { hear: "", write: "Hyprland" }, Word { hear: "", write: " two\nlines " }, Word { hear: "x", write: "" }]
+    assert spellings(words) == ["Hyprland", "two lines"]
+}
+
 test "finished text is one line" {
     let words: Vec<Word> = [Word { hear: "blood line", write: "Bloodline" }]
     assert finish_text(" um open the\nblood line demo \n", true, "en", words) == "Open the Bloodline demo"

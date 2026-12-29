@@ -681,11 +681,14 @@ priv fn Window.draw_dictionary(mut v: Window, mut k: Kit, mut c: Canvas, m: Metr
             let ry = y + (row - m.px) * 0.5
             let end = x + w - m.e * 0.08
             let tx = x + m.e * 0.08
-            let half = (end - tx - icon - arrow - m.e * 2.4) * 0.5
-            let hear = k.fonts.fit(t, st.words[i].hear, half)
-            tx += k.fonts.put(mut c, t, hear, tx, ry, 0xc4a5adffu32) + m.e * 0.8
-            tx += k.fonts.put(mut c, t, "→", tx, ry, 0xff2946ffu32) + m.e * 0.8
-            let write = k.fonts.fit(t, st.words[i].write, half)
+            let room = end - tx - icon - m.e * 0.8
+            if !st.words[i].hear.is_empty() {
+                room = (room - arrow - m.e * 1.6) * 0.5
+                let hear = k.fonts.fit(t, st.words[i].hear, room)
+                tx += k.fonts.put(mut c, t, hear, tx, ry, 0xc4a5adffu32) + m.e * 0.8
+                tx += k.fonts.put(mut c, t, "→", tx, ry, 0xff2946ffu32) + m.e * 0.8
+            }
+            let write = k.fonts.fit(t, st.words[i].write, room)
             let _ = k.fonts.put(mut c, t, write, tx, ry, 0xfff3ecffu32)
             let r = mid(end - icon, ry, icon, icon)
             k.art.icon(mut c, .Cross, r.cx(), ry, icon, icon, if v.hover == Target.Remove(i) { 0xff2946ffu32 } else { 0xfff3ecffu32 })
@@ -719,6 +722,8 @@ pub fn tip_text(what: Target) -> str {
         .PreserveClipboard => "Types the text and leaves your clipboard alone. When off, Murmur pastes the text and it stays on your clipboard.",
         .ShowRecordingBar => "Shows the recorder at the bottom of the screen while you talk.",
         .RecorderColor => "The color of the recorder. Match desktop follows your desktop, if it shares its colors.",
+        .Hear => "The words that Murmur gets wrong. For a name on its own, leave this empty.",
+        .Write => "How to write it. Murmur also listens for this spelling.",
         .Edit(_) => "Click to fix this text",
         .Copy(_) => "Copy",
         .Save => "Save",

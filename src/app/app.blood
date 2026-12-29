@@ -1434,12 +1434,12 @@ priv fn App.run_speech(mut a: App) needs { Platform } {
 /// Sends the audio to the engine as a new job, which stops the one before it.
 priv fn App.send_run(mut a: App) -> bool needs { Platform } {
     a.job = next_job(a.job)
-    let prompt = prompt_for(a.settings.words)
-    if a.pcm.len() >= SHORTEST { return a.speech.run(a.pcm, prompt, a.settings.language, a.job) }
+    let names = spellings(a.settings.words)
+    if a.pcm.len() >= SHORTEST { return a.speech.run(a.pcm, names, a.settings.language, a.job) }
     let padded = a.pcm.clone()
     padded.reserve(SHORTEST - padded.len())
     while padded.len() < SHORTEST { padded.push(0.0) }
-    a.speech.run(padded, prompt, a.settings.language, a.job)
+    a.speech.run(padded, names, a.settings.language, a.job)
 }
 
 /// Finishes a carried background job and kicks off any waiting follow-up dictation.
@@ -2110,14 +2110,16 @@ priv fn App.open_tab(mut a: App, i: u64) needs { Platform } {
     if !a.win.outline { a.win.focus = .None }
 }
 
+/// Adds what the two fields hold. A name on its own may stand in either one, but the first field asks for the second once.
 priv fn App.add_word(mut a: App) needs { Platform } {
     let hear = a.win.hear.text.trim().clone()
     let write = a.win.write.text.trim().clone()
-    if hear.is_empty() || write.is_empty() {
+    if write.is_empty() && (hear.is_empty() || !(a.win.focus is .Write)) {
         a.win.focus = if hear.is_empty() { .Hear } else { .Write }
         return
     }
-    a.settings.words.insert(0, Word { hear: move hear, write: move write }) ?? ()
+    let word = if write.is_empty() { Word { hear: "", write: move hear } } else { Word { hear: move hear, write: move write } }
+    a.settings.words.insert(0, move word) ?? ()
     a.win.hear.clear()
     a.win.write.clear()
     a.win.focus = .Hear

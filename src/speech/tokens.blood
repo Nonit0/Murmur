@@ -1,4 +1,4 @@
-/// Whisper's vocabulary: special tokens, prompt encoding and text decoding.
+/// Whisper's vocabulary: special tokens, spelling and text decoding.
 namespace murmur
 
 pub const MULTILINGUAL_VOCAB: u64 = 51865
@@ -15,18 +15,16 @@ pub struct Vocab {
     bytes: Vec<u8>
     ends: Vec<u64>
     ids: Map<Vec<u8>, u32>
-    longest: u64
 }
 
 pub fn Vocab.new(size: u64) -> Vocab {
-    Vocab { size, languages: size - MULTILINGUAL_VOCAB + 99, bytes: [], ends: [], ids: Map.new(), longest: 0 }
+    Vocab { size, languages: size - MULTILINGUAL_VOCAB + 99, bytes: [], ends: [], ids: Map.new() }
 }
 
 pub fn Vocab.push(mut v: Vocab, text: [u8]) {
     let id = v.ends.len().to_u32()
     for b in text { v.bytes.push(b) }
     v.ends.push(v.bytes.len())
-    v.longest = std.num.max(v.longest, text.len())
     if !text.is_empty() && id.to_u64() < TEXT_TOKENS { v.ids.insert(text.to_vec(), id) }
 }
 
@@ -71,10 +69,11 @@ pub fn Vocab.decode(v: Vocab, tokens: [u64]) -> str {
 @derive(Copy, Eq)
 priv enum ByteClass { Space, Letter, Digit, Other }
 
+/// Characters outside ASCII count as letters. Few names hold any other of them.
 priv fn byte_class(b: u8) -> ByteClass {
-    if b == 32u8 || (b >= 9u8 && b <= 13u8) { .Space }
-    else if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) { .Letter }
-    else if b >= 48u8 && b <= 57u8 { .Digit }
+    if std.text.is_ascii_space(b) { .Space }
+    else if std.text.is_ascii_alpha(b) || b >= 128u8 { .Letter }
+    else if std.text.is_ascii_digit(b) { .Digit }
     else { .Other }
 }
 
@@ -98,32 +97,48 @@ priv fn word_end(text: [u8], at: u64) -> u64 {
     end
 }
 
-/// Splits text into tokens, taking the longest known piece each time like whisper.cpp does.
-pub fn Vocab.encode(v: Vocab, text: str) -> Vec<u64> {
+/// Splits text into the tokens that the model writes for it.
+pub fn Vocab.spell(v: Vocab, text: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let raw: [u8] = text
     let at: u64 = 0
     while at < raw.len() {
         let end = word_end(raw, at)
-        while at < end {
-            let stop = std.num.min(end, at + v.longest)
-            while stop > at {
-                if (try v.ids.index_of_slice(raw[at..stop])).ok() is .Some(slot) {
-                    out.push(v.ids.values_view()[slot].to_u64())
-                    break
-                }
-                stop -= 1
-            }
-            at = if stop > at { stop } else { at + 1 }
-        }
+        let cuts: Vec<u64> = []
+        for i in 0..end - at + 1 { cuts.push(i) }
+        for id in join_pieces(raw[at..end], move cuts, { piece => v.id_of_bytes(piece) }) { out.push(id) }
+        at = end
     }
     out
 }
 
-priv fn Vocab.id_of(v: Vocab, text: str) -> Option<u64> {
-    if (try v.ids.index_of_slice(std.bytes.of_str(text))).ok() is .Some(slot) {
-        .Some(v.ids.values_view()[slot].to_u64())
-    } else { .None }
+priv fn Vocab.id_of_bytes(v: Vocab, piece: [u8]) -> Option<u64> {
+    if (try v.ids.index_of_slice(piece)).ok() is .Some(slot) { .Some(v.ids.values_view()[slot].to_u64()) } else { .None }
+}
+
+priv fn Vocab.id_of(v: Vocab, text: str) -> Option<u64> { v.id_of_bytes(std.bytes.of_str(text)) }
+
+/// Whether a language, given by its token, puts spaces between words.
+pub fn Vocab.is_spaced(v: Vocab, language: u64) -> bool {
+    for code in ["zh", "yue", "ja", "th", "lo", "my", "km", "bo"] { if v.language(code) == .Some(language) { return false } }
+    true
+}
+
+/// Dictionary names as the model writes them in the middle of a text.
+pub fn Vocab.spell_names(v: Vocab, names: [str], language: u64) -> Vec<SpelledName> {
+    let lead = if v.is_spaced(language) { " " } else { "" }
+    spell_all(names, NAME_LIMIT_PER_LETTER, LARGEST_NAME_LIMIT, { name => v.spell("$lead$name") })
+}
+
+/// The tokens that write what `id` writes, with a capital when that begins a word with a small letter.
+pub fn Vocab.raise(v: Vocab, id: u64) -> Vec<u64> {
+    let piece = std.text.from_utf8_slice(v.piece(id)) ?? ""
+    let at: u64 = if piece.starts_with(" ") { 1 } else { 0 }
+    let word = piece[at..].clone()
+    let raised = capitalize(word)
+    if raised == word { return [id] }
+    let tokens = v.spell("${piece[..at]}$raised")
+    if tokens.is_empty() { [id] } else { tokens }
 }
 
 /// Tokens that never belong in a dictation: music notes, brackets and other symbols.

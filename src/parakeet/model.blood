@@ -5,6 +5,9 @@ pub bundle ParakeetHost = { ParakeetCudaOs, CudaOs, std.Unsafe, std.tasks.Tasks 
 
 /// Shorter clips give the spectrum too few frames to normalize.
 priv const PK_SHORTEST_CLIP: u64 = PK_HOP * 10
+/// How far a name may trail the best guess, for each of its letters and in all.
+priv const PK_NAME_LIMIT_PER_LETTER: f32 = 1.2f32
+priv const PK_LARGEST_NAME_LIMIT: f32 = 10.0f32
 
 pub linear struct ParakeetModel {
     map: std.ReadMap
@@ -14,7 +17,20 @@ pub linear struct ParakeetModel {
     cuda: Option<ParakeetCuda>
     index: i32
     note: str
+    /// The decoder on the processor, and the encoder frames it reads. A card with a decoder of its own needs neither.
+    text: ParakeetText
+    frames: Vec<f32>
+    /// How the last step rated every token and every duration.
+    scores: Vec<f32>
 }
+
+/// What the model wants to write next, and how many frames that takes.
+@derive(Copy)
+priv struct ParakeetGuess { token: u64, duration: u64 }
+
+/// Where the decoder stands: its place in the sound, and the memory that holds the text so far.
+@derive(Copy)
+priv struct ParakeetPlace { at: ParakeetCursor, memory: u64 }
 
 /// Opens a model file. `gpu_pci` is a PCI address such as `0000:04:00.0`, `auto` for the card
 /// with the most free memory, or `cpu`. A card that does not work out leaves the model on the
@@ -30,7 +46,9 @@ pub fn ParakeetModel.load(path: str, gpu_pci: str) -> Result<ParakeetModel, str>
         .Ok(parts) => {
             let (file, encoder, decoder) = move parts
             let (cuda, index, note) = pk_open_card(map.view_of(), file, encoder, decoder, gpu_pci)
-            .Ok(ParakeetModel { map: move map, file: move file, encoder: move encoder, decoder: move decoder, cuda: move cuda, index, note: move note })
+            let text = ParakeetText.new(map.view_of(), decoder)
+            let scores = Vec.filled<f32>(decoder.logits.weight.rows, 0.0f32)
+            .Ok(ParakeetModel { map: move map, file: move file, encoder: move encoder, decoder: move decoder, cuda: move cuda, index, note: move note, text: move text, frames: [], scores: move scores })
         },
         .Err(e) => {
             map.close() ?? ()
@@ -94,47 +112,142 @@ pub fn ParakeetModel.must_go(m: ParakeetModel, resting: bool) -> Option<str> nee
     if m.cuda is .Some(net) { net.must_go(resting) } else { .None }
 }
 
-/// Turns 16 kHz mono sound into text. Setting `abort` from another thread stops it early.
-pub fn ParakeetModel.transcribe(mut m: ParakeetModel, pcm: [f32], abort: AbortFlag) -> Result<str, str> needs { ParakeetHost } {
-    let said = try m.run(pcm, abort)
+/// Turns 16 kHz mono sound into text. `names` are spellings to prefer over words that sound the same. Setting `abort` from
+/// another thread stops it early.
+pub fn ParakeetModel.transcribe(mut m: ParakeetModel, pcm: [f32], names: [str], abort: AbortFlag) -> Result<str, str> needs { ParakeetHost } {
+    let said = try m.run(pcm, names, abort)
     match move said {
         .Ok(text) => .Ok(text.clone()),
         .Err(e) => .Err(e.message()),
     }
 }
 
-priv fn ParakeetModel.run(mut m: ParakeetModel, pcm: [f32], abort: AbortFlag) -> str needs { ParakeetHost } fails { ParakeetError } {
+priv fn ParakeetModel.run(mut m: ParakeetModel, pcm: [f32], names: [str], abort: AbortFlag) -> str needs { ParakeetHost } fails { ParakeetError } {
     if pcm.len() < PK_SHORTEST_CLIP { return "" }
-    let mel = pk_log_mel(pcm, m.file.filters)
-    if m.cuda is .Some(net) && net.has_decoder() {
-        let tokens = m.decode_gpu(mel, abort)?
-        return pk_detokenize(m.file.pieces, tokens)
-    }
-    let frames = m.encode(mel, abort)?
-    let tokens = pk_decode(m.map.view_of(), m.decoder, m.file.durations, m.file.shape.burst, frames, abort)?
-    pk_detokenize(m.file.pieces, tokens)
+    let count = m.encode(pk_log_mel(pcm, m.file.filters), abort)?
+    let spelled = spell_all(names, PK_NAME_LIMIT_PER_LETTER, PK_LARGEST_NAME_LIMIT, { name => m.file.spell(name) })
+    pk_detokenize(m.file.pieces, m.decode(count, spelled, abort)?)
 }
 
-priv fn ParakeetModel.decode_gpu(mut m: ParakeetModel, mel: [f32], abort: AbortFlag) -> Vec<u64> needs { ParakeetHost } fails { ParakeetError } {
-    let .Some(net) = std.mem.take(mut m.cuda) else { return [] }
-    let decoded = try net.decode(mel, m.file.durations, m.file.shape.burst, abort)
-    if std.mem.replace(mut m.cuda, .Some(move net)) is .Some(stale) { stale.close() }
-    match move decoded {
-        .Ok(tokens) => tokens,
-        .Err(e) => fail e,
+/// Encodes mel frames for the decoder. Returns how many encoder frames there are.
+priv fn ParakeetModel.encode(mut m: ParakeetModel, mel: [f32], abort: AbortFlag) -> u64 needs { ParakeetHost } fails { ParakeetError } {
+    if move std.mem.take(mut m.cuda) is .Some(net) {
+        let encoded = try net.encode(mel, mut m.frames, abort)
+        if std.mem.replace(mut m.cuda, .Some(move net)) is .Some(stale) { stale.close() }
+        return encoded?
     }
+    m.frames = pk_cpu_encode(m.map.view_of(), m.encoder, m.file.shape, mel, abort)?
+    m.frames.len() / m.file.shape.predictor
 }
 
-priv fn ParakeetModel.encode(mut m: ParakeetModel, mel: [f32], abort: AbortFlag) -> Vec<f32> needs { ParakeetHost } fails { ParakeetError } {
-    let .Some(net) = std.mem.take(mut m.cuda) else {
-        return pk_cpu_encode(m.map.view_of(), m.encoder, m.file.shape, mel, abort)?
+/// Writes the most likely token at every step, or a name that comes close to it.
+priv fn ParakeetModel.decode(mut m: ParakeetModel, count: u64, names: [SpelledName], abort: AbortFlag) -> Vec<u64> needs { ParakeetHost } fails { ParakeetError } {
+    let tokens: Vec<u64> = []
+    let p = m.begin()?
+    while m.next(mut p, count, abort)? is .Some(guess) {
+        if m.take_name(names, tokens, p, guess, count, abort)? is .Some((i, after)) {
+            for id in names[i].tokens { tokens.push(id) }
+            p = after
+        } else {
+            tokens.push(guess.token)
+            p = m.write(p, guess, p.memory)?
+        }
     }
-    let encoded = try net.encode(mel, abort)
-    if std.mem.replace(mut m.cuda, .Some(move net)) is .Some(stale) { stale.close() }
-    match move encoded {
-        .Ok(frames) => frames,
-        .Err(e) => fail e,
+    tokens
+}
+
+/// The place before the first word.
+priv fn ParakeetModel.begin(mut m: ParakeetModel) -> ParakeetPlace needs { ParakeetHost } fails { ParakeetError } {
+    if m.cuda is .Some(net) && net.has_decoder() { net.forget(0)? } else { m.text.forget(0) }
+    m.feed(m.blank(), 0, 1)?
+    ParakeetPlace { at: ParakeetCursor { frame: 0, emitted: 0 }, memory: 1 }
+}
+
+/// The token that stands for no text.
+priv fn ParakeetModel.blank(m: ParakeetModel) -> u64 { m.decoder.embedding.rows - 1 }
+
+priv fn ParakeetModel.feed(mut m: ParakeetModel, token: u64, from: u64, to: u64) needs { ParakeetHost } fails { ParakeetError } {
+    if m.cuda is .Some(net) && net.has_decoder() { return net.feed(token, from, to)? }
+    m.text.feed(m.map.view_of(), m.decoder, token, from, to)
+}
+
+/// Moves `p` to the frame where the next token goes. Returns the best guess there, or nothing at the end of the sound.
+priv fn ParakeetModel.next(mut m: ParakeetModel, mut p: ParakeetPlace, count: u64, abort: AbortFlag) -> Option<ParakeetGuess> needs { ParakeetHost } fails { ParakeetError } {
+    let blank = m.blank()
+    while p.at.frame < count {
+        if abort.is_set() { fail ParakeetError.Cancelled }
+        let (token, place) = if m.cuda is .Some(net) && net.has_decoder() { net.rate(p.at.frame, p.memory)? } else {
+            m.text.rate(m.map.view_of(), m.decoder, m.frames, p.at.frame, p.memory, mut m.scores)
+            (pk_largest(m.scores[..blank + 1]), pk_largest(m.scores[blank + 1..]))
+        }
+        let duration = m.file.durations[place]
+        if token != blank { return .Some(ParakeetGuess { token, duration }) }
+        p.at = p.at.advance(true, duration, m.file.shape.burst)
     }
+    .None
+}
+
+/// The place after `guess`. The memories at `p` and `kept` stay as they are.
+priv fn ParakeetModel.write(mut m: ParakeetModel, p: ParakeetPlace, guess: ParakeetGuess, kept: u64) -> ParakeetPlace needs { ParakeetHost } fails { ParakeetError } {
+    let to = if p.memory == kept { (kept + 1) % PK_MEMORIES } else { PK_MEMORIES - p.memory - kept }
+    m.feed(guess.token, p.memory, to)?
+    ParakeetPlace { at: p.at.advance(false, guess.duration, m.file.shape.burst), memory: to }
+}
+
+/// How far `token` trails `guess`, which `next` has just returned.
+priv fn ParakeetModel.gap(mut m: ParakeetModel, guess: ParakeetGuess, token: u64) -> f32 { m.scores[guess.token] - m.scores[token] }
+
+/// Gets the ratings behind the last `next`, which the card keeps for itself.
+priv fn ParakeetModel.read_scores(mut m: ParakeetModel) needs { ParakeetHost } fails { ParakeetError } {
+    if m.cuda is .Some(net) && net.has_decoder() { net.scores(mut m.scores)? }
+}
+
+/// Finds the dictionary name that comes next, even when the model would write something that sounds like it. `next` has just
+/// returned `guess` at `p`. Returns the name and the place after it.
+priv fn ParakeetModel.take_name(mut m: ParakeetModel, names: [SpelledName], tokens: [u64], p: ParakeetPlace, guess: ParakeetGuess, count: u64, abort: AbortFlag) -> Option<(u64, ParakeetPlace)> needs { ParakeetHost } fails { ParakeetError } {
+    if names.is_empty() { return .None }
+    m.read_scores()?
+    let near = near_names(names, tokens, m.scores, m.scores[guess.token])
+    let best: Option<(NearName, ParakeetPlace)> = .None
+    let least = PK_LARGEST_NAME_LIMIT
+    let last: u64 = 0
+    for n in near {
+        if n.gap > least { break }
+        last = n.at
+        if m.follow(names[n.at], p, guess, n.gap, count, abort)? is .Some((gap, after)) && gap <= least {
+            least = gap
+            best = .Some((n, after))
+        }
+    }
+    let .Some((n, after)) = best else { return .None }
+    // The memory after a name lasts until the next one is tried.
+    if last != n.at && m.follow(names[n.at], p, guess, n.gap, count, abort)?.is_none() { return .None }
+    if n.gap > 0.0f32 {
+        // A name that fits better after the next word waits for it. Writing it now would drop a "the".
+        let later = m.write(p, guess, after.memory)?
+        if m.next(mut later, count, abort)? is .Some(then) {
+            m.read_scores()?
+            if m.gap(then, names[n.at].tokens[0]) < n.gap { return .None }
+        }
+    }
+    .Some((n.at, after))
+}
+
+/// Writes a name at `p`, where its first piece trails `guess` by `first`. Returns how far the whole name trails the best
+/// guesses, and the place after it. Nothing when that is too far, or when the word goes on after the name.
+priv fn ParakeetModel.follow(mut m: ParakeetModel, name: SpelledName, p: ParakeetPlace, guess: ParakeetGuess, first: f32, count: u64, abort: AbortFlag) -> Option<(f32, ParakeetPlace)> needs { ParakeetHost } fails { ParakeetError } {
+    let gap = first
+    let at = m.write(p, ParakeetGuess { token: name.tokens[0], ..guess }, p.memory)?
+    for id in name.tokens[1..] {
+        let .Some(best) = m.next(mut at, count, abort)? else { return .None }
+        m.read_scores()?
+        gap += m.gap(best, id)
+        if gap > name.limit { return .None }
+        at = m.write(at, ParakeetGuess { token: id, ..best }, p.memory)?
+    }
+    let ahead = at
+    if m.next(mut ahead, count, abort)? is .Some(then) && goes_on(m.file.pieces[then.token], true) { return .None }
+    .Some((gap, at))
 }
 
 pub fn ParakeetModel.close(move m: ParakeetModel) needs { ParakeetHost } {

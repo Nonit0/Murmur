@@ -925,6 +925,67 @@ test "a correction in History updates the dictation and offers its words" {
     }
 }
 
+priv fn Rig.write(mut r: Rig, text: str) needs { DictationTest } {
+    for c in text.chars() {
+        let cp: u32 = c
+        r.a.on_text(cp.to_i32())
+    }
+}
+
+priv fn dictionary_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let enter = 0xff0d
+    let name = Word { hear: "", write: "Hyprland" }
+    let pair = Word { hear: "cube control", write: "kubectl" }
+    r.click(.Tab(TAB_DICTIONARY))
+
+    // The first Enter moves on to the second field, and one there adds the name on its own.
+    r.click(.Hear)
+    r.write("Hyprland")
+    r.a.on_key(enter, false)
+    assert r.a.win.focus is .Write
+    assert r.a.settings.words.is_empty()
+    r.a.on_key(enter, false)
+    assert r.a.settings.words == [name.clone()]
+    assert r.a.win.hear.text.is_empty()
+
+    // The second field works alone too, and Add does what Enter does.
+    r.a.settings.words.clear()
+    r.click(.Write)
+    r.write(" Hyprland ")
+    r.click(.Add)
+    assert r.a.settings.words == [name.clone()]
+    r.click(.Add)
+    r.a.on_key(enter, false)
+    assert r.a.settings.words.len() == 1
+
+    r.write("cube control")
+    r.a.on_key(enter, false)
+    r.write("kubectl")
+    r.a.on_key(enter, false)
+    assert r.a.settings.words == [move pair, name.clone()]
+    assert load_settings(r.a.paths).words == r.a.settings.words
+    r.click(.Remove(0))
+    assert r.a.settings.words == [move name]
+    r.close()
+}
+
+test "the dictionary takes pairs and names on their own" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try dictionary_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false

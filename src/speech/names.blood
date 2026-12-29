@@ -1,0 +1,96 @@
+/// Names from the dictionary on their way into a transcript. An engine that has never seen a name writes words that sound
+/// like it, so both engines give the names a head start.
+namespace murmur
+
+/// In tokens. A longer one is a text of its own, not a name.
+pub const LONGEST_NAME: u64 = 24
+/// How many names to try in one place. Each try takes a few milliseconds on a graphics card, and among a thousand names
+/// more than a hundred can come close at once.
+priv const MOST_TRIES: u64 = 16
+
+/// A name in the tokens of a model, and how far it may trail the best guess, added up over the tokens.
+pub struct SpelledName { pub tokens: Vec<u64>, pub limit: f32 }
+
+/// The names that `spell` finds tokens for, without the long ones. Every letter adds `per_letter` to the limit of a name,
+/// up to `most`, because short names sound like other words.
+pub fn spell_all(names: [str], per_letter: f32, most: f32, spell: str -> Vec<u64> from { spell }) -> Vec<SpelledName> {
+    let out: Vec<SpelledName> = []
+    for name in names {
+        let tokens = spell(name)
+        if tokens.is_empty() || tokens.len() > LONGEST_NAME { continue }
+        out.push(SpelledName { tokens: move tokens, limit: std.f32.min(per_letter * letters_in(name).to_f32(), most) })
+    }
+    out
+}
+
+/// Counts the letters and digits. A Chinese, Japanese, or Korean character holds about as much sound as two letters.
+priv fn letters_in(name: str) -> u64 {
+    let count: u64 = 0
+    for c: u32 in name.chars() {
+        if c >= 0x2e80u32 { count += 2 } else if c >= 128u32 || std.text.is_ascii_alnum(c.to_u8()) { count += 1 }
+    }
+    count
+}
+
+/// A name that could come next, and how far its first token trails the best guess.
+@derive(Copy)
+pub struct NearName { pub at: u64, pub gap: f32 }
+
+/// The names whose first token is within their limit, the closest first. `best` is the highest score. A name that was just
+/// written would only be an echo.
+pub fn near_names(names: [SpelledName], tokens: [u64], scores: [f32], best: f32) -> Vec<NearName> {
+    let out: Vec<NearName> = []
+    for at in 0..names.len() {
+        let gap = best - scores[names[at].tokens[0]]
+        if gap <= names[at].limit && !ends_with(tokens, names[at].tokens) { out.push(NearName { at, gap }) }
+    }
+    out.sort_by { a, b => if a.gap < b.gap { .Less } else if a.gap > b.gap { .Greater } else { .Equal } }
+    out.truncate(MOST_TRIES)
+    out
+}
+
+pub fn ends_with(tokens: [u64], tail: [u64]) -> bool {
+    if tokens.len() < tail.len() { return false }
+    let from = tokens.len() - tail.len()
+    for i in 0..tail.len() { if tokens[from + i] != tail[i] { return false } }
+    true
+}
+
+/// Whether a piece of text holds more than spaces and punctuation marks. A part of a character counts as a letter.
+pub fn has_letters(piece: [u8]) -> bool {
+    let .Some(text) = (try std.text.from_utf8_slice(piece)).ok() else { return true }
+    for c in text.chars() { if std.text.is_alphanumeric(c) { return true } }
+    false
+}
+
+/// Whether a piece of text goes on with the word before it. `spaced` tells whether the language puts spaces between words.
+pub fn goes_on(piece: [u8], spaced: bool) -> bool {
+    if piece.is_empty() { return false }
+    let b = piece[0]
+    // Marks such as ’ and …, and Parakeet's sign for a space, begin with 0xe2.
+    std.text.is_ascii_alnum(b) || (spaced && b >= 128u8 && b != 0xe2u8)
+}
+
+/// Joins the parts of a word into the pieces that a model knows, starting with the pair that has the lowest number. The
+/// model learned its words the same way. `cuts` holds the ends of the parts. A part that the model does not know gives
+/// nothing.
+pub fn join_pieces(word: [u8], move cuts: Vec<u64>, id_of: [u8] -> Option<u64> from { id_of }) -> Vec<u64> {
+    loop {
+        let least: Option<u64> = .None
+        let joint: u64 = 0
+        for i in 1..cuts.len() - 1 {
+            if id_of(word[cuts[i - 1]..cuts[i + 1]]) is .Some(id) && id < (least ?? std.u64.MAX) {
+                least = .Some(id)
+                joint = i
+            }
+        }
+        if least.is_none() { break }
+        let _ = cuts.try_remove(joint)
+    }
+    let out: Vec<u64> = []
+    for i in 1..cuts.len() {
+        let .Some(id) = id_of(word[cuts[i - 1]..cuts[i]]) else { return [] }
+        out.push(id)
+    }
+    out
+}

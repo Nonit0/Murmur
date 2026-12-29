@@ -91,6 +91,7 @@ pub struct ParakeetFile {
     pub filters: ParakeetFilters
     pub durations: Vec<u64>
     pub pieces: Vec<Vec<u8>>
+    ids: Map<Vec<u8>, u32>
     pub tensors: Map<str, ParakeetTensor>
 }
 
@@ -147,16 +148,19 @@ pub fn ParakeetFile.parse(file: [u8]) -> ParakeetFile fails { ParakeetError } {
     let durations: Vec<u64> = []
     for _ in 0..steps { durations.push(pk_need(r.u32_le())?.to_u64()) }
     let pieces: Vec<Vec<u8>> = []
-    for _ in 0..pk_size(mut r, vocab, "the vocabulary")? {
+    let ids: Map<Vec<u8>, u32> = Map.new()
+    for id in 0..pk_size(mut r, vocab, "the vocabulary")? {
         let len = pk_need(r.u32_le())?.to_u64()
-        pieces.push(pk_need(r.take(len))?.to_vec())
+        let piece = pk_need(r.take(len))?.to_vec()
+        ids.insert(piece.clone(), id.to_u32())
+        pieces.push(move piece)
     }
     let tensors: Map<str, ParakeetTensor> = Map.new()
     while !r.is_empty() {
         let (name, t) = pk_read_tensor(mut r)?
         tensors.insert(move name, t)
     }
-    ParakeetFile { shape, filters: ParakeetFilters { bins, weights: move weights, window: move window }, durations: move durations, pieces: move pieces, tensors: move tensors }
+    ParakeetFile { shape, filters: ParakeetFilters { bins, weights: move weights, window: move window }, durations: move durations, pieces: move pieces, ids: move ids, tensors: move tensors }
 }
 
 priv fn pk_read_tensor(mut r: std.bytes.Reader) -> (str, ParakeetTensor) fails { ParakeetError } {
@@ -251,4 +255,22 @@ pub fn pk_detokenize(pieces: [Vec<u8>], tokens: [u64]) -> str {
         }
     }
     std.text.from_utf8_lossy(out)
+}
+
+/// Splits a name into the pieces that the model writes for it. A name with a character that the model lacks has none.
+pub fn ParakeetFile.spell(f: ParakeetFile, name: str) -> Vec<u64> {
+    let raw = std.bytes.Bytes.new()
+    for word in std.text.split_whitespace(name) {
+        raw.push_bytes(PK_SPACE)
+        raw.push_str(word)
+    }
+    let text = raw.view_of()
+    let cuts: Vec<u64> = []
+    for i in 0..text.len() { if text[i] & 0xc0u8 != 0x80u8 { cuts.push(i) } }
+    cuts.push(text.len())
+    join_pieces(text, move cuts, { piece => f.id_of(piece) })
+}
+
+priv fn ParakeetFile.id_of(f: ParakeetFile, piece: [u8]) -> Option<u64> {
+    if (try f.ids.index_of_slice(piece)).ok() is .Some(slot) { .Some(f.ids.values_view()[slot].to_u64()) } else { .None }
 }
