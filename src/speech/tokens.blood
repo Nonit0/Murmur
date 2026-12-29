@@ -54,6 +54,15 @@ pub fn Vocab.language(v: Vocab, code: str) -> Option<u64> {
 
 pub fn Vocab.language_span(v: Vocab) -> (u64, u64) { (SOT + 1, SOT + 1 + v.languages) }
 
+/// The tokens for the codes in a language setting, or for every language when it names none.
+pub fn Vocab.languages(v: Vocab, setting: str) -> Vec<u64> {
+    let chosen: Vec<u64> = []
+    for code in language_codes(setting) { if v.language(code) is .Some(id) { chosen.push(id) } }
+    let (from, to) = v.language_span()
+    if chosen.is_empty() { for id in from..to { chosen.push(id) } }
+    chosen
+}
+
 pub fn Vocab.piece(v: Vocab, id: u64) -> [u8] {
     if id >= v.ends.len() || !v.is_text(id) { return v.bytes[0..0] }
     let from: u64 = if id == 0 { 0 } else { v.ends[id - 1] }

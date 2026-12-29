@@ -46,6 +46,8 @@ pub enum Target {
     /// The row of a setting around its control. It only shows a tip.
     Row(u64),
     Choice(u64),
+    /// Adds a language to the ones already chosen, or takes it out.
+    Also(u64),
     Hint,
     Record,
 }
@@ -732,7 +734,7 @@ pub fn tip_text(what: Target) -> str {
         .Model => "The speech model. Parakeet is the fastest. Whisper knows the most languages.",
         .Gpu => "The graphics card that runs the model. Automatic picks the one with the most free memory.",
         .Mic => "Automatic follows the default microphone of your system.",
-        .Language => "The language you speak. Automatic detects it each time you dictate.",
+        .Language => "The language you speak. Add more with the plus sign, and Murmur tells them apart each time you dictate.",
         .Shortcut => "Hold this key and talk. Tap it twice to talk hands-free.",
         .PasteShortcut => "Types your last dictation again.",
         .CleanUp => "Removes filler words like \"uh\" and starts sentences with a capital.",
@@ -748,6 +750,7 @@ pub fn tip_text(what: Target) -> str {
         .Save => "Save",
         .Skip(_) => "Dismiss",
         .Remove(_) => "Remove",
+        .Also(_) => "Add or remove",
         .Find => "Search",
         _ => "",
     }
@@ -845,8 +848,9 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     let y = r.bottom() + m.px * 4.0
     if y + h > m.h - m.px * 4.0 { y = r.y - m.px * 4.0 - h }
     y = std.f64.max(m.px * 4.0, y)
+    let mixes = v.menu is .Language
     let w = r.w
-    for o in options { w = std.f64.max(w, k.fonts.width(t, o) + m.e * 2.0) }
+    for o in options { w = std.f64.max(w, k.fonts.width(t, o) + m.e * if mixes { 3.8 } else { 2.0 }) }
     w = std.f64.min(w, m.w - m.gutter * 2.0)
     let box = Rect { x: std.f64.max(m.gutter, r.right() - w), y, w, h }.snap()
     v.hit(Rect { x: 0.0, y: 0.0, w: m.w, h: m.h }, .None)
@@ -854,12 +858,25 @@ priv fn Window.draw_menu(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, s
     c.fill(box, t.size * 0.42, 0x190d12ffu32)
     for i in 0..options.len() {
         let line = Rect { x: box.x + m.px, y: box.y + m.px + item * i.to_f64(), w: box.w - m.px * 2.0, h: item }
-        if v.hover == Target.Choice(i) { c.fill(line.snap(), t.size * 0.36, 0x4a1a25ffu32) }
-        let label = k.fonts.fit(t, options[i], box.w - m.e * 1.5)
-        let _ = k.fonts.put(mut c, t, label, box.x + m.e, line.cy(), if options[i] == value { 0xff495cffu32 } else { 0xf2d2d6ffu32 })
-        v.hit(line, .Choice(i))
+        let on = options[i] == value || (mixes && ", $value, ".contains(", ${options[i]}, "))
+        v.draw_option(mut k, mut c, m, line, i, options[i], on, mixes && i > 0)
     }
     c.border(box, t.size * 0.42, m.px, 0x54313affu32)
+}
+
+/// One line of an open list. With `mixes`, a sign at its end adds it to the lines that are chosen, or takes it out.
+priv fn Window.draw_option(mut v: Window, mut k: Kit, mut c: Canvas, m: Metrics, line: Rect, i: u64, label: str, on: bool, mixes: bool) needs { FontHost } {
+    let t = mono(m.e * 0.94)
+    let also = Target.Also(i)
+    let here = v.hover is .Choice(j) | .Also(j) && j == i || v.focus == also
+    if here { c.fill(line.snap(), t.size * 0.36, 0x4a1a25ffu32) }
+    let text = k.fonts.fit(t, label, line.w - m.e * 1.5)
+    let _ = k.fonts.put(mut c, t, text, line.x - m.px + m.e, line.cy(), if on { 0xff495cffu32 } else { 0xf2d2d6ffu32 })
+    v.hit(line, .Choice(i))
+    if !mixes { return }
+    let sign = Rect { x: line.right() - m.e * 2.2, w: m.e * 2.2, ..line }
+    if here { k.art.icon(mut c, if on { .Cross } else { .Plus }, sign.cx(), sign.cy(), m.e * 1.1, m.e * 1.1, if v.hover == also { 0xff2946ffu32 } else { 0x9e878dffu32 }) }
+    v.hit(sign, also)
 }
 
 /// A small note beside the pointer, below it or above it when space is short.

@@ -114,7 +114,7 @@ To delete a single dictation, rest the pointer on it and click the bin. `murmur 
 
 - **Preserve clipboard** types the text and leaves your clipboard alone. Turn it off to paste with Shift+Insert and keep the text on your clipboard.
 - **Microphone** follows the default PipeWire source on **Automatic**. `MURMUR_SOURCE` overrides it. A Bluetooth headset needs a second or more to open its microphone, and the recorder says "wait" until it does. The next press within about 4 seconds starts at once. When the recorder says "muted?", the microphone sends only silence.
-- **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
+- **Language** is the language you speak. If you speak several, click the plus sign next to each in the list, and Murmur tells them apart by the start of each dictation. **Automatic** listens for every language, which goes wrong more often on short dictations. Parakeet always detects the language, knows only 25 European ones, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off.
 
@@ -157,7 +157,7 @@ The model stays on the card between dictations, so the next one starts at once. 
 
 You can edit the settings file by hand or make it a link into your dotfiles. Murmur reads your changes at the next dictation. If the file has a mistake, Murmur says so, keeps the settings it had, and leaves a copy in `settings.json.bad`.
 
-Whisper knows more languages than Settings lists. To use one, set `"language"` to its code, such as `"th"`.
+Whisper knows more languages than Settings lists. To use one, set `"language"` to its code, such as `"th"`, or to several, such as `"th en"`.
 
 Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 

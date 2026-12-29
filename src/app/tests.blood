@@ -199,11 +199,10 @@ test "every language in Settings is one that Whisper knows" {
     assert language_name("") == "Automatic"
     assert language_name("de") == "German"
     assert language_name("th") == "th"
+    assert language_name("de, en th") == "German, English, th"
     assert model_by_id("parakeet").speaks("de")
-    assert model_by_id("parakeet").speaks("")
     assert !model_by_id("parakeet").speaks("ja")
     assert model_by_id("whisper-small").speaks("ja")
-    assert model_by_id("whisper-small").speaks("")
     assert !model_by_id("whisper-small").speaks("xx")
 }
 

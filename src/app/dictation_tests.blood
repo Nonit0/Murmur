@@ -1293,6 +1293,58 @@ test "a tip shows once the pointer rests on a setting" {
     }
 }
 
+priv fn languages_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let row: Map<str, u64> = Map.new()
+    let all = language_choices()
+    for i in 0..all.len() { row.insert(all[i].0.clone(), i) }
+    let german = row.get("de") ?? 0
+    let japanese = row.get("ja") ?? 0
+    r.a.settings.model = "whisper-small"
+    r.a.win.tab = TAB_SETTINGS
+
+    // The plus adds a language and leaves the list open for the next one.
+    r.click(.Language)
+    r.click(.Also(german))
+    assert r.a.settings.language == "en de"
+    assert r.a.scene().language == "English, German"
+    r.click(.Also(japanese))
+    assert load_settings(r.a.paths).language == "en de ja"
+    r.click(.Also(row.get("en") ?? 0))
+    r.click(.Also(german))
+    assert r.a.settings.language == "ja"
+    r.click(.Also(japanese))
+    assert r.a.scene().language == "Automatic"
+
+    // A click on the name still picks that one alone.
+    r.click(.Also(japanese))
+    r.click(.Choice(german))
+    assert r.a.settings.language == "de"
+    assert r.a.win.menu is .None
+
+    r.a.settings.model = "parakeet"
+    r.click(.Language)
+    r.click(.Also(japanese))
+    assert r.a.capsule.notice == "Parakeet has no Japanese"
+    r.close()
+}
+
+test "Settings takes several languages" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try languages_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 /// Picks a recorder color in Settings. Answers whether it was in the list.
 priv fn Rig.pick_color(mut r: Rig, label: str) -> bool needs { DictationTest } {
     let labels = r.a.scene().recorder_colors.clone()

@@ -265,6 +265,12 @@ test "special tokens sit where large-v3 and earlier models put them" {
     let small = Vocab.new(51865)
     assert small.language("yue") == .None
     assert small.language("auto") == .None
+
+    // A setting that names several leaves the choice between those, and one that names none leaves all of them.
+    assert small.languages("de en") == [50261, 50259]
+    assert small.languages("en, xx") == [50259]
+    assert small.languages("").len() == 99
+    assert large.languages("xx").len() == 100
     assert small.transcribe() == 50359
     assert small.first_timestamp() == 50364
 }

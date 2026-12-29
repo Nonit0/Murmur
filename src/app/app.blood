@@ -2124,6 +2124,10 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
             }
         },
         .Choice(i) => a.choose(menu, i),
+        .Also(i) => {
+            a.win.menu = menu
+            a.mix_language(i)
+        },
         .CleanUp => {
             a.settings.clean_up = !a.settings.clean_up
             a.keep_settings()
@@ -2274,12 +2278,29 @@ priv fn App.rebind(mut a: App, took_alt: bool) needs { Platform } {
 /// Whether our hold key replaced Omarchy's own bind of Right Alt.
 priv fn App.took_right_alt(a: App) -> bool { a.omarchy && a.settings.shortcut == "Alt_R" }
 
-/// Whether the chosen model can hear a language. Says so when it cannot.
-priv fn App.check_language(mut a: App, code: str) -> bool needs { Platform } {
+/// Whether the chosen model knows a language. Says so when it does not.
+priv fn App.check_language(mut a: App, setting: str) -> bool needs { Platform } {
     let model = model_by_id(a.settings.model)
-    if model.speaks(code) { return true }
-    a.notice("${model.name} has no ${language_name(code)}")
-    false
+    for code in language_codes(setting) {
+        if model.speaks(code) { continue }
+        a.notice("${model.name} has no ${language_name(code)}")
+        return false
+    }
+    true
+}
+
+/// Adds a language to the ones that Murmur listens for, or takes it out again. Without any, it listens for all of them.
+priv fn App.mix_language(mut a: App, i: u64) needs { Platform } {
+    let all = language_choices()
+    if i >= all.len() { return }
+    let codes = language_codes(a.settings.language)
+    let before = codes.len()
+    codes.retain(|c| c != all[i].0)
+    if codes.len() == before { codes.push(all[i].0.clone()) }
+    a.settings.language = std.text.join(codes, " ")
+    log("language set to ${language_name(a.settings.language)}")
+    let _ = a.check_language(a.settings.language)
+    a.keep_settings()
 }
 
 priv fn App.choose_keys(mut a: App, pastes: bool, i: u64) needs { Platform } {
@@ -2502,7 +2523,7 @@ priv fn App.move_focus(mut a: App, forward: bool) {
     let skip = !(a.win.menu is .None)
     for h in a.win.hits {
         if h.what is .None | .Drag | .Row(_) | .Entry(_) { continue }
-        if skip && !(h.what is .Choice(_)) { continue }
+        if skip && !(h.what is .Choice(_) | .Also(_)) { continue }
         stops.push(h.what)
     }
     let n = stops.len()

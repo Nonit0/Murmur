@@ -227,13 +227,13 @@ priv fn Whisper.logits(mut w: Whisper, row: u64, mut out: [f32]) needs { SpeechH
     }
 }
 
-/// The language the encoded window most likely holds.
-priv fn Whisper.detect_language(mut w: Whisper, mut logits: [f32]) -> u64 needs { SpeechHost } fails { SpeechError } {
+/// The language that the encoded window most likely holds, among the given ones.
+priv fn Whisper.detect_language(mut w: Whisper, among: [u64], mut logits: [f32]) -> u64 needs { SpeechHost } fails { SpeechError } {
+    if among.len() == 1 { return among[0] }
     w.feed([w.file.vocab.start()], 0)?
     w.logits(0, mut logits)?
-    let (from, to) = w.file.vocab.language_span()
-    let best = from
-    for id in from..to { if logits[id] > logits[best] { best = id } }
+    let best = among[0]
+    for id in among { if logits[id] > logits[best] { best = id } }
     best
 }
 
@@ -423,21 +423,22 @@ pub fn settled(first_stamp: u64, tokens: [u64]) -> (u64, u64) {
     (count, WINDOW_FRAMES)
 }
 
-/// Transcribes 16 kHz mono audio. `names` are spellings to prefer over words that sound the same. An unknown `lang`, such
-/// as `auto`, makes Whisper detect it.
-pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], names: [str], lang: str, abort: AbortFlag) -> str needs { SpeechHost } fails { SpeechError } {
+/// Transcribes 16 kHz mono audio. `names` are spellings to prefer over words that sound the same. `spoken` is a language
+/// setting. Whisper picks the language from the start of the audio when it names several or none.
+pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], names: [str], spoken: str, abort: AbortFlag) -> str needs { SpeechHost } fails { SpeechError } {
     let total = pcm.len() / MEL_HOP
     let timed = pcm.len() >= UNTIMED_SAMPLES
     let mel = log_mel(pcm, w.file.filters)
     let logits = Vec.filled<f32>(w.file.hparams.n_vocab, 0.0f32)
     let history: Vec<u64> = []
     let text: Vec<u64> = []
-    let language = w.file.vocab.language(lang)
+    let languages = w.file.vocab.languages(spoken)
+    let language: Option<u64> = .None
     let seek: u64 = 0
     while seek + SHORTEST_FRAMES < total {
         if abort.is_set() { fail SpeechError.Cancelled }
         w.encode(mel.window(seek), total - seek, abort)?
-        let spoken_in: u64 = if language is .Some(id) { id } else { w.detect_language(mut logits)? }
+        let spoken_in: u64 = if language is .Some(id) { id } else { w.detect_language(languages, mut logits)? }
         language = .Some(spoken_in)
         let window = w.decode_window(history, w.file.vocab.spell_names(names, spoken_in), spoken_in, timed, abort, mut logits)?
         if window.no_speech > SILENCE_PROBABILITY && window.confidence < SILENCE_CONFIDENCE {

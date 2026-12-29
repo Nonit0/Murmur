@@ -86,20 +86,27 @@ pub fn language_choices() -> Vec<(str, str)> {
     ]
 }
 
-/// The name for a code, or the code itself when Settings does not list it.
-pub fn language_name(code: str) -> str {
-    for c in language_choices() { if c.0 == code { return c.1.clone() } }
-    code.clone()
+/// The codes in the language setting. It may name several, such as "en de", and none means every language.
+pub fn language_codes(setting: str) -> Vec<str> { std.text.split_whitespace(setting.replace(",", " ")) }
+
+/// What Settings shows for the language setting. A code that it does not list stands for itself.
+pub fn language_name(setting: str) -> str {
+    let all = language_choices()
+    let names: Vec<str> = []
+    for code in language_codes(setting) {
+        let name = code.clone()
+        for c in all { if c.0 == code { name = c.1.clone() } }
+        names.push(move name)
+    }
+    if names.is_empty() { all[0].1.clone() } else { std.text.join(names, ", ") }
 }
 
 /// The languages Parakeet v3 was trained on. It tells them apart by itself.
 priv const PARAKEET_LANGUAGES: str = "bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro ru sk sl es sv uk"
 
-/// Whether the model knows a language. An empty code, which detects the language, always works.
+/// Whether the model knows the language with this code.
 pub fn Model.speaks(m: Model, code: str) -> bool {
-    let known = if m.engine == ENGINE_PARAKEET { PARAKEET_LANGUAGES } else { WHISPER_LANGUAGES }
-    for c in known.split(" ") { if c == code { return true } }
-    code.is_empty()
+    std.text.split_whitespace(if m.engine == ENGINE_PARAKEET { PARAKEET_LANGUAGES } else { WHISPER_LANGUAGES }).contains(code)
 }
 
 pub fn has_model(p: Paths, m: Model) -> bool needs { std.sys.Fs } {
