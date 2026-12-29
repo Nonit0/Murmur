@@ -150,7 +150,9 @@ The model stays on the card between dictations, so the next one starts at once. 
 | `~/.local/share/murmur/models/` | Speech models |
 | `~/.cache/murmur/cuda/` | Compiled GPU code |
 
-Whisper knows more languages than Settings lists. To use one, set `"language"` in the settings file to its code, such as `"th"`, and restart Murmur.
+You can edit the settings file by hand or make it a link into your dotfiles. Murmur reads your changes at the next dictation. If the file has a mistake, Murmur says so, keeps the settings it had, and leaves a copy in `settings.json.bad`.
+
+Whisper knows more languages than Settings lists. To use one, set `"language"` to its code, such as `"th"`.
 
 Set `MURMUR_DEBUG=1` to log each step. Logs never contain what you said.
 

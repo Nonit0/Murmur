@@ -925,6 +925,80 @@ test "a correction in History updates the dictation and offers its words" {
     }
 }
 
+priv fn settings_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    let told = try r.edit_by_hand(std.path.join(root, "real.json"))
+    r.close()
+    told?
+}
+
+priv fn Rig.edit_by_hand(mut r: Rig, real: str) needs { DictationTest } fails { std.sys.IoError } {
+    let path = r.a.paths.settings()
+    r.a.settings.words = [Word { hear: "", write: "Hyprland" }, Word { hear: "", write: "Vial" }]
+    assert save_settings(r.a.paths, r.a.settings)
+    assert !r.a.reread_settings()
+
+    // A linked file stays linked, and the app's own changes are not news.
+    std.sys.Fs.rename(path, real)?
+    std.sys.Fs.symlink(real, path)?
+    r.a.show_window()
+    r.click(.Tab(TAB_DICTIONARY))
+    r.click(.Remove(1))
+    assert r.a.settings.words == [Word { hear: "", write: "Hyprland" }]
+    assert std.sys.Fs.read_link(path)? == real
+    assert load_settings(r.a.paths) == r.a.settings
+    assert !r.a.reread_settings()
+
+    // A change by hand counts from the next use on.
+    let mine = std.sys.Fs.read_text(real) ?? ""
+    let theirs = mine.replace("Hyprland", "Omarchy").replace("\"language\": \"en\"", "\"language\": \"de\"")
+    std.sys.Fs.write(real, std.bytes.of_str(theirs))?
+    let _ = r.a.command("status")
+    assert r.a.settings.words == [Word { hear: "", write: "Omarchy" }]
+    assert r.a.settings.language == "de"
+
+    // A click after such a change only shows it, because the control may stand for something else now.
+    std.sys.Fs.write(real, std.bytes.of_str(theirs.replace("Omarchy", "Quickshell")))?
+    r.click(.Remove(0))
+    assert r.a.settings.words == [Word { hear: "", write: "Quickshell" }]
+
+    // A new word joins the ones that are in the file by then.
+    r.click(.Write)
+    r.write("Vial")
+    std.sys.Fs.write(real, std.bytes.of_str(theirs.replace("Omarchy", "Waybar")))?
+    r.a.on_key(KEY_ENTER, false)
+    assert load_settings(r.a.paths).words == [Word { hear: "", write: "Vial" }, Word { hear: "", write: "Waybar" }]
+    std.sys.Fs.write(real, std.bytes.of_str(theirs.replace("Omarchy", "Quickshell")))?
+    assert r.a.reread_settings()
+
+    // A mistake changes nothing. A copy of the file survives the next change in the window.
+    let wrong = theirs.replace("\"language\"", "language")
+    std.sys.Fs.write(real, std.bytes.of_str(wrong))?
+    assert r.a.command("status").starts_with("The settings file has a mistake, ")
+    assert r.a.settings.words == [Word { hear: "", write: "Quickshell" }]
+    r.click(.Remove(0))
+    assert r.a.settings.words == []
+    assert load_settings(r.a.paths) == r.a.settings
+    assert (std.sys.Fs.read_text("$path.bad") ?? "") == wrong
+    assert !r.a.command("status").starts_with("The settings file")
+}
+
+test "the settings file keeps its link, its changes by hand, and a copy of one with a mistake" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try settings_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 priv fn Rig.write(mut r: Rig, text: str) needs { DictationTest } {
     for c in text.chars() {
         let cp: u32 = c

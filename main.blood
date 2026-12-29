@@ -402,6 +402,7 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher, control: std.o
         } else if !a.start_portal_shortcuts() {
             log("no Hyprland or GlobalShortcuts portal here, bind a key to `murmur toggle`")
         }
+        let _ = a.reread_settings()
         if show { a.show_window() }
         let served = try serve(move a, watcher, control)
         served?

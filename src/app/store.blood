@@ -54,10 +54,11 @@ pub fn Paths.history(p: Paths) -> str { std.path.join(p.data, "history.jsonl") }
 pub fn Paths.models(p: Paths) -> str { std.path.join(p.data, "models") }
 pub fn Paths.socket(p: Paths) -> str { std.path.join(p.runtime, "murmur.sock") }
 
-/// Writes a private file through a temporary one, so a crash never leaves half a file.
+/// Writes a private file through a temporary one, so a crash never leaves half a file. A link stays a link, because some
+/// people keep their settings in a folder of their own.
 priv fn save(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
-    let f = std.sys.AtomicFile.create(path, 0o600)?
+    let f = std.sys.AtomicFile.create(std.sys.Fs.resolve(path)?, 0o600)?
     let wrote = try f.write_all(std.bytes.of_str(text))
     match move wrote {
         .Ok(_) => f.commit()?,
@@ -68,30 +69,52 @@ priv fn save(dir: str, path: str, text: str) needs { std.sys.Fs } fails { std.sy
     }
 }
 
-/// Reads settings. A file that does not parse is reported and left alone until the next change.
-pub fn load_settings(p: Paths) -> Settings needs { std.sys.Fs, std.sys.Stdio } {
-    let path = p.settings()
-    let text = try {
-        std.sys.Fs.read_text(path)?
+/// The settings on disk. An error says what is wrong with the file.
+pub fn read_settings(p: Paths) -> Result<Settings, str> needs { std.sys.Fs } {
+    let text = ""
+    try {
+        text = std.sys.Fs.read_text(p.settings())?
+        .Ok(std.json.decode<Settings>(text)?)
     } catch {
-        std.sys.IoError { .. } => return Settings {},
-        std.Malformed { .. } => {
-            log("settings are not text, using defaults: $path")
-            return Settings {}
-        },
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+        std.Malformed { .. } => .Err("it is not UTF-8 text"),
+        std.json.Bad { at, .. } => .Err("line ${std.text.count(text[..at], "\n") + 1} is not valid"),
     }
-    try { std.json.decode<Settings>(text)? } catch {
+}
+
+/// The settings on disk, or the defaults when there are none to read.
+pub fn load_settings(p: Paths) -> Settings needs { std.sys.Fs } { read_settings(p).ok() ?? Settings {} }
+
+/// What tells one version of the settings file from the next. Nothing without a file.
+pub fn settings_stamp(p: Paths) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p.settings()))).ok()
+}
+
+/// Returns whether the file has the settings now.
+pub fn save_settings(p: Paths, s: Settings) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        save(p.config, p.settings(), std.json.format_pretty(std.json.encode(s))?)?
+        true
+    } catch {
+        std.sys.IoError { kind, path } => {
+            log("cannot save settings: ${kind.message()} $path")
+            false
+        },
         std.json.Bad { .. } => {
-            log("settings do not parse, using defaults: $path")
-            Settings {}
+            log("cannot format settings")
+            false
         },
     }
 }
 
-pub fn save_settings(p: Paths, s: Settings) needs { std.sys.Fs, std.sys.Stdio } {
-    try { save(p.config, p.settings(), std.json.format_pretty(std.json.encode(s))?)? } catch {
-        std.sys.IoError { path, .. } => log("cannot save settings: $path"),
-        std.json.Bad { .. } => log("cannot format settings"),
+/// Copies a settings file that does not parse, because the next change in the window writes over it.
+pub fn copy_bad_settings(p: Paths) needs { std.sys.Fs, std.sys.Stdio } {
+    let copy = "${p.settings()}.bad"
+    try {
+        save(p.config, copy, std.text.from_utf8_lossy(std.sys.Fs.read(p.settings())?))?
+        log("a copy of the settings file is in $copy")
+    } catch {
+        std.sys.IoError { kind, path } => log("cannot copy settings: ${kind.message()} $path"),
     }
 }
 

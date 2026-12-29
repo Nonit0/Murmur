@@ -21,6 +21,7 @@ priv const MUTED_MS: f64 = 2500.0
 /// Most microphones open within this time, so the recorder does not mention it.
 priv const OPENING_MS: f64 = 150.0
 priv const NOTICE_MS: f64 = 2100.0
+priv const SETTINGS_BAD: str = "The settings file has a mistake"
 priv const RETRY_NOTICE_MS: f64 = 6000.0
 priv const FOCUS_RETURN_MS: f64 = 300.0
 /// For desktops that leave the key to the user's own config.
@@ -100,6 +101,10 @@ priv enum Early {
 pub linear struct App {
     pub paths: Paths
     pub settings: Settings
+    /// The settings file as the app last read or wrote it.
+    settings_seen: Option<std.sys.Stat>
+    /// The settings file has a mistake, so the app goes on with what it had.
+    settings_bad: bool
     pub history: Vec<Entry>
     pub quit: bool
     omarchy: bool
@@ -254,6 +259,8 @@ pub fn App.start(move paths: Paths, move way: Desk, move speech: Speech) -> App 
         hypr: hypr_dir(paths),
         paths,
         settings: move settings,
+        settings_seen: .None,
+        settings_bad: false,
         history: move history,
         quit: false,
         kit: Kit { fonts: move fonts, art: move art },
@@ -745,7 +752,8 @@ priv fn App.status(a: App) -> str needs { Platform } {
     match a.phase {
         .Listening | .Ending => "Listening",
         .Transcribing | .Typing => "Transcribing",
-        .Idle => if !a.last_error.is_empty() { a.last_error.clone() } else if !has_model(a.paths, model_by_id(a.settings.model)) { "Model missing" }
+        .Idle => if !a.last_error.is_empty() { a.last_error.clone() } else if a.settings_bad { SETTINGS_BAD }
+            else if !has_model(a.paths, model_by_id(a.settings.model)) { "Model missing" }
             else if a.engine_loaded && !a.engine_warm { "Warming up" } else { "Ready" },
     }
 }
@@ -959,6 +967,7 @@ priv fn App.store_background_text(mut a: App, raw_text: str, focus_lost: bool) n
 
 priv fn App.listen(mut a: App, trigger: Trigger) -> str needs { Platform } {
     if a.phase is .Listening { return "ok\n" }
+    let _ = a.reread_settings()
     if a.hardware_blocker() is .Some(why) { return "error: $why\n" }
     let carrying = !(a.phase is .Idle)
     // Focus has to be back in the app that receives the text.
@@ -1499,7 +1508,7 @@ pub fn App.on_speech_event(mut a: App, move event: SpeechEvent) needs { Platform
             a.gpus = device_choices(list)
             if !(std.sys.Fs.exists(a.paths.settings()) ?? true) {
                 a.settings.model = first_model(a.paths, most_free)
-                save_settings(a.paths, a.settings)
+                a.keep_settings()
             }
             if a.need_model() { a.load_engine() }
             a.tell_tray()
@@ -1741,7 +1750,7 @@ priv fn App.learn(mut a: App, j: u64) needs { Platform } {
     if j >= a.win.offers.len() || a.win.offers[j].added { return }
     teach(mut a.settings.words, a.win.offers[j].word)
     a.win.offers[j].added = true
-    save_settings(a.paths, a.settings)
+    a.keep_settings()
     log("learned a phrase, ${a.settings.words.len()} in the dictionary")
 }
 
@@ -1870,6 +1879,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
 }
 
 pub fn App.show_window(mut a: App) needs { Platform } {
+    let _ = a.reread_settings()
     a.mics = list_audio_sources()
     if a.win_open {
         a.win_closing = .None
@@ -2027,8 +2037,10 @@ priv fn App.draw_window(mut a: App, now: f64) needs { Platform } {
     if ok { a.win_ready = false } else { a.win_dirty = true }
 }
 
-/// Runs a control in the window.
+/// Runs a control in the window. When the settings file has just changed, the window shows that first, because the control
+/// may stand for something else now.
 priv fn App.press(mut a: App, what: Target) needs { Platform } {
+    if a.reread_settings() { return }
     let menu = a.win.menu
     a.win.menu = .None
     a.win_dirty = true
@@ -2058,7 +2070,7 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         },
         .Add => a.add_word(),
         .Remove(i) => {
-            if a.settings.words.try_remove(i).is_some() { save_settings(a.paths, a.settings) }
+            if a.settings.words.try_remove(i).is_some() { a.keep_settings() }
         },
         .Model | .Gpu | .Language | .RecorderColor => { if menu != what { a.win.menu = what } },
         .Mic => {
@@ -2079,19 +2091,19 @@ priv fn App.press(mut a: App, what: Target) needs { Platform } {
         .Choice(i) => a.choose(menu, i),
         .CleanUp => {
             a.settings.clean_up = !a.settings.clean_up
-            save_settings(a.paths, a.settings)
+            a.keep_settings()
         },
         .PreserveClipboard => {
             a.settings.preserve_clipboard = !a.settings.preserve_clipboard
-            save_settings(a.paths, a.settings)
+            a.keep_settings()
         },
         .KeepHistory => {
             a.settings.keep_history = !a.settings.keep_history
-            save_settings(a.paths, a.settings)
+            a.keep_settings()
         },
         .ShowRecordingBar => {
             a.settings.show_recording_bar = !a.settings.show_recording_bar
-            save_settings(a.paths, a.settings)
+            a.keep_settings()
         },
         .Hint => a.open_tab(TAB_SETTINGS),
         .Record => { let _ = a.listen(.Button) },
@@ -2112,6 +2124,7 @@ priv fn App.open_tab(mut a: App, i: u64) needs { Platform } {
 
 /// Adds what the two fields hold. A name on its own may stand in either one, but the first field asks for the second once.
 priv fn App.add_word(mut a: App) needs { Platform } {
+    let _ = a.reread_settings()
     let hear = a.win.hear.text.trim().clone()
     let write = a.win.write.text.trim().clone()
     if write.is_empty() && (hear.is_empty() || !(a.win.focus is .Write)) {
@@ -2123,7 +2136,7 @@ priv fn App.add_word(mut a: App) needs { Platform } {
     a.win.hear.clear()
     a.win.write.clear()
     a.win.focus = .Hear
-    save_settings(a.paths, a.settings)
+    a.keep_settings()
 }
 
 priv fn App.reload_engine(mut a: App) needs { Platform } {
@@ -2172,8 +2185,55 @@ priv fn App.choose(mut a: App, menu: Target, i: u64) needs { Platform } {
     } else {
         a.choose_keys(menu is .PasteShortcut, i)
     }
-    save_settings(a.paths, a.settings)
+    a.keep_settings()
     a.tell_tray()
+}
+
+/// Writes the settings and remembers the file, so that `reread_settings` finds only what others change in it.
+priv fn App.keep_settings(mut a: App) needs { Platform } {
+    if save_settings(a.paths, a.settings) { a.settings_bad = false } else { a.notice("Cannot save settings") }
+    a.settings_seen = settings_stamp(a.paths)
+}
+
+/// Takes over what someone changed in the settings file by hand. Returns whether anything changed. A file with a mistake
+/// changes nothing.
+pub fn App.reread_settings(mut a: App) -> bool needs { Platform } {
+    let stamp = settings_stamp(a.paths)
+    if stamp.is_none() || stamp == a.settings_seen { return false }
+    a.settings_seen = stamp
+    let next = match move read_settings(a.paths) {
+        .Ok(s) => s,
+        .Err(why) => {
+            log("cannot use ${a.paths.settings()}: $why")
+            copy_bad_settings(a.paths)
+            a.settings_bad = true
+            a.notice(SETTINGS_BAD)
+            a.win_dirty = true
+            a.tell_tray()
+            return false
+        },
+    }
+    a.settings_bad = false
+    if next == a.settings { return false }
+    log("the settings file changed")
+    let took_alt = a.took_right_alt()
+    let old = std.mem.replace(mut a.settings, move next)
+    if old.model != a.settings.model || old.gpu != a.settings.gpu {
+        a.stop_fetch()
+        a.reload_engine()
+    }
+    if old.model != a.settings.model || old.language != a.settings.language { a.check_language() }
+    if old.shortcut != a.settings.shortcut || old.paste_shortcut != a.settings.paste_shortcut { a.rebind(took_alt) }
+    a.theme_due = 0.0
+    a.win_dirty = true
+    a.tell_tray()
+    true
+}
+
+/// Binds the keys again. `took_alt` tells whether we held Omarchy's Right Alt until now.
+priv fn App.rebind(mut a: App, took_alt: bool) needs { Platform } {
+    a.bind()
+    if took_alt && !a.took_right_alt() && a.hypr is .Some(dir) { hypr_reload(dir) }
 }
 
 /// Whether our hold key replaced Omarchy's own bind of Right Alt.
@@ -2190,8 +2250,7 @@ priv fn App.choose_keys(mut a: App, pastes: bool, i: u64) needs { Platform } {
     if i >= keys.len() { return }
     let took_alt = a.took_right_alt()
     if pastes { a.settings.paste_shortcut = keys[i].0.clone() } else { a.settings.shortcut = keys[i].0.clone() }
-    a.bind()
-    if took_alt && !a.took_right_alt() && a.hypr is .Some(dir) { hypr_reload(dir) }
+    a.rebind(took_alt)
 }
 
 /// A resize edge under the pointer: 1 top, 2 bottom, 4 left, 8 right.
@@ -2544,6 +2603,7 @@ pub fn App.patience(a: App, now: f64) -> Option<f64> {
 
 /// Answers one line from the control socket.
 pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
+    let _ = a.reread_settings()
     match line.trim() {
         "start" => return a.listen(.Command),
         "stop" => a.accept(),
