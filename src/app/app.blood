@@ -16,7 +16,7 @@ priv const TAIL_TALKING_MS: f64 = 250.0
 priv const TAIL_MAX_MS: f64 = 450.0
 /// How long PipeWire may send nothing at all. A headset that is still opening does not count, because it sends plain zeros.
 priv const DEAF_MS: f64 = 5000.0
-/// Plain zeros for this long come from a muted microphone, not from one that is still opening.
+/// Plain zeros for this long probably come from a muted microphone, not from one that is still opening.
 priv const MUTED_MS: f64 = 2500.0
 /// Most microphones open within this time, so the recorder does not mention it.
 priv const OPENING_MS: f64 = 150.0
@@ -118,7 +118,7 @@ pub linear struct App {
     /// When the last tap of the hold key ended.
     tapped: f64
     began: f64
-    /// When the first sound came in, or zero while the microphone is still opening.
+    /// When the first sound came in, or zero before that.
     opened: f64
     ended: f64
     tail_speech: f64
@@ -1269,8 +1269,8 @@ priv fn App.hear(mut a: App, now: f64, dt: f64) needs { Platform } {
             sum += s.to_f64() * s.to_f64()
             a.pcm.push(s)
         }
-        // A headset that is still opening gives plain zeros.
-        if a.opened == 0.0 && (sum > 0.0 || now - a.began >= MUTED_MS) {
+        // A headset that is still opening gives plain zeros, and so does a muted microphone.
+        if a.opened == 0.0 && sum > 0.0 {
             debug("microphone opened after ${(now - a.began).to_i64()} ms")
             a.opened = now
         }
@@ -1413,12 +1413,12 @@ pub fn App.transcribe(mut a: App) needs { Platform } {
     debug("captured ${a.pcm.len()} samples, peak ${std.f64.round(loudest(a.pcm) * 10000.0)}e-4, until ${std.f64.round(now_ms() - a.ended)} ms after key up")
     if !holds_speech(a.pcm) {
         if a.resume_carried() { return }
-        let why = if a.opened == 0.0 {
-            "No sound from the microphone yet"
-        } else if a.pcm.all({ s => s == 0.0 }) {
-            "The microphone sends no sound"
-        } else {
+        let why = if a.opened > 0.0 {
             "No speech heard"
+        } else if a.ended - a.began < MUTED_MS {
+            "No sound from the microphone yet"
+        } else {
+            "The microphone sends no sound"
         }
         a.clear_carried()
         a.settle()
@@ -1432,6 +1432,11 @@ pub fn App.transcribe(mut a: App) needs { Platform } {
         return
     }
     if !a.take_early() { a.run_speech() }
+}
+
+priv fn App.mic_state(a: App, now: f64) -> MicState {
+    if !(a.phase is .Listening) || a.opened > 0.0 || now - a.began < OPENING_MS { return .Sound }
+    if a.pcm.is_empty() || now - a.began < MUTED_MS { .Opening } else { .Silent }
 }
 
 priv fn App.run_speech(mut a: App) needs { Platform } {
@@ -1868,7 +1873,7 @@ priv fn App.draw_capsule(mut a: App, now: f64) needs { Platform } {
         return
     }
     if a.capsule_patience(now) > 0.0 { return }
-    a.capsule.opening = a.phase is .Listening && a.opened == 0.0 && now - a.began >= OPENING_MS
+    a.capsule.mic = a.mic_state(now)
     if a.phase is .Listening { a.capsule.ms = if a.opened == 0.0 { 0.0 } else { now - a.opened } }
     if a.capsule.thinking { a.capsule.ripple = now - a.ended }
     if a.rec_line {

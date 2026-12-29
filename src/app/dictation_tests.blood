@@ -384,17 +384,17 @@ priv fn opening_story(root: str) needs { DictationTest } fails { std.sys.IoError
     }
     // A headset sends nothing or plain zeros until it has switched modes.
     r.listen_for(100.0, [])
-    assert !r.a.capsule.opening
-    r.listen_for(2000.0, [])
+    assert r.a.capsule.mic == .Sound
+    r.listen_for(3000.0, [])
     assert r.a.phase is .Listening
-    assert r.a.capsule.opening
+    assert r.a.capsule.mic == .Opening
     r.listen_for(2000.0, square_wave(1600, 0.0))
-    assert r.a.capsule.opening
+    assert r.a.capsule.mic == .Opening
     assert r.a.capsule.ms == 0.0
 
     // The clock starts with the first sound, however quiet.
     r.listen_for(2100.0, square_wave(1600, 0.0001))
-    assert !r.a.capsule.opening
+    assert r.a.capsule.mic == .Sound
     assert r.a.capsule.ms < 100.0
     r.a.cancel()
 
@@ -405,10 +405,11 @@ priv fn opening_story(root: str) needs { DictationTest } fails { std.sys.IoError
     r.a.transcribe()
     assert r.a.capsule.notice == "No sound from the microphone yet"
 
-    // A muted microphone sends zeros for good, and the recorder stops waiting for it.
+    // A muted microphone sends zeros for good. The recorder says so while there is still time to do something about it.
     r.a.pcm.clear()
     r.listen_for(2600.0, square_wave(1600, 0.0))
-    assert !r.a.capsule.opening
+    assert r.a.capsule.mic == .Silent
+    assert r.a.capsule.ms == 0.0
     r.a.accept()
     r.a.transcribe()
     assert r.a.capsule.notice == "The microphone sends no sound"

@@ -14,6 +14,19 @@ pub const RISE_MS: f64 = 260.0
 @derive(Copy, Eq)
 pub enum RecTarget { None, Cancel, Accept }
 
+/// What the microphone sends. Words spoken before the first sound are lost.
+@derive(Eq, Copy)
+pub enum MicState { Sound, Opening, Silent }
+
+/// What stands in place of the clock until then.
+priv fn MicState.word(m: MicState) -> str {
+    match m {
+        .Sound => "",
+        .Opening => "wait",
+        .Silent => "muted?",
+    }
+}
+
 pub struct Capsule {
     /// Milliseconds since the microphone opened, and where the clock stopped once dictation ended.
     pub ms: f64 = 0.0
@@ -21,8 +34,7 @@ pub struct Capsule {
     pub ripple: f64 = 0.0
     /// Loudness from 0 to 1, already smoothed.
     pub level: f64 = 0.0
-    /// No sound has come in yet, so words spoken now are lost.
-    pub opening: bool = false
+    pub mic: MicState = .Sound
     /// The microphone is off and the engine is working.
     pub thinking: bool = false
     pub hover: RecTarget = .None
@@ -73,7 +85,7 @@ pub fn clock_text(ms: f64) -> str {
 /// The capsule as a line of text, for a desktop that lets no app draw over the others.
 pub fn capsule_text(q: Capsule) -> str {
     if !q.notice.is_empty() { return q.notice.clone() }
-    if q.opening { return "○ wait" }
+    if q.mic != .Sound { return "○ ${q.mic.word()}" }
     let heights: [str; 8] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
     let line = if q.thinking { "○ " } else { "● " }
     line.push(clock_text(q.ms))
@@ -156,11 +168,11 @@ priv fn draw_pill(mut k: Kit, mut c: Canvas, q: Capsule, scale: f64, drop: f64) 
         let reach = bar_reach(q, j) * unit
         let half = 3.5 * unit
         let r = Rect { x: x - half, y: p.cy() - reach - half, w: half * 2.0, h: (reach + half) * 2.0 }
-        c.fill(r, half, if q.opening { colors.dim } else if j % 8 == 0 { colors.peak } else { colors.accent })
+        c.fill(r, half, if q.mic != .Sound { colors.dim } else if j % 8 == 0 { colors.peak } else { colors.accent })
     }
 
     let t = Type { face: FACE_MONO, size: e * 1.04 }
-    let text = if q.opening { "wait" } else { clock_text(q.ms) }
+    let text = if q.mic == .Sound { clock_text(q.ms) } else { q.mic.word() }
     let left = x0 + e * 11.12
     let room = accept.x - e * 1.12 - left
     let _ = k.fonts.put(mut c, t, text, left + (room - k.fonts.width(t, text)) * 0.5, p.cy(), colors.clock)

@@ -65,8 +65,9 @@ pub fn render(job: RenderJob) needs { FontHost } fails { FontError, image.Error,
     let k = Kit { fonts: Fonts.new()?, art: Art.load()? }
     let s = sample_scene()
     let c = Canvas.new(0, 0)
-    if job.view == "recorder" || job.view == "opening" || job.view == "thinking" || job.view == "notice" {
-        let q = Capsule { ms: job.at * 1000.0, level: if job.view == "opening" { 0.0 } else { 1.0 }, opening: job.view == "opening", thinking: job.view == "thinking" }
+    if job.view == "recorder" || job.view == "opening" || job.view == "muted" || job.view == "thinking" || job.view == "notice" {
+        let mic: MicState = if job.view == "opening" { .Opening } else if job.view == "muted" { .Silent } else { .Sound }
+        let q = Capsule { ms: job.at * 1000.0, level: if mic == .Sound { 1.0 } else { 0.0 }, mic, thinking: job.view == "thinking" }
         if job.view == "notice" { q.notice = "No speech heard" }
         draw_recorder(mut k, mut c, q, job.scale, 1.0, 1.0)
         write_png(job.path, c)?
