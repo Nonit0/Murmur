@@ -1182,6 +1182,91 @@ priv fn back_to_back_story(root: str) needs { DictationTest } fails { std.sys.Io
     r.close()
 }
 
+/// The languages of the runs that reached the engine.
+priv fn Rig.sent_languages(r: Rig) -> Vec<str> needs { DictationTest } {
+    let languages: Vec<str> = []
+    while r.jobs.try_recv() is .Ok(job) {
+        match move job {
+            .Run { run } => {
+                languages.push(run.lang.clone())
+                drop_run(move run)
+            },
+            other => drop_speech_job(move other),
+        }
+    }
+    languages
+}
+
+priv fn second_language_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    // The next dictation begins before the German one is done. Each is written by the rules of its own language.
+    assert r.a.command("start de") == "ok\n"
+    assert r.a.phase is .Listening
+    r.dictate(0.1)
+    let german = r.a.job
+    assert r.sent_languages() == ["de"]
+    assert r.a.command("toggle") == "ok\n"
+    r.a.on_speech_event(.Text { job: german, ms: 1, text: "komm um acht" })
+    r.dictate(0.1)
+    assert r.sent_languages() == ["en"]
+    r.a.on_speech_event(.Text { job: r.a.job, ms: 1, text: "at um eight" })
+    assert r.a.typing_text == "Komm um acht At eight "
+    r.a.cancel()
+
+    // A key that turns out to be part of a shortcut gives the German dictation back.
+    assert r.a.command("toggle de") == "ok\n"
+    r.dictate(0.1)
+    let kept = r.a.job
+    assert r.a.command("start") == "ok\n"
+    r.a.held = true
+    r.a.on_event([EV_SHORTCUT, 3, 1, 0, 0])
+    r.a.on_speech_event(.Text { job: kept, ms: 1, text: "komm um acht" })
+    assert r.a.typing_text == "Komm um acht "
+    r.a.cancel()
+
+    // A retry stays in the language that failed, even after a dictation without speech in another one.
+    assert r.a.command("start de") == "ok\n"
+    r.dictate(0.1)
+    r.fail_run()
+    assert r.a.command("start") == "ok\n"
+    r.dictate(0.0001)
+    let _ = r.sent_languages()
+    assert r.a.command("retry") == "ok\n"
+    assert r.sent_languages() == ["de"]
+    r.a.cancel()
+
+    assert r.a.command("start ja") == "error: Parakeet has no Japanese\n"
+    assert r.a.command("toggle xx") == "error: Parakeet has no xx\n"
+    assert r.a.command("stop de") == "unknown command\n"
+    assert r.a.phase is .Idle
+    r.close()
+}
+
+/// Nobody answers at `microphone`, so the story never opens the real one.
+priv fn with_fake_microphone(root: str, microphone: str) needs { DictationTest } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen_with_mode(microphone, 8, 0o600)?
+    let ran = try second_language_story(root)
+    std.sys.Net.close(move listener)?
+    ran?
+}
+
+test "a key of its own dictates in a second language" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+            let microphone = std.path.join(dir.path(), "pipewire")
+            provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PIPEWIRE_REMOTE", microphone.clone())]) ?? std.sys.EnvMap.empty()) } {
+                let ran = try with_fake_microphone(dir.path(), microphone)
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 test "back-to-back dictations carry over without losing text" {
     provide { std.Unsafe } {
         provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {

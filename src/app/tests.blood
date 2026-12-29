@@ -203,6 +203,8 @@ test "every language in Settings is one that Whisper knows" {
     assert model_by_id("parakeet").speaks("")
     assert !model_by_id("parakeet").speaks("ja")
     assert model_by_id("whisper-small").speaks("ja")
+    assert model_by_id("whisper-small").speaks("")
+    assert !model_by_id("whisper-small").speaks("xx")
 }
 
 test "settings survive a round trip and an older file" {

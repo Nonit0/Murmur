@@ -98,6 +98,8 @@ The first run downloads a speech model. After that, loading it takes about a sec
 
 A press shorter than 0.3 seconds does nothing, so a quick Right Ctrl shortcut still works. Two of them in a row count as a double tap. You can pick other keys under **Hold to speak** and **Paste last** in Settings.
 
+If you speak two languages, give the second one [a key of its own](docs/desktops.md#a-key-for-a-second-language).
+
 Click the tray drop to open the window. Rest the pointer on a setting to see what it does.
 
 In Dictionary, add the names you use, such as kubectl or Hyprland. Murmur listens for them and spells them your way. If it still writes something else, pair what it hears with what you want it to write.

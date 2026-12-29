@@ -95,10 +95,11 @@ pub fn language_name(code: str) -> str {
 /// The languages Parakeet v3 was trained on. It tells them apart by itself.
 priv const PARAKEET_LANGUAGES: str = "bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro ru sk sl es sv uk"
 
+/// Whether the model knows a language. An empty code, which detects the language, always works.
 pub fn Model.speaks(m: Model, code: str) -> bool {
-    if m.engine != ENGINE_PARAKEET || code.is_empty() { return true }
-    for known in PARAKEET_LANGUAGES.split(" ") { if known == code { return true } }
-    false
+    let known = if m.engine == ENGINE_PARAKEET { PARAKEET_LANGUAGES } else { WHISPER_LANGUAGES }
+    for c in known.split(" ") { if c == code { return true } }
+    code.is_empty()
 }
 
 pub fn has_model(p: Paths, m: Model) -> bool needs { std.sys.Fs } {

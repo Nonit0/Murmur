@@ -5,7 +5,8 @@ pub const MULTILINGUAL_VOCAB: u64 = 51865
 priv const TEXT_TOKENS: u64 = 50257
 priv const SOT: u64 = 50258
 
-priv const LANGUAGES: str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue"
+/// In the order of their tokens. Only large-v3 has the last one.
+pub const WHISPER_LANGUAGES: str = "en zh de es ru ko fr ja pt tr pl ca nl ar sv it id hi fi vi he uk el ms cs ro da hu ta no th ur hr bg lt la mi ml cy sk te fa lv bn sr az sl kn et mk br eu is hy ne mn bs kk sq sw gl mr pa si km sn yo so af oc ka be tg sd gu am yi lo uz fo ht ps tk nn mt sa lb my bo tl mg as tt haw ln ha ba jw su yue"
 
 priv const NON_SPEECH: str = "\" # ( ) * + / : ; < = > @ [ \\ ] ^ _ ` { | } ~ 「 」 『 』 << >> <<< >>> -- --- -( -[ (' (\" (( )) ((( ))) [[ ]] {{ }} ♪♪ ♪♪♪ ♩ ♪ ♫ ♬ ♭ ♮ ♯"
 
@@ -43,7 +44,7 @@ pub fn Vocab.is_text(v: Vocab, id: u64) -> bool { id < TEXT_TOKENS }
 /// The token for a language code such as `en`.
 pub fn Vocab.language(v: Vocab, code: str) -> Option<u64> {
     let i: u64 = 0
-    for known in LANGUAGES.split(" ") {
+    for known in WHISPER_LANGUAGES.split(" ") {
         if i >= v.languages { break }
         if known == code { return .Some(SOT + 1 + i) }
         i += 1

@@ -98,6 +98,20 @@ Add this to the `<keyboard>` section of `~/.config/labwc/rc.xml`.
 	<keybind key="F9" onRelease="yes"><action name="Execute" command="murmur toggle" /></keybind>
 	<keybind key="W-A-v"><action name="Execute" command="murmur paste-last" /></keybind>
 
+## A key for a second language
+
+Add the code of a language to `murmur toggle`, as in `murmur toggle de`, and that dictation is in German. Settings stays as it is. Bind the command to a free key in your desktop. Press the key to start, and again to finish.
+
+To hold the key instead, run `murmur start de` when you press it and `murmur stop` when you release it. On Hyprland, add this to `~/.config/hypr/hyprland.lua`, or to `~/.config/hypr/bindings.lua` on Omarchy.
+
+	hl.bind("F10", hl.dsp.exec_cmd("murmur start de"), { ignore_mods = true })
+	hl.bind("F10", hl.dsp.exec_cmd("murmur stop"), { ignore_mods = true, release = true, transparent = true })
+
+Add this to the config on Sway.
+
+	bindsym --no-repeat F10 exec murmur start de
+	bindsym --release F10 exec murmur stop
+
 ## Keys you bind yourself
 
 - Use the full path to `murmur` if your desktop does not find it.
