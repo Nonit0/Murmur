@@ -12,7 +12,7 @@ https://github.com/user-attachments/assets/67ac46af-6a3c-4098-8208-2efe9f5362f8
 
 ![Murmur on Hyprland with Dictionary, History, and Settings side by side and the active recorder below](docs/overview.png)
 
-While you speak, the [recorder](docs/recorder.png) floats at the bottom of the screen. Click the red drop in the tray to open your [dictation history](docs/window.png), dictionary, and settings.
+While you speak, the [recorder](docs/recorder.png) floats at the bottom of the screen. You can [pick its color](#recorder-color) or match it to your desktop. Click the red drop in the tray to open your [dictation history](docs/window.png), dictionary, and settings.
 
 Speech recognition runs on your computer. Audio is never written to disk, and neither audio nor text leaves the machine. Murmur uses the network only to download a speech model.
 
@@ -110,13 +110,20 @@ To fix a dictation, click its text in History, edit it, and press Enter. Escape 
 - **Language** is the language you speak. **Automatic** detects it from the start of each dictation, which can go wrong on short ones. Parakeet always detects it, knows only 25 European languages, and can slip into English on short clips. Use Whisper for other languages. **Clean up speech** removes "um" only when Language is English, because it is a word in German and Portuguese.
 - **GPU** picks the card with the most free memory on **Automatic**. Murmur uses the CPU while the card is missing or too full.
 - **Show recording bar** hides the recorder when it is off.
-- **Recorder color** is red at first. **Match desktop** gives the recorder the colors of your Omarchy or KDE Plasma theme and follows every change. Other desktops share only dark or light mode, and some of them an accent color. The list leaves **Match desktop** out where the desktop shares nothing.
 
 If you switch windows on Hyprland or X11 after you release the key, Murmur stops typing. Run `murmur copy-last` to copy the whole dictation. On GNOME, copy it from History.
 
 If the model or the microphone fails, Murmur keeps the audio in memory. Click the message, or run `murmur retry`, to transcribe it again. Murmur drops the audio when a dictation succeeds, when you run `murmur clear`, or when it quits.
 
 Run `murmur status` to see the loaded model and device, and `murmur help` for every command.
+
+### Recorder color
+
+The recorder is red at first. Pick another color under **Recorder color** in Settings, or let it match your desktop.
+
+![The recorder in red, blue, green, purple, orange, and gray, and matched to Tokyo Night and Catppuccin Latte on Omarchy and to Breeze Dark on KDE Plasma](docs/recorder-colors.png)
+
+**Match desktop** takes the colors of your Omarchy or KDE Plasma theme and follows every change, even while you speak. Other desktops share only dark or light mode, and some of them an accent color. The list leaves **Match desktop** out where the desktop shares nothing. GNOME on Wayland has no recorder, so the setting is not there.
 
 ## Models
 
