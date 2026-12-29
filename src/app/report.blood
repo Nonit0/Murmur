@@ -1,0 +1,63 @@
+/// What `murmur report` prints, for people who report a bug. None of it comes from a dictation, and it leaves out the names
+/// that people give to their devices and put in their dictionary.
+namespace murmur
+
+/// The same as in `package.blood`.
+pub const VERSION: str = "0.10.0"
+
+/// The rest of the first line that starts with `key`.
+priv fn value_of(path: str, key: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    for line in text.lines() {
+        if !line.starts_with(key) { continue }
+        let value = line.replace(key, "").replace("\"", "")
+        return value.trim().clone()
+    }
+    "not found"
+}
+
+/// The computer and its desktop. They matter most when Murmur does not start.
+pub fn surroundings() -> str needs { std.sys.Env, std.sys.Fs } {
+    """
+    Murmur: $VERSION
+    System: ${value_of("/etc/os-release", "PRETTY_NAME=")}, Linux ${value_of("/proc/sys/kernel/osrelease", "")}
+    Desktop: ${std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? "not found"}, ${std.sys.Env.var_non_empty("XDG_SESSION_TYPE") ?? "not found"}
+    Processor: ${value_of("/proc/cpuinfo", "model name\t:")}
+    NVIDIA driver: ${value_of("/sys/module/nvidia/version", "")}
+
+    """
+}
+
+/// How the app that runs is set up, and what went wrong last. Its version is an older one until someone restarts Murmur
+/// after an update.
+pub fn App.report(a: App) -> str needs { Platform } {
+    let s = a.settings
+    let cards: Vec<str> = []
+    for g in a.gpus { if g.id != "auto" && g.id != "cpu" { cards.push(g.name.clone()) } }
+    let paste = a.paste_key()
+    let binds = if a.portal.is_some() { "given by the desktop" } else if a.binds_keys() { "taken by Murmur" } else { "bound by hand" }
+    let typing = match a.way.type_way([]) {
+        _ if a.way.on_x11() => "through IBus or key by key",
+        .Keys => "key by key",
+        .PasteOnly => "by pasting",
+        .None => "through IBus",
+    }
+    let on: Vec<str> = []
+    for (name, is_on) in [("clean up speech", s.clean_up), ("keep history", s.keep_history), ("preserve clipboard", s.preserve_clipboard), ("show recording bar", s.show_recording_bar)] {
+        if is_on { on.push(name.clone()) }
+    }
+    """
+    Running version: $VERSION
+    Status: ${a.status()}
+    Cards: ${if cards.is_empty() { "none" } else { std.text.join(cards, ", ") }}
+    Model: ${model_by_id(s.model).name} on ${if a.active_device.is_empty() { gpu_name(a.gpus, s.gpu) } else { a.active_device }}
+    Language: ${language_name(s.language)}
+    Microphone: ${if s.mic == "auto" { "the default one" } else { "chosen in Settings" }}${if a.opened > a.began { ", sound after ${(a.opened - a.began).to_i64()} ms" } else { "" }}
+    Keys: ${a.hold_text()}, ${if paste.is_empty() { "no paste key" } else { "$paste to paste" }}, $binds
+    Typing: $typing
+    Turned on: ${std.text.join(on, ", ")}
+    Recorder color: ${s.recorder_color}
+    Dictionary: ${s.words.len()} entries
+
+    """
+}

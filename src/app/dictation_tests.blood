@@ -1293,6 +1293,42 @@ test "a tip shows once the pointer rests on a setting" {
     }
 }
 
+priv fn report_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
+    let .Some(r) = Rig.open(root)? else {
+        assert false
+        return
+    }
+    r.a.settings.words = [Word { hear: "secret sound", write: "Secret name" }]
+    r.a.settings.mic = "bluez_input.secret"
+    r.a.settings.language = "en de"
+    r.a.said = "secret words"
+    r.dictate(0.1)
+    r.fail_run()
+    let report = r.a.command("report")
+    assert !report.lower().contains("secret")
+    assert report.starts_with("Running version: $VERSION\nStatus: Transcription failed\n")
+    for part in ["Model: Parakeet on ", "Language: English, German", "Microphone: chosen in Settings", "Dictionary: 1 entries"] {
+        assert report.contains(part)
+    }
+    r.close()
+}
+
+test "a bug report says how Murmur is set up and nothing personal" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()), CudaOs, ParakeetCudaOs, ClipOs, WayOs } {
+            // The report prints a version of its own, because the program cannot read the package file.
+            assert (std.sys.Fs.read_text("package.blood") ?? "").contains("version: \"$VERSION\"")
+            assert surroundings().starts_with("Murmur: $VERSION\nSystem: ")
+            provide { std.sys.Env.Empty } {
+                let dir = std.r#test.TempDir.new_in("/tmp", "murmur-dictation")?
+                let ran = try report_story(dir.path())
+                dir.close()?
+                ran?
+            }
+        }
+    }
+}
+
 priv fn languages_story(root: str) needs { DictationTest } fails { std.sys.IoError } {
     let .Some(r) = Rig.open(root)? else {
         assert false

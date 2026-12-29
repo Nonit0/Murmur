@@ -124,6 +124,8 @@ If the model or the microphone fails, Murmur keeps the audio in memory. Click th
 
 Run `murmur status` to see the loaded model and device, and `murmur help` for every command.
 
+If something does not work, [open an issue](https://github.com/mattmartinez/Murmur/issues/new/choose) and paste what `murmur report` prints. It describes your computer and your settings. It contains nothing that you said and no word from your dictionary.
+
 ### Recorder color
 
 The recorder is red at first. Pick another color under **Recorder color** in Settings, or let it match your desktop.

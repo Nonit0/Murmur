@@ -753,7 +753,7 @@ pub fn App.set_still(mut a: App, still: bool) {
     a.capsule.still = still
 }
 
-priv fn App.status(a: App) -> str needs { Platform } {
+pub fn App.status(a: App) -> str needs { Platform } {
     if a.gpus.is_empty() { return "Detecting hardware" }
     if a.fetch is .Some(f) {
         return if f.is_hashing() { "Checking" } else { "Downloading ${a.fetch_seen}%" }
@@ -768,7 +768,7 @@ priv fn App.status(a: App) -> str needs { Platform } {
 }
 
 /// Whether Murmur chooses its own keys. Elsewhere the desktop or the user's own config does.
-priv fn App.binds_keys(a: App) -> bool { a.hypr.is_some() || a.way.on_x11() }
+pub fn App.binds_keys(a: App) -> bool { a.hypr.is_some() || a.way.on_x11() }
 
 /// The key that starts a dictation. Empty while no key does, because the desktop has bound none or has to bind it itself.
 priv fn App.hold_key(a: App) -> str {
@@ -777,12 +777,12 @@ priv fn App.hold_key(a: App) -> str {
 }
 
 /// The key that pastes the last dictation, or empty like `hold_key`.
-priv fn App.paste_key(a: App) -> str {
+pub fn App.paste_key(a: App) -> str {
     if a.portal is .Some(p) { return p.paste_key() }
     if a.binds_keys() { shortcut_name(a.settings.paste_shortcut) } else { "" }
 }
 
-priv fn App.hold_text(a: App) -> str {
+pub fn App.hold_text(a: App) -> str {
     let key = a.hold_key()
     if key.is_empty() { "no key set" } else { "hold $key" }
 }
@@ -2688,6 +2688,7 @@ pub fn App.command(mut a: App, line: str) -> str needs { Platform } {
             let device = if a.active_device.is_empty() { "" } else { ", ${a.active_device}" }
             return "${a.status()}, ${model_by_id(a.settings.model).name}$device, ${a.hold_text()}\n"
         },
+        "report" => return a.report(),
         _ => return "unknown command\n",
     }
     "ok\n"

@@ -30,6 +30,7 @@ priv fn usage() -> str {
       murmur copy-last  Copy the latest dictation
       murmur hide       Close the window
       murmur status     Print what it is doing
+      murmur report     Describe this computer and the settings for a bug report, without anything you said
       murmur clear      Delete the history and any audio kept for a retry
       murmur quit       Stop Murmur
 
@@ -423,6 +424,22 @@ priv fn daemon(move paths: Paths, watcher: std.sys.SignalWatcher, control: std.o
     }
 }
 
+/// The answers that need no running app.
+priv fn describe(paths: Paths, args: [str]) -> Option<str> needs { Platform } {
+    if args.len() != 1 { return .None }
+    match args[0] {
+        "help" | "--help" | "-h" => .Some(usage()),
+        "--version" => .Some("murmur $VERSION\n"),
+        "report" => {
+            let running = send_command(paths, "report") ?? "Murmur does not run.\n"
+            // Murmur 0.10.0 and older do not know the command.
+            if running == "unknown command\n" { running = "An older version still runs. Restart Murmur.\n" }
+            .Some("${surroundings()}$running")
+        },
+        _ => .None,
+    }
+}
+
 priv fn run(args: [str]) -> u8 needs { Platform } {
     let paths = Paths.find()
     if args.is_empty() || (args.len() == 1 && args[0] == "open") {
@@ -436,11 +453,15 @@ priv fn run(args: [str]) -> u8 needs { Platform } {
         return background(move paths, false)
     }
     if verb == "render" && args.len() >= 3 { return render_command(args) }
+    if describe(paths, args) is .Some(text) {
+        std.sys.Stdio.write_out(text) ?? ()
+        return 0u8
+    }
     let known: Vec<str> = ["start", "stop", "toggle", "cancel", "retry", "show", "paste-last", "copy-last", "hide", "status", "clear", "quit"]
     let names_language = args.len() == 2 && (verb == "start" || verb == "toggle")
     if (args.len() != 1 && !names_language) || !known.contains(verb) {
         std.sys.Stdio.write_out(usage()) ?? ()
-        return if verb == "help" || verb == "--help" || verb == "-h" { 0u8 } else { 2u8 }
+        return 2u8
     }
     let .Some(reply) = send_command(paths, std.text.join(args.to_vec(), " ")) else {
         if verb == "stop" { return 0u8 }
