@@ -32,6 +32,13 @@ Exec=systemctl --user start murmur.service
 ENTRY
 mkdir "$stage/control"
 echo "$entry" > "$stage/control/conffiles"
+install -m755 /dev/stdin "$stage/control/preinst" <<'PREINST'
+#!/bin/sh
+if ! grep -qw avx2 /proc/cpuinfo; then
+	echo "Murmur cannot run here, because this processor has no AVX2." >&2
+	exit 1
+fi
+PREINST
 cat > "$stage/control/control" <<CONTROL
 Package: murmur-dictation
 Version: $version

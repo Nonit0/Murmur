@@ -2,6 +2,8 @@
 Description=Murmur local dictation
 After=graphical-session.target pipewire.service wayland-session-waitenv.service
 PartOf=graphical-session.target
+# The program would die of an illegal instruction without it.
+ConditionCPUFeature=avx2
 
 [Service]
 Type=exec

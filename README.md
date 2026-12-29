@@ -19,6 +19,7 @@ Speech recognition runs on your computer. Audio is never written to disk, and ne
 ## Requirements
 
 - Linux with PipeWire 1.0 or later
+- A processor with AVX2. Most Intel and AMD processors have it since 2013 and 2015, but many Pentium, Celeron, and Atom ones do not.
 - One of the desktops below, on Wayland or X11
 - An NVIDIA driver and a GPU with compute capability 7.5 or newer for the fastest results. Murmur runs on the CPU without them.
 
