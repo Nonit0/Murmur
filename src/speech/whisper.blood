@@ -37,9 +37,11 @@ priv const LEAST_FRAMES: u64 = 192
 priv const FRAME_STEP: u64 = 32
 priv const LONGEST_LOOP: u64 = 8
 /// How far a name may trail the best guess, for each of its letters and in all.
-pub const NAME_LIMIT_PER_LETTER: f32 = 1.0f32
-pub const LARGEST_NAME_LIMIT: f32 = 8.0f32
-/// How far a token may trail the best guess and still count as what comes next.
+pub const NAME_LIMIT_PER_LETTER: f32 = 1.4f32
+pub const LARGEST_NAME_LIMIT: f32 = 9.0f32
+/// The share of that limit for a name in place of a single token, which is a common word, such as "file" for "Vial".
+priv const COMMON_WORD_SHARE: f32 = 0.6f32
+/// How far something may trail the best guess and still fit almost as well.
 priv const NAME_AGREEMENT: f32 = 2.0f32
 /// How many tokens more than a name the words that sound like it may take.
 priv const NAME_DETOUR: u64 = 4
@@ -97,8 +99,8 @@ pub fn repeated_tail(tokens: [u64]) -> u64 {
     0
 }
 
-/// One decoded window: its tokens, and how far the audio is settled.
-priv struct HeardWindow { tokens: Vec<u64>, confidence: f32, no_speech: f32, looped: bool }
+/// One decoded window: its tokens, and what the model would write without the dictionary.
+priv struct HeardWindow { tokens: Vec<u64>, own: Vec<u64>, confidence: f32, no_speech: f32, looped: bool }
 
 /// A loaded model with everything a transcription needs.
 pub linear struct Whisper {
@@ -274,28 +276,34 @@ priv fn Whisper.decode_window(mut w: Whisper, history: [u64], names: [SpelledNam
     let need_confidence = no_speech > SILENCE_PROBABILITY
     w.logits(opening.len() - 1, mut logits)?
     let tokens: Vec<u64> = []
+    // The model never reads a name that it did not write. It would bend the next words to it, such as "Ollama" to
+    // "O-Llama" after "llama-server".
+    let own: Vec<u64> = []
     let total = 0.0f32
     let looped = false
-    let past = opening.len()
-    let limit = std.num.min(w.file.hparams.n_text_ctx / 2 - 4, w.file.hparams.n_text_ctx - past)
+    let limit = std.num.min(w.file.hparams.n_text_ctx / 2 - 4, w.file.hparams.n_text_ctx - opening.len())
     let spaced = w.file.vocab.is_spaced(language)
     let begun = !history.is_empty()
     let listens = !names.is_empty() && !need_confidence
     loop {
-        w.rule_out(tokens, timed, mut logits)
+        w.rule_out(own, timed, mut logits)
         let (id, chance) = pick(logits, need_confidence)
+        let past = opening.len() + own.len()
         // A text that starts with a small letter often gets no capitals and no marks at all.
         let next: Vec<u64> = if begun { [id] } else { w.file.vocab.raise(id) }
         // Trying a name needs room for the name, and for the other words in its place.
-        if listens && tokens.len() + LONGEST_NAME * 2 < limit && w.take_name(names, tokens, past, next, spaced, abort, mut logits)? is .Some(i) {
-            for id in names[i].tokens { tokens.push(id) }
-            past += names[i].tokens.len()
+        if listens && own.len() + LONGEST_NAME * 2 < limit && w.take_name(names, tokens, past, next, spaced, abort, mut logits)? is .Some((i, words)) {
+            for t in names[i].tokens { tokens.push(t) }
+            for t in words { own.push(t) }
             begun = true
             continue
         }
         total += chance
         if id == w.file.vocab.end_of_text() { break }
-        for t in next { tokens.push(t) }
+        for t in next {
+            tokens.push(t)
+            own.push(t)
+        }
         begun = begun || w.file.vocab.is_text(id)
         let extra = repeated_tail(tokens)
         if extra > 0 {
@@ -303,20 +311,20 @@ priv fn Whisper.decode_window(mut w: Whisper, history: [u64], names: [SpelledNam
             looped = true
             break
         }
-        if tokens.len() >= limit { break }
+        if own.len() >= limit { break }
         if abort.is_set() { fail SpeechError.Cancelled }
         w.feed(next, past)?
-        past += next.len()
         w.logits(next.len() - 1, mut logits)?
     }
     let confidence = total / (tokens.len() + 1).to_f32()
-    HeardWindow { tokens: move tokens, confidence, no_speech, looped }
+    HeardWindow { tokens: move tokens, own: move own, confidence, no_speech, looped }
 }
 
 /// Finds the dictionary name that comes next, even when the model would write `guess`, which sounds like it. `logits` rates
-/// what comes next. Afterwards it rates what follows the name, or is as before when there is none.
-priv fn Whisper.take_name(mut w: Whisper, names: [SpelledName], tokens: [u64], past: u64, guess: [u64], spaced: bool, abort: AbortFlag, mut logits: [f32]) -> Option<u64> needs { SpeechHost } fails { SpeechError } {
-    if !w.file.vocab.is_text(guess[0]) { return .None }
+/// what comes next. Returns the name and the model's own words for it. Afterwards `logits` rates what follows those words,
+/// or is as before when there is no name.
+priv fn Whisper.take_name(mut w: Whisper, names: [SpelledName], tokens: [u64], past: u64, guess: [u64], spaced: bool, abort: AbortFlag, mut logits: [f32]) -> Option<(u64, Vec<u64>)> needs { SpeechHost } fails { SpeechError } {
+    if !takes_name(w.file.vocab.piece(guess[0]), spaced) { return .None }
     let near = near_names(names, tokens, logits, highest(logits))
     if near.is_empty() { return .None }
     let kept = logits.to_vec()
@@ -335,17 +343,19 @@ priv fn Whisper.take_name(mut w: Whisper, names: [SpelledName], tokens: [u64], p
             best = .Some(n)
         }
     }
-    if best is .Some(n) && least > 0.0f32 {
-        fed = names.len()
-        if !w.belongs_here(names[n.at], n.gap, after, guess, past, mut logits)? { best = .None }
+    let words: Vec<u64> = []
+    if best is .Some(n) {
+        let name = names[n.at]
+        words = if least == 0.0f32 { name.tokens.clone() } else { w.own_words(name, n.gap, after, guess, past, spaced, mut logits)? }
+        if words.is_empty() || (words.len() == 1 && least > name.limit * COMMON_WORD_SHARE) { best = .None }
     }
     let .Some(n) = best else {
         for i in 0..logits.len() { logits[i] = kept[i] }
         return .None
     }
-    if fed != n.at { w.feed(names[n.at].tokens, past)? }
-    w.logits(names[n.at].tokens.len() - 1, mut logits)?
-    .Some(n.at)
+    if least > 0.0f32 || fed != n.at { w.feed(words, past)? }
+    w.logits(words.len() - 1, mut logits)?
+    .Some((n.at, move words))
 }
 
 /// How far the name that was just fed trails the best guess over all its tokens, and the token after it. Nothing when that
@@ -363,41 +373,56 @@ priv fn Whisper.gap_along(mut w: Whisper, name: SpelledName, first: f32, spaced:
     if goes_on(w.file.vocab.piece(next), spaced) { .None } else { .Some((gap, next)) }
 }
 
-/// Whether the text goes on after `name` as it does after the words that the model would write instead, beginning with
-/// `guess`. The model also hears names in later sentences, and one from there would drop everything up to it. `after` is
-/// the token that follows the name, and `gap` tells how far the first one of the name trails the best guess.
-priv fn Whisper.belongs_here(mut w: Whisper, name: SpelledName, gap: f32, after: u64, guess: [u64], past: u64, mut logits: [f32]) -> bool needs { SpeechHost } fails { SpeechError } {
+/// The words that the model would write instead of `name`, beginning with `guess`, up to where both texts go on alike.
+/// Empty when they do not. The model also hears names in later sentences, and one from there would drop everything up to
+/// it. `after` is the token that follows the name, and `gap` tells how far the first one of the name trails the best guess.
+priv fn Whisper.own_words(mut w: Whisper, name: SpelledName, gap: f32, after: u64, guess: [u64], past: u64, spaced: bool, mut logits: [f32]) -> Vec<u64> needs { SpeechHost } fails { SpeechError } {
     // Almost anything can end in a comma or a period, so the token after that has to fit too.
-    let marks = after != w.file.vocab.end_of_text() && !has_letters(w.file.vocab.piece(after))
+    let marks = after != w.file.vocab.end_of_text() && w.is_mark(after)
     let then = after
     if marks {
         w.feed(name.tokens, past)?
         w.feed([after], past + name.tokens.len())?
         then = w.next_after(1, mut logits)?
     }
-    let at = past
-    let own = guess.to_vec()
+    let words = guess.to_vec()
+    let read: u64 = 0
+    let alike = false
     for _ in 0..name.tokens.len() + NAME_DETOUR {
-        w.feed(own, at)?
-        at += own.len()
-        let next = w.next_after(own.len(), mut logits)?
-        if highest(logits) - logits[name.tokens[0]] < gap { return false }
-        if w.may_follow(after, next, logits) {
-            if !marks { return true }
-            w.feed([after], at)?
-            let second = w.next_after(1, mut logits)?
-            if w.may_follow(then, second, logits) { return true }
+        w.feed(words[read..], past + read)?
+        let next = w.next_after(words.len() - read, mut logits)?
+        read = words.len()
+        if !goes_on(w.file.vocab.piece(next), spaced) {
+            // A name that fits almost as well after the next word waits for it. Writing it now would drop that word.
+            if !alike && highest(logits) - logits[name.tokens[0]] < gap + NAME_AGREEMENT { return [] }
+            let fits = w.may_follow(after, next, logits)
+            if fits && marks {
+                w.feed([after], past + read)?
+                let second = w.next_after(1, mut logits)?
+                fits = w.may_follow(then, second, logits)
+            }
+            if fits && (w.same_word(then, next) || (marks && w.is_mark(next))) { return words }
+            alike = alike || fits
         }
-        if next == w.file.vocab.end_of_text() { return false }
-        own = [next]
+        if next == w.file.vocab.end_of_text() { break }
+        words.push(next)
     }
-    false
+    // Without a clear end of its own words, the model goes on from the name.
+    if alike { name.tokens.clone() } else { [] }
 }
 
-/// Whether `token` could stand in for `best`, the best one: it is almost as likely, or the same word with other capitals.
+/// Whether a token holds no letters.
+priv fn Whisper.is_mark(w: Whisper, token: u64) -> bool { !has_letters(w.file.vocab.piece(token)) }
+
+/// Whether two tokens write the same word, whatever the capitals.
+priv fn Whisper.same_word(w: Whisper, a: u64, b: u64) -> bool {
+    let word = std.text.lower(w.file.vocab.decode([a])).trim().clone()
+    a == b || (!word.is_empty() && word == std.text.lower(w.file.vocab.decode([b])).trim())
+}
+
+/// Whether `token` could stand in for `best`, the best one: it is almost as likely, or the same word.
 priv fn Whisper.may_follow(w: Whisper, token: u64, best: u64, logits: [f32]) -> bool {
-    let word = std.text.lower(w.file.vocab.decode([token])).trim().clone()
-    highest(logits) - logits[token] <= NAME_AGREEMENT || (!word.is_empty() && word == std.text.lower(w.file.vocab.decode([best])).trim())
+    highest(logits) - logits[token] <= NAME_AGREEMENT || w.same_word(token, best)
 }
 
 /// The best token after the `count` that were just fed.
@@ -423,6 +448,13 @@ pub fn settled(first_stamp: u64, tokens: [u64]) -> (u64, u64) {
     (count, WINDOW_FRAMES)
 }
 
+/// Adds the settled words of a window to `text`. Returns how many frames they cover.
+priv fn Whisper.keep_settled(w: Whisper, tokens: [u64], timed: bool, mut text: Vec<u64>) -> u64 {
+    let (count, frames) = if timed { settled(w.file.vocab.first_timestamp(), tokens) } else { (tokens.len(), WINDOW_FRAMES) }
+    for id in tokens[..count] { if w.file.vocab.is_text(id) { text.push(id) } }
+    frames
+}
+
 /// Transcribes 16 kHz mono audio. `names` are spellings to prefer over words that sound the same. `spoken` is a language
 /// setting. Whisper picks the language from the start of the audio when it names several or none.
 pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], names: [str], spoken: str, abort: AbortFlag) -> str needs { SpeechHost } fails { SpeechError } {
@@ -445,15 +477,8 @@ pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], names: [str], spoken: str,
             seek += WINDOW_FRAMES
             continue
         }
-        let (count, frames) = if timed { settled(w.file.vocab.first_timestamp(), window.tokens) } else { (window.tokens.len(), WINDOW_FRAMES) }
-        if window.looped { history.clear() }
-        for id in window.tokens[..count] {
-            if w.file.vocab.is_text(id) {
-                text.push(id)
-                if !window.looped { history.push(id) }
-            }
-        }
-        seek += frames
+        seek += w.keep_settled(window.tokens, timed, mut text)
+        if window.looped { history.clear() } else { let _ = w.keep_settled(window.own, timed, mut history) }
     }
     w.file.vocab.decode(text)
 }

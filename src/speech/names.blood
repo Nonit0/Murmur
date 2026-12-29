@@ -71,6 +71,17 @@ pub fn goes_on(piece: [u8], spaced: bool) -> bool {
     std.text.is_ascii_alnum(b) || (spaced && b >= 128u8 && b != 0xe2u8)
 }
 
+/// Whether a name can stand where a model would write `piece`: where a word begins, or in place of a comma, which Whisper
+/// sometimes puts before a word that it does not know. A word begins with a space, or with any letter when the text is not
+/// `spaced`. Parakeet has its own sign for a space. Before a rare letter, the space stands alone.
+pub fn takes_name(piece: [u8], spaced: bool) -> bool {
+    if !spaced && has_letters(piece) { return true }
+    let space: u64 = if piece.starts_with(std.bytes.of_str(" ")) { 1 }
+        else if piece.starts_with(std.bytes.of_str("\u{2581}")) { 3 }
+        else { return piece == std.bytes.of_str(",") }
+    space == piece.len() || goes_on(piece[space..], true)
+}
+
 /// Joins the parts of a word into the pieces that a model knows, starting with the pair that has the lowest number. The
 /// model learned its words the same way. `cuts` holds the ends of the parts. A part that the model does not know gives
 /// nothing.

@@ -486,7 +486,10 @@ priv fn pk_tiny_story(dir: str) needs { ParakeetHost, std.sys.Fs, std.test.Asser
             // A name leaves the decoder where the same words leave it one by one.
             assert pk_hear_tiny(mut m, "a a", false) == .Ok(plain.clone())
             // The weights are made up, so every name comes close. It still never follows itself.
-            assert pk_hear_tiny(mut m, "ab", false).unwrap_or("").starts_with("ab a ab a")
+            let named = pk_hear_tiny(mut m, "ab", false).unwrap_or("")
+            assert named.starts_with("ab a ab a")
+            // A name changes no other word.
+            assert named.replace("ab", "a") == plain
             // The model has no x.
             assert pk_hear_tiny(mut m, "ax", false) == .Ok(plain.clone())
             assert pk_hear_tiny(mut m, "ab", true) == .Err("cancelled")

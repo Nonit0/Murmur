@@ -6,8 +6,10 @@ pub bundle ParakeetHost = { ParakeetCudaOs, CudaOs, std.Unsafe, std.tasks.Tasks 
 /// Shorter clips give the spectrum too few frames to normalize.
 priv const PK_SHORTEST_CLIP: u64 = PK_HOP * 10
 /// How far a name may trail the best guess, for each of its letters and in all.
-priv const PK_NAME_LIMIT_PER_LETTER: f32 = 1.2f32
+priv const PK_NAME_LIMIT_PER_LETTER: f32 = 1.4f32
 priv const PK_LARGEST_NAME_LIMIT: f32 = 10.0f32
+/// How far apart a name and the words that sound like it may end, in encoder frames of 80 ms.
+priv const PK_NAME_SLACK: u64 = 4
 
 pub linear struct ParakeetModel {
     map: std.ReadMap
@@ -31,6 +33,10 @@ priv struct ParakeetGuess { token: u64, duration: u64 }
 /// Where the decoder stands: its place in the sound, and the memory that holds the text so far.
 @derive(Copy)
 priv struct ParakeetPlace { at: ParakeetCursor, memory: u64 }
+
+/// A name that was tried: how far it trails the best guesses, the place of the next token, and that token.
+@derive(Copy)
+priv struct ParakeetTry { gap: f32, after: ParakeetPlace, next: Option<u64> }
 
 /// Opens a model file. `gpu_pci` is a PCI address such as `0000:04:00.0`, `auto` for the card
 /// with the most free memory, or `cpu`. A card that does not work out leaves the model on the
@@ -203,39 +209,29 @@ priv fn ParakeetModel.read_scores(mut m: ParakeetModel) needs { ParakeetHost } f
 }
 
 /// Finds the dictionary name that comes next, even when the model would write something that sounds like it. `next` has just
-/// returned `guess` at `p`. Returns the name and the place after it.
+/// returned `guess` at `p`. Returns the name and the place to go on from.
 priv fn ParakeetModel.take_name(mut m: ParakeetModel, names: [SpelledName], tokens: [u64], p: ParakeetPlace, guess: ParakeetGuess, count: u64, abort: AbortFlag) -> Option<(u64, ParakeetPlace)> needs { ParakeetHost } fails { ParakeetError } {
-    if names.is_empty() { return .None }
+    // Parakeet sometimes leaves out a space, as in "Runcube control" for "Run kubectl".
+    if names.is_empty() || !takes_name(m.file.pieces[guess.token], false) { return .None }
     m.read_scores()?
     let near = near_names(names, tokens, m.scores, m.scores[guess.token])
-    let best: Option<(NearName, ParakeetPlace)> = .None
+    let best: Option<(NearName, ParakeetTry)> = .None
     let least = PK_LARGEST_NAME_LIMIT
-    let last: u64 = 0
     for n in near {
         if n.gap > least { break }
-        last = n.at
-        if m.follow(names[n.at], p, guess, n.gap, count, abort)? is .Some((gap, after)) && gap <= least {
-            least = gap
-            best = .Some((n, after))
+        if m.follow(names[n.at], p, guess, n.gap, count, abort)? is .Some(tried) && tried.gap <= least {
+            least = tried.gap
+            best = .Some((n, tried))
         }
     }
-    let .Some((n, after)) = best else { return .None }
-    // The memory after a name lasts until the next one is tried.
-    if last != n.at && m.follow(names[n.at], p, guess, n.gap, count, abort)?.is_none() { return .None }
-    if n.gap > 0.0f32 {
-        // A name that fits better after the next word waits for it. Writing it now would drop a "the".
-        let later = m.write(p, guess, after.memory)?
-        if m.next(mut later, count, abort)? is .Some(then) {
-            m.read_scores()?
-            if m.gap(then, names[n.at].tokens[0]) < n.gap { return .None }
-        }
-    }
-    .Some((n.at, after))
+    let .Some((n, tried)) = best else { return .None }
+    let .Some(place) = m.place_after(names[n.at], n.gap, tried, p, guess, count, abort)? else { return .None }
+    .Some((n.at, place))
 }
 
-/// Writes a name at `p`, where its first piece trails `guess` by `first`. Returns how far the whole name trails the best
-/// guesses, and the place after it. Nothing when that is too far, or when the word goes on after the name.
-priv fn ParakeetModel.follow(mut m: ParakeetModel, name: SpelledName, p: ParakeetPlace, guess: ParakeetGuess, first: f32, count: u64, abort: AbortFlag) -> Option<(f32, ParakeetPlace)> needs { ParakeetHost } fails { ParakeetError } {
+/// Writes a name at `p`, where its first piece trails `guess` by `first`. Nothing when it trails the best guesses too far, or
+/// when the word goes on after the name. The memory after a name lasts until the next one is tried.
+priv fn ParakeetModel.follow(mut m: ParakeetModel, name: SpelledName, p: ParakeetPlace, guess: ParakeetGuess, first: f32, count: u64, abort: AbortFlag) -> Option<ParakeetTry> needs { ParakeetHost } fails { ParakeetError } {
     let gap = first
     let at = m.write(p, ParakeetGuess { token: name.tokens[0], ..guess }, p.memory)?
     for id in name.tokens[1..] {
@@ -245,9 +241,32 @@ priv fn ParakeetModel.follow(mut m: ParakeetModel, name: SpelledName, p: Parakee
         if gap > name.limit { return .None }
         at = m.write(at, ParakeetGuess { token: id, ..best }, p.memory)?
     }
-    let ahead = at
-    if m.next(mut ahead, count, abort)? is .Some(then) && goes_on(m.file.pieces[then.token], true) { return .None }
-    .Some((gap, at))
+    let next = m.next(mut at, count, abort)?
+    if next is .Some(then) && goes_on(m.file.pieces[then.token], true) { return .None }
+    .Some(ParakeetTry { gap, after: at, next: next.map({ move then => then.token }) })
+}
+
+/// The place to go on from after `name`, which was tried at `p`. A name that the model did not write would bend the next words
+/// to it. So the model goes on from its own words, which begin with `guess` and end where both texts go on alike. Nothing when
+/// the name has to wait.
+priv fn ParakeetModel.place_after(mut m: ParakeetModel, name: SpelledName, first: f32, tried: ParakeetTry, p: ParakeetPlace, guess: ParakeetGuess, count: u64, abort: AbortFlag) -> Option<ParakeetPlace> needs { ParakeetHost } fails { ParakeetError } {
+    let end = tried.after.at.frame
+    let at = m.write(p, guess, p.memory)?
+    // Without a gap, the name is what the model writes by itself.
+    while tried.gap > 0.0f32 {
+        let next = m.next(mut at, count, abort)?
+        if at.at.frame > end + PK_NAME_SLACK { break }
+        if next is .Some(then) && !goes_on(m.file.pieces[then.token], true) {
+            // A name that fits better after the next word waits for it. Writing it now would drop a "the".
+            m.read_scores()?
+            if m.gap(then, name.tokens[0]) < first { return .None }
+        }
+        if at.at.frame + PK_NAME_SLACK >= end && next.map({ move then => then.token }) == tried.next { return .Some(at) }
+        let .Some(then) = next else { break }
+        at = m.write(at, then, p.memory)?
+    }
+    // The words have no clear end, or they are the name.
+    m.follow(name, p, guess, first, count, abort)?.map({ move again => again.after })
 }
 
 pub fn ParakeetModel.close(move m: ParakeetModel) needs { ParakeetHost } {
