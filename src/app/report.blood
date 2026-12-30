@@ -3,7 +3,7 @@
 namespace murmur
 
 /// The same as in `package.blood`.
-pub const VERSION: str = "0.12.1"
+pub const VERSION: str = "0.12.2"
 
 /// The rest of the first line that starts with `key`.
 priv fn value_of(path: str, key: str) -> str needs { std.sys.Fs } {

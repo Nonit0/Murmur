@@ -576,7 +576,7 @@ test "a model downloads over HTTP, resumes partial files, handles edge cases, an
 
 test "cancelling a stalled HTTP download aborts immediately instead of waiting for timeouts" {
     let cfg = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(cfg) } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, tls.Disabled, http.Client.Reactor(cfg) } {
         provide { std.sys.MemFs } {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }, std.sys.ListenOptions {})?
             let port = (try std.sys.Net.local_port(listener)).ok() ?? 0u16
