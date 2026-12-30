@@ -1,5 +1,5 @@
-/// Names from the dictionary on their way into a transcript. An engine that has never seen a name writes words that sound
-/// like it, so both engines give the names a head start.
+/// Names on their way into a transcript. An engine that has never seen a name writes words that sound like it, so both
+/// engines give the names a head start.
 namespace murmur
 
 /// In tokens. A longer one is a text of its own, not a name.
@@ -7,20 +7,30 @@ pub const LONGEST_NAME: u64 = 24
 /// How many names to try in one place. Each try takes a few milliseconds on a graphics card, and among a thousand names
 /// more than a hundred can come close at once.
 priv const MOST_TRIES: u64 = 16
+/// Nobody asked for the tech names, so they may trail by less than the names in the dictionary. One whose first token is far
+/// behind is rarely right, and trying it would take most of the time.
+priv const TECH_NAME_START: f32 = 6.0f32
+priv const TECH_NAME_LIMIT: f32 = 8.0f32
 
-/// A name in the tokens of a model, and how far it may trail the best guess, added up over the tokens.
-pub struct SpelledName { pub tokens: Vec<u64>, pub limit: f32 }
+/// A name in the tokens of a model. It may trail the best guess by `start` at its first token, and by `limit` in all.
+pub struct SpelledName { pub tokens: Vec<u64>, pub start: f32, pub limit: f32 }
 
 /// The names that `spell` finds tokens for, without the long ones. Every letter adds `per_letter` to the limit of a name,
 /// up to `most`, because short names sound like other words.
-pub fn spell_all(names: [str], per_letter: f32, most: f32, spell: str -> Vec<u64> from { spell }) -> Vec<SpelledName> {
+pub fn spell_all(names: [str], tech: [str], per_letter: f32, most: f32, spell: str -> Vec<u64> from { spell }) -> Vec<SpelledName> {
     let out: Vec<SpelledName> = []
+    push_spelled(mut out, names, per_letter, most, most, spell)
+    push_spelled(mut out, tech, per_letter, TECH_NAME_START, TECH_NAME_LIMIT, spell)
+    out
+}
+
+priv fn push_spelled(mut out: Vec<SpelledName>, names: [str], per_letter: f32, start: f32, most: f32, spell: str -> Vec<u64> from { spell }) {
     for name in names {
         let tokens = spell(name)
         if tokens.is_empty() || tokens.len() > LONGEST_NAME { continue }
-        out.push(SpelledName { tokens: move tokens, limit: std.f32.min(per_letter * letters_in(name).to_f32(), most) })
+        let limit = std.f32.min(per_letter * letters_in(name).to_f32(), most)
+        out.push(SpelledName { tokens: move tokens, start: std.f32.min(limit, start), limit })
     }
-    out
 }
 
 /// Counts the letters and digits. A Chinese, Japanese, or Korean character holds about as much sound as two letters.
@@ -36,13 +46,13 @@ priv fn letters_in(name: str) -> u64 {
 @derive(Copy)
 pub struct NearName { pub at: u64, pub gap: f32 }
 
-/// The names whose first token is within their limit, the closest first. `best` is the highest score. A name that was just
+/// The names whose first token is close enough, the closest first. `best` is the highest score. A name that was just
 /// written would only be an echo.
 pub fn near_names(names: [SpelledName], tokens: [u64], scores: [f32], best: f32) -> Vec<NearName> {
     let out: Vec<NearName> = []
     for at in 0..names.len() {
         let gap = best - scores[names[at].tokens[0]]
-        if gap <= names[at].limit && !ends_with(tokens, names[at].tokens) { out.push(NearName { at, gap }) }
+        if gap <= names[at].start && !ends_with(tokens, names[at].tokens) { out.push(NearName { at, gap }) }
     }
     out.sort_by { a, b => if a.gap < b.gap { .Less } else if a.gap > b.gap { .Greater } else { .Equal } }
     out.truncate(MOST_TRIES)

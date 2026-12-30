@@ -455,9 +455,9 @@ priv fn Whisper.keep_settled(w: Whisper, tokens: [u64], timed: bool, mut text: V
     frames
 }
 
-/// Transcribes 16 kHz mono audio. `names` are spellings to prefer over words that sound the same. `spoken` is a language
-/// setting. Whisper picks the language from the start of the audio when it names several or none.
-pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], names: [str], spoken: str, abort: AbortFlag) -> str needs { SpeechHost } fails { SpeechError } {
+/// Transcribes 16 kHz mono audio. `names` and `tech` are spellings to prefer over words that sound the same. `spoken` is a
+/// language setting. Whisper picks the language from the start of the audio when it names several or none.
+pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], names: [str], tech: [str], spoken: str, abort: AbortFlag) -> str needs { SpeechHost } fails { SpeechError } {
     let total = pcm.len() / MEL_HOP
     let timed = pcm.len() >= UNTIMED_SAMPLES
     let mel = log_mel(pcm, w.file.filters)
@@ -472,7 +472,7 @@ pub fn Whisper.transcribe(mut w: Whisper, pcm: [f32], names: [str], spoken: str,
         w.encode(mel.window(seek), total - seek, abort)?
         let spoken_in: u64 = if language is .Some(id) { id } else { w.detect_language(languages, mut logits)? }
         language = .Some(spoken_in)
-        let window = w.decode_window(history, w.file.vocab.spell_names(names, spoken_in), spoken_in, timed, abort, mut logits)?
+        let window = w.decode_window(history, w.file.vocab.spell_names(names, tech, spoken_in), spoken_in, timed, abort, mut logits)?
         if window.no_speech > SILENCE_PROBABILITY && window.confidence < SILENCE_CONFIDENCE {
             seek += WINDOW_FRAMES
             continue

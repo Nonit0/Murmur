@@ -87,6 +87,12 @@ test "a name on its own is found however the engine split it" {
     assert named("Zoë Straße", "zoë straße") == "Zoë Straße"
 }
 
+test "a letter before an apostrophe can belong to the next word" {
+    for text in ["Voici le journal d'aujourd'hui.", "Le journal d’à côté.", "Un journal d'une page."] { assert named("journald", text) == text }
+    assert replace_words("Le journal d'hier", [Word { hear: "journal d", write: "journald" }]) == "Le journal d'hier"
+    assert named("journald", "Journal D's log, journal d’s, and 'journal d'.") == "journald's log, journald’s, and 'journald'."
+}
+
 test "a name that leaves vowels out is found in the full words" {
     assert named("Hyprland", "Hyperland, hyper land, and Hyper-Land.") == "Hyprland, Hyprland, and Hyprland."
     assert named("PKGBUILD", "The package build and the packagebuild.") == "The PKGBUILD and the PKGBUILD."
@@ -126,6 +132,49 @@ test "a pair that only changes capitals always applies, and finds split names to
 test "the engine listens for every spelling once" {
     let words: Vec<Word> = [Word { hear: "hyper land", write: "Hyprland" }, Word { hear: "", write: "Hyprland" }, Word { hear: "", write: " two\nlines " }, Word { hear: "x", write: "" }]
     assert spellings(words) == ["Hyprland", "two lines"]
+}
+
+/// The names that Murmur still writes by itself with `words` in the dictionary.
+priv fn left_with(words: Vec<Word>) -> Vec<str> {
+    spellings(unmentioned([Word { hear: "", write: "GitHub" }, Word { hear: "engine x", write: "nginx" }, Word { hear: "", write: "Argo CD" }], words))
+}
+
+test "a tech name that the dictionary mentions is left to the dictionary" {
+    assert left_with([Word { hear: "", write: "Vial" }]) == ["GitHub", "nginx", "Argo CD"]
+    assert left_with([Word { hear: "", write: "Github" }]) == ["nginx", "Argo CD"]
+    assert left_with([Word { hear: "argocd", write: "Argo" }]) == ["GitHub", "nginx"]
+    // Someone who wants to write "Engine X" gets it.
+    assert left_with([Word { hear: "nginx", write: "Engine X" }]) == ["GitHub", "Argo CD"]
+}
+
+test "a tech name that someone corrected stays away" {
+    let words = learn_words("The Codex are missing.", "The codecs are missing.", [])
+    let known = unmentioned(tech_names(), words)
+    assert spellings(tech_names()).contains("Codex") && !spellings(known).contains("Codex")
+    assert finish_text("The Codex are missing.", false, "en", words, known) == "The codecs are missing."
+}
+
+test "ordinary words never turn into a tech name" {
+    let words: Vec<Word> = [Word { hear: "", write: "OnlyOffice" }, Word { hear: "", write: "Vitest" }, Word { hear: "", write: "PKGBUILD" }, Word { hear: "engine x", write: "nginx" }]
+    for text in ["The only office with a window.", "La ville où il vit est belle.", "The package build failed."] {
+        assert finish_text(text, false, "en", [], words) == text
+        // Someone who asks for the name gets it.
+        assert finish_text(text, false, "en", words) != text
+    }
+    assert finish_text("Only Office, Onlyoffice, only-office, and Engine X", false, "en", [], words) == "OnlyOffice, OnlyOffice, only-office, and nginx"
+}
+
+test "the tech names are in order, and each is there once" {
+    let words = tech_names()
+    let names: Vec<str> = [std.text.lower(w.write) for w in words if w.hear.is_empty()]
+    assert names.len() > 100
+    for i in 1..names.len() { assert names[i - 1] < names[i] }
+    let heard: Vec<str> = []
+    for w in words {
+        assert w.hear.is_empty() || !heard.contains(w.hear)
+        heard.push(w.hear.clone())
+    }
+    assert finish_text("cube cuddle and cube control", false, "en", [], words) == "kubectl and kubectl"
 }
 
 test "finished text is one line" {
@@ -207,7 +256,7 @@ test "every language in Settings is one that Whisper knows" {
 }
 
 test "settings survive a round trip and an older file" {
-    let s = Settings { model: "parakeet", gpu: "0000:04:00.0", mic: "alsa_input.usb-mic", preserve_clipboard: false, show_recording_bar: false, recorder_color: MATCH_DESKTOP, words: [Word { hear: "a \"b\"", write: "c" }] }
+    let s = Settings { model: "parakeet", gpu: "0000:04:00.0", mic: "alsa_input.usb-mic", preserve_clipboard: false, spell_tech_names: false, show_recording_bar: false, recorder_color: MATCH_DESKTOP, words: [Word { hear: "a \"b\"", write: "c" }] }
     let back = std.json.decode<Settings>(std.json.encode(s))?
     assert back == s
     let old = std.json.decode<Settings>("{\"shortcut\":\"F9\"}")?
@@ -218,6 +267,7 @@ test "settings survive a round trip and an older file" {
     assert old.mic == "auto"
     assert old.language == "en"
     assert old.show_recording_bar
+    assert old.spell_tech_names
     assert old.preserve_clipboard
     assert old.recorder_color == "red"
 }

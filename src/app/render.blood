@@ -15,8 +15,8 @@ priv fn sample_history() -> Vec<Entry> {
 
 priv fn sample_settings() -> Settings {
     Settings { words: [
-        Word { hear: "cube control", write: "kubectl" },
-        Word { hear: "", write: "Hyprland" },
+        Word { hear: "sea pearl", write: "Seapearl" },
+        Word { hear: "", write: "Siobhan" },
         Word { hear: "", write: "Bloodline" },
         Word { hear: "whisper flow", write: "Wispr Flow" },
     ] }

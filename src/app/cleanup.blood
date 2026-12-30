@@ -101,6 +101,15 @@ priv fn in_word(s: str, at: u64) -> bool {
     kind != 0 && kind == word_kind(std.text.decode_char(s, at).c)
 }
 
+/// Whether the letter before `at` belongs to the word after it, as in "le journal d'aujourd'hui". An English "'s" does not.
+priv fn is_elided(s: str, at: u64) -> bool {
+    if at < 2 || !(s.byte(at - 2) is ' ' | '-') { return false }
+    let mark: u64 = if s[at..].starts_with("'") { 1 } else if s[at..].starts_with("’") { 3 } else { return false }
+    let next = at + mark
+    if next >= s.len() || !std.text.is_alphanumeric(std.text.decode_char(s, next).c) { return false }
+    s.byte(next) != 's' || in_word(s, next + 1)
+}
+
 /// Where a match for `hear`, a folded phrase, ends when it starts at `at`. Engines join and split words freely, so a space in
 /// `hear` also matches a hyphen or nothing: "hyper land" finds "Hyperland".
 priv fn match_end(s: str, at: u64, hear: str) -> Option<u64> {
@@ -118,11 +127,10 @@ priv fn match_end(s: str, at: u64, hear: str) -> Option<u64> {
     .Some(i)
 }
 
-/// Where `name` ends when it starts at `at`, even when the engine split it: "Journal D" is journald. Only a long name or one
-/// with capitals inside splits that freely, so "vi al" is not Vial and "I phone him" is not iPhone.
-priv fn name_end(s: str, at: u64, name: str) -> Option<u64> {
-    let letters = std.text.char_count(name.replace(" ", "").replace("-", ""))
-    let long = letters >= LONG_NAME
+/// Where `name` ends when it starts at `at`, even when the engine split it: "Git Hub" is GitHub. A long name splits anywhere
+/// if it is `loose`, so "Journal D" is journald, but "vi al" is not Vial and "I phone him" is not iPhone.
+priv fn name_end(s: str, at: u64, name: str, loose: bool) -> Option<u64> {
+    let long = loose && std.text.char_count(name.replace(" ", "").replace("-", "")) >= LONG_NAME
     let odd = has_shape(name)
     let i = at
     let count: u64 = 0
@@ -218,9 +226,9 @@ priv fn folded(s: str) -> str {
 
 /// What to look for in a text: a folded phrase, or a name in all the ways an engine may write it. `full` holds the letters of
 /// a name with many consonants.
-priv struct Sought { hear: str, name: str, is_name: bool, full: Vec<std.text.Char> }
+priv struct Sought { hear: str, name: str, is_name: bool, loose: bool, full: Vec<std.text.Char> }
 
-priv fn Word.sought(w: Word) -> Sought {
+priv fn Word.sought(w: Word, loose: bool) -> Sought {
     let hear = folded(one_line(w.hear))
     let name = one_line(w.write)
     let is_name = hear.is_empty() || hear == folded(name)
@@ -235,15 +243,18 @@ priv fn Word.sought(w: Word) -> Sought {
         hear: if is_name { folded(name) } else { move hear },
         name: move name,
         is_name,
-        full: if is_name && consonants >= 5 { move letters } else { [] },
+        loose,
+        full: if is_name && loose && consonants >= 5 { move letters } else { [] },
     }
 }
 
 /// Where a match ends when it starts at `at`. A word is never a part of another one.
 priv fn Sought.end_at(w: Sought, text: str, at: u64) -> Option<u64> {
     if in_word(text, at) { return .None }
-    let end = if w.is_name { name_end(text, at, w.name) } else { match_end(text, at, w.hear) }
-    if end is .Some(e) && !in_word(text, e) { return end }
+    let end = if w.is_name { name_end(text, at, w.name, w.loose) } else { match_end(text, at, w.hear) }
+    if end is .Some(e) && !in_word(text, e) && !is_elided(text, e) {
+        return if w.is_name && !w.loose && is_plain(text[at..e]) && !is_plain(w.name) { .None } else { end }
+    }
     if w.full.is_empty() { return .None }
     let end = full_end(text, at, w.full)?
     if in_word(text, end) { .None } else { .Some(end) }
@@ -256,13 +267,22 @@ priv fn is_settled(w: Word, found: str) -> bool {
     w.hear.trim().is_empty() && !has_shape(name) && without_first(found) == without_first(name)
 }
 
+priv fn is_plain(s: str) -> bool { std.text.lower(s) == s }
+
 priv fn without_first(s: str) -> str { s[std.text.decode_char(s, 0).len..].clone() }
 
 /// Replaces every whole-word match, ignoring case.
-pub fn replace_words(s: str, words: [Word]) -> str {
+pub fn replace_words(s: str, words: [Word]) -> str { replace(s, words, true) }
+
+/// Writes the names that nobody asked for, so ordinary words must never turn into one. A name joins only where it turns, as
+/// in Git|Hub, because French "il vit est" is not Vitest. An engine writes names with capitals, so "the only office" is not
+/// OnlyOffice.
+priv fn replace_known(s: str, known: [Word]) -> str { replace(s, known, false) }
+
+priv fn replace(s: str, words: [Word], loose: bool) -> str {
     let text = s.clone()
     for w in words {
-        let sought = w.sought()
+        let sought = w.sought(loose)
         if sought.hear.is_empty() { continue }
         let first = std.text.decode_char(sought.hear, 0).c
         let out = ""
@@ -293,10 +313,10 @@ pub fn replace_words(s: str, words: [Word]) -> str {
     text
 }
 
-/// The full path from engine output to finished text.
-pub fn finish_text(raw: str, clean: bool, lang: str, words: [Word]) -> str {
+/// The full path from engine output to finished text. `known` are names that the dictionary does not mention.
+pub fn finish_text(raw: str, clean: bool, lang: str, words: [Word], known: [Word] = []) -> str {
     let line = one_line(strip_annotations(raw))
-    typeable(replace_words(if clean { tidy(line, lang) } else { line }, words))
+    typeable(replace_known(replace_words(if clean { tidy(line, lang) } else { line }, words), known))
 }
 
 /// One line without control characters, which could press keys in the app that gets the text.
@@ -426,6 +446,23 @@ pub fn teach(mut words: Vec<Word>, w: Word) {
     }
     words.push(w.clone())
 }
+
+/// The names of `known` that the dictionary does not mention.
+pub fn unmentioned(known: [Word], words: [Word]) -> Vec<Word> {
+    let mine: Vec<str> = []
+    for w in words {
+        mine.push(letters_of(w.hear))
+        mine.push(letters_of(w.write))
+    }
+    let out: Vec<Word> = []
+    for k in known {
+        if !mine.contains(letters_of(k.write)) && (k.hear.is_empty() || !mine.contains(letters_of(k.hear))) { out.push(k.clone()) }
+    }
+    out
+}
+
+/// A text without its case, spaces, and hyphens.
+priv fn letters_of(text: str) -> str { folded(text).replace(" ", "").replace("-", "") }
 
 /// The spellings that an engine should prefer over words that sound like them.
 pub fn spellings(words: [Word]) -> Vec<str> {

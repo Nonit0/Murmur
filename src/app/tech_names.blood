@@ -1,0 +1,279 @@
+/// Names of tools and apps that Murmur writes right without a dictionary entry.
+namespace murmur
+
+/// One to a line, in alphabetical order. After the colon comes what the engines write instead. A name belongs here if many
+/// people say it and the engines get it wrong. One that sounds like an ordinary word does more harm than good.
+priv const TECH_NAMES: str = """
+    AdGuard Home
+    Alacritty: alacrity
+    AlmaLinux
+    Ansible
+    Anthropic
+    Authelia
+    AWS
+    Bazel
+    Bazzite
+    Bitnami
+    BorgBackup
+    bspwm
+    btop: b top
+    Btrfs: better fs, butter fs
+    BusyBox
+    CachyOS: cashy os, catchy os, khaki os
+    CentOS
+    cert-manager
+    cgroups: c groups
+    ChatGPT
+    chmod: ch mod
+    CI/CD: c i c d, c i cd, c icd, ci cd
+    Cilium
+    CircleCI: circle c i
+    Claude Code
+    ClickHouse
+    Cloudflare
+    cloudflared: cloudflare d
+    CMake
+    Codex: code x
+    ComfyUI: comfy u i
+    Conda
+    containerd: container d
+    Copilot
+    CoreDNS
+    CoreOS
+    crontab: cron tab
+    CUDA
+    D-Bus
+    Databricks
+    Datadog
+    DBeaver: d beaver
+    DeepSeek
+    DigitalOcean
+    direnv: dir env, dire env
+    dnf
+    dnsmasq: dns mask
+    dpkg: d package
+    dracut
+    DynamoDB: dynamo d b
+    EasyEffects
+    EKS
+    EndeavourOS: endeavor os
+    ESLint
+    etcd: et cd, etc d
+    ext4
+    FastAPI
+    fastfetch: fast fetch
+    FFmpeg: ffm peg
+    Flameshot
+    Flathub
+    Flatpak
+    Fluent Bit
+    Fluentd: fluent d, fluid d
+    Forgejo
+    FPGA
+    FreeBSD
+    FreeCAD
+    fstab: fs tab
+    fzf
+    Gentoo
+    GGUF: g guff
+    Ghostty: ghost t, ghost tea, ghost tee, ghostie, ghosty
+    GIMP
+    Gitea: git tea
+    GitHub Actions
+    GNOME
+    Grafana: graphana
+    grep
+    gRPC: g rpc
+    GRUB
+    HAProxy
+    HashiCorp
+    Headscale: head scale
+    Heroku
+    Hetzner
+    Home Assistant
+    htop: h top
+    Hugging Face
+    hypridle: hyper idle, hyper idol
+    Hyprland: hyper land
+    hyprlock: hyper lock
+    ImageMagick: image magic
+    Immich
+    InfluxDB
+    initramfs: in it ram fs, init ram fs
+    IntelliJ
+    Jellyfin
+    JetBrains
+    Jira
+    journalctl: journal control, journal ctl
+    journald: journal d
+    Jupyter
+    K3s
+    KDE Plasma
+    Kdenlive
+    KeePassXC: key pass xc
+    Keycloak
+    Kibana
+    KiCad: key cad
+    Knative
+    kubeadm: cuba dm, cube a d m, cube adm, cube dm, kube a d m, kube adm
+    kubectl: cube control, cube ctl, cube cuddle, kube control, kube ctl, kube cuddle
+    Kubuntu
+    labwc: lab wc
+    LangChain
+    Laravel
+    lazydocker
+    lazygit
+    LazyVim
+    LibreOffice: libra office
+    LibreWolf: libra wolf
+    libvirt: lib virt
+    Limine
+    llama-server: lama server
+    llama.cpp: lama cpp, llama cpp
+    LLM
+    LM Studio
+    LocalSend
+    Logseq
+    Logstash
+    LXQt
+    macOS
+    makepkg
+    MariaDB
+    Memcached: memcache d
+    MetalLB
+    MikroTik
+    minikube
+    MinIO
+    mise
+    Mistral
+    mkinitcpio: make init cpio, making it cpio, mk init cpio
+    mpv
+    Mullvad
+    MySQL
+    Nagios
+    Neovim: neo vim
+    Netdata
+    Netlify
+    NetworkManager
+    Next.js
+    NFS
+    nginx: engine x
+    niri
+    NixOS
+    npm
+    Nutanix
+    Nuxt
+    NVMe
+    OAuth
+    OBS Studio
+    Ollama: olama
+    Omarchy: omar kee, omar key
+    OnlyOffice
+    OpenAI
+    OpenCode
+    openSUSE
+    OpenTelemetry
+    OpenTofu: open tofu
+    OpenWrt
+    OPNsense: open sense
+    OrcaSlicer
+    pacman: pac man
+    PagerDuty
+    paru
+    pfSense
+    pgAdmin
+    phpMyAdmin
+    Pi-hole: pie hole
+    PipeWire: pipe wire
+    pnpm: p and pm, pnp m
+    Portainer
+    Postgres
+    PostgreSQL: postgres ql
+    Prometheus
+    Protobuf
+    PrusaSlicer
+    PulseAudio: pulse audio
+    Pulumi
+    PyCharm
+    Pydantic
+    pytest: pie test
+    PyTorch
+    qBittorrent: qubit torrent
+    QEMU
+    Qwen
+    RabbitMQ
+    rclone: r clone
+    regex
+    Restic
+    RetroArch
+    RHEL
+    ripgrep: rip grep
+    Rofi
+    rsync: r sync
+    RustDesk
+    SciPy
+    Skopeo: scopio
+    SonarQube: sonar cube
+    Sonatype
+    SQLite: sequel light, sequel lite
+    SSH
+    Stremio
+    Supabase: supa base
+    Svelte
+    SvelteKit
+    Syncthing
+    systemctl: system control, system ctl
+    systemd: system d
+    Tailscale: tail scale
+    Tauri
+    Temurin
+    Terragrunt
+    Thunar
+    TLS
+    tmux: t mux
+    TOML
+    TrueNAS
+    TypeScript
+    Ubiquiti
+    udev: u dev
+    UniFi
+    Unraid
+    Uptime Kuma
+    UTF-8
+    Valkey
+    Vaultwarden
+    Vercel
+    Vitest: v test
+    VLC
+    vLLM: v llm
+    VSCodium
+    Vulkan
+    Waybar
+    Wayland
+    WezTerm: wes term, wes' term, west term, wez term, wisterm, wiz term
+    WireGuard: wire guard
+    WirePlumber: wire plumber
+    Wofi
+    Xfce: xfc
+    Xubuntu: zubuntu
+    YAML
+    yt-dlp
+    Zellij: zelge, zell edge
+    ZeroTier: zero tier
+    ZFS
+    Zorin OS
+    zoxide
+    zsh: z shell
+    Zulip
+    """
+
+/// The names as dictionary entries.
+pub fn tech_names() -> Vec<Word> {
+    let out: Vec<Word> = []
+    for line in TECH_NAMES.lines() {
+        let sides: Vec<str> = [side.clone() for side in line.split(": ")]
+        if sides.len() > 1 { for hear in sides[1].split(", ") { out.push(Word { hear: hear.clone(), write: sides[0].clone() }) } }
+        out.push(Word { hear: "", write: sides[0].clone() })
+    }
+    out
+}

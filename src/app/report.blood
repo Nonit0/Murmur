@@ -3,7 +3,7 @@
 namespace murmur
 
 /// The same as in `package.blood`.
-pub const VERSION: str = "0.11.0"
+pub const VERSION: str = "0.12.0"
 
 /// The rest of the first line that starts with `key`.
 priv fn value_of(path: str, key: str) -> str needs { std.sys.Fs } {
@@ -43,7 +43,7 @@ pub fn App.report(a: App) -> str needs { Platform } {
         .None => "through IBus",
     }
     let on: Vec<str> = []
-    for (name, is_on) in [("clean up speech", s.clean_up), ("keep history", s.keep_history), ("preserve clipboard", s.preserve_clipboard), ("show recording bar", s.show_recording_bar)] {
+    for (name, is_on) in [("clean up speech", s.clean_up), ("spell tech names", s.spell_tech_names), ("keep history", s.keep_history), ("preserve clipboard", s.preserve_clipboard), ("show recording bar", s.show_recording_bar)] {
         if is_on { on.push(name.clone()) }
     }
     """

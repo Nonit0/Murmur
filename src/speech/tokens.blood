@@ -134,10 +134,10 @@ pub fn Vocab.is_spaced(v: Vocab, language: u64) -> bool {
     true
 }
 
-/// Dictionary names as the model writes them in the middle of a text.
-pub fn Vocab.spell_names(v: Vocab, names: [str], language: u64) -> Vec<SpelledName> {
+/// Names as the model writes them in the middle of a text.
+pub fn Vocab.spell_names(v: Vocab, names: [str], tech: [str], language: u64) -> Vec<SpelledName> {
     let lead = if v.is_spaced(language) { " " } else { "" }
-    spell_all(names, NAME_LIMIT_PER_LETTER, LARGEST_NAME_LIMIT, { name => v.spell("$lead$name") })
+    spell_all(names, tech, NAME_LIMIT_PER_LETTER, LARGEST_NAME_LIMIT, { name => v.spell("$lead$name") })
 }
 
 /// The tokens that write what `id` writes, with a capital when that begins a word with a small letter.
