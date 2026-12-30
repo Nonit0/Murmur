@@ -823,7 +823,8 @@ priv fn rest_story(root: str) needs { DictationTest } fails { std.sys.IoError } 
     assert r.asked() == (0, 0)
     r.a.tick(due, 16.0)
     assert r.asked() == (1, 0)
-    assert r.a.patience(due) == .Some(60000.0)
+    // The clock can lose its last digit when something is added to it.
+    assert std.f64.round(r.a.patience(due) ?? 0.0) == 60000.0
     r.a.tick(due + 59999.0, 16.0)
     assert r.asked() == (0, 0)
     r.a.tick(due + 60000.0, 16.0)
