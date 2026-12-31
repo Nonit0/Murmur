@@ -80,6 +80,7 @@ priv const TECH_NAMES: str = """
     GIMP
     Gitea: git tea
     GitHub Actions
+    GitLab: git lab
     GNOME
     Grafana: graphana
     grep
@@ -189,6 +190,7 @@ priv const TECH_NAMES: str = """
     Portainer
     Postgres
     PostgreSQL: postgres ql
+    PowerShell: power shell
     Prometheus
     Protobuf
     PrusaSlicer
@@ -250,6 +252,7 @@ priv const TECH_NAMES: str = """
     Vulkan
     Waybar
     Wayland
+    WebAssembly: web assembly
     WezTerm: wes term, wes' term, west term, wez term, wisterm, wiz term
     WireGuard: wire guard
     WirePlumber: wire plumber
